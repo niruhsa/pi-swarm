@@ -401,3 +401,81 @@ it("reserves producer roles and keeps detached submission refs across transfers"
 	expect(r.inputs(id)).toEqual([{ commit: "abc" }]);
 	expect(r.scheduleRows()[0]).toMatchObject({ realInput: true, submissionVersion: 5, owner: "other" });
 });
+
+it("keeps a hard edge blocked by a scoped gap while the submitted fix is available for rechecking", () => {
+	const { dir } = registry();
+	const p = buildPlan(
+		{ ...reviewed, tasks: [{ ...task, owner: "dev", criteria: ["AC-1"] }, ...scheduled.tasks.slice(1), dependent] },
+		fixturePlan().model,
+	);
+	const r = new TaskRegistry(dir, p, () => true);
+	r.initialize();
+	const revision = { kind: "git", token: "1:abc", epoch: 1, commit: "abc" } as const;
+	const id = "T-1";
+	r.mutate("dev", { op: "claim_task", id, expectedVersion: 1 });
+	r.mutate("dev", { op: "update_task", id, action: "start", expectedVersion: 2 });
+	const submit = (expectedVersion: number, facts: TaskFacts) =>
+		r.mutate(
+			"dev",
+			{ op: "complete_task", id, expectedVersion, note: "input" },
+			facts,
+			[{ value: "abc", status: "delivered" }],
+			[{ commit: "abc" }],
+		);
+	submit(3, { revision });
+	const facts: TaskFacts = {
+		revision,
+		acceptance: {
+			schemaVersion: 1,
+			serial: 1,
+			criteriaVersion: 1,
+			revision,
+			addedChecks: [],
+			counts: { verified: 0, waived: 0, outstanding: 1 },
+			rows: [
+				{
+					criterion: p.criteria![0]!,
+					criterionRevision: 1,
+					status: "pending",
+					assessmentCurrent: true,
+					attempts: [],
+					assessment: {
+						actor: "qa",
+						generation: 1,
+						id: "A-1",
+						criterionId: "AC-1",
+						criterionRevision: 1,
+						criteriaVersion: 1,
+						at: "now",
+						revision,
+						note: "bad case",
+						kind: "gap",
+						attemptIds: [],
+					},
+				},
+			],
+		},
+	};
+	r.sync(facts);
+	expect(r.scheduleRows()[0]).toMatchObject({ state: "changes_requested", realInput: false });
+	r.mutate("dev", { op: "update_task", id, action: "resume", expectedVersion: 5 });
+	submit(6, facts);
+	expect(r.scheduleRows()[0]).toMatchObject({ state: "review", submissionVersion: 7, realInput: true });
+	expect(r.scheduleRows()[2]?.waitingOn).toEqual([id]);
+	r.sync({ revision });
+	expect(r.scheduleRows()[2]?.waitingOn).toEqual([]);
+	expect(r.scheduleRows()[0]?.submissionVersion).toBe(7);
+});
+it("rejects review lane claims and transfers of unassigned hard prerequisites", () => {
+	const { dir } = registry();
+	const p = buildPlan({ ...reviewed, tasks: [task, dependent] }, fixturePlan().model);
+	const r = new TaskRegistry(dir, p, () => true);
+	r.initialize();
+	for (const actor of ["critic", "qa"]) {
+		expect(() => r.mutate(actor, { op: "claim_task", id: task.id, expectedVersion: 1 })).toThrow(/prerequisites/);
+		expect(() =>
+			r.mutate("coordinator", { op: "handoff_task", id: task.id, expectedVersion: 1, to: actor, note: "help" }),
+		).toThrow(/prerequisites/);
+	}
+	expect(r.serial).toBe(0);
+});

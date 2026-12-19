@@ -31,6 +31,8 @@ import type { Verification } from "../src/controller/verification.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
+import { BoardView } from "../src/ui/board.ts";
+import { plainKit } from "../src/ui/plain.ts";
 import { type Call, type Script, StubModel } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -1030,6 +1032,90 @@ describe("SwarmController with real Pi children", () => {
 			} finally {
 				release();
 			}
+		}, 60000);
+		it("scheduled worker gets the real handoff and projection retries never wait on verifier closure", async () => {
+			const p = scheduled(["tests", "api", "verifier", "api"], [[], [], [1, 2], [3]]);
+			const edge = { id: "T-2", contract: "use sample 5", checkIds: ["probe"] };
+			p.tasks = p.tasks!.map((t) => (t.id === "T-1" ? { ...t, softDependsOn: [edge], criteria: ["AC-1"] } : t));
+			p.checks = [
+				{
+					id: "probe",
+					required: true,
+					result: "exit-code",
+					argv: ["node", "-e", "console.log(5)"],
+					cwd: ".",
+					timeoutMs: 10000,
+				},
+			];
+			p.criteria = [
+				{
+					id: "AC-1",
+					owner: "tests",
+					expected: "five",
+					mandatory: true,
+					verification: { procedure: "output", checkIds: ["probe"] },
+				},
+			];
+			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p, finishGraceMs: 0 });
+			const seen = starts(),
+				from = stub.requests.length;
+			const internal = c as unknown as { verification: Verification };
+			hook = (r) => {
+				if (r.member === "verifier") {
+					if (!r.step) return { tool: "run_verification_check", args: { checkId: "probe" } };
+					if (r.step === 1) {
+						const receipt = JSON.parse(String(r.messages.at(-1)?.content));
+						return {
+							tool: "report_acceptance",
+							args: {
+								criterionId: "AC-1",
+								expectedCriterionRevision: 1,
+								kind: "verified",
+								revision: receipt.revision.token,
+								attemptIds: [receipt.attemptId],
+								note: "observed five",
+							},
+						};
+					}
+					return { tool: "swarm_wait" };
+				}
+				if (r.member === "tests" && !r.turn)
+					return r.step ? { tool: "swarm_wait" } : { tool: "list_tasks", args: { owner: "mine" } };
+				if (!r.step) writeFileSync(join(c.runDir, "folders", r.member, r.member), "5");
+				return actions(r.member === "tests" ? "T-1" : "T-2", [r.member])[r.step] ?? { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => parked(c, "verifier") && c.snapshot().tasks?.rows[0]?.state === "verified");
+			expect(seen()).toEqual(["tests", "api", "tests", "verifier"]);
+			const requests = stub.requests.slice(from);
+			expect(requests[0]?.lastUser).toMatch(/T-2.*use sample 5.*waiting for real input/);
+			expect(JSON.stringify(requests[1]?.messages.at(-1))).toContain("use sample 5");
+			expect(requests.find((r) => r.member === "tests" && r.turn === 1)?.lastUser).toMatch(/T-2.*use sample 5.*ready/);
+			const feed = {
+				contractChangesSince: (seq: number) =>
+					seq ? [] : [{ sequence: 1, revision: 1, contractId: "K-2", affectedTaskIds: ["T-2", "T-1"] }],
+				activeContract: () => ({ revision: 1, taskIds: ["T-2", "T-1"] }),
+			};
+			const v = internal.verification;
+			const before = v.version;
+			const path = join(c.runDir, "tasks.json");
+			renameSync(path, `${path}.saved`);
+			mkdirSync(path);
+			try {
+				c.onContractCommit(feed);
+				expect(c.snapshot().tasks?.gap).toBe(true);
+				expect(v.latest("probe")?.stale).toBe(true);
+				expect(seen()).toHaveLength(4);
+			} finally {
+				rmSync(path, { recursive: true });
+				renameSync(`${path}.saved`, path);
+			}
+			c.onContractCommit(feed);
+			expect(v.version).toBe(before + 1);
+			expect(c.snapshot().tasks?.gap).toBe(false);
+			await until(() => parked(c, "verifier") && v.latest("probe")?.attemptId === "E-2");
+			expect(seen()).toEqual(["tests", "api", "tests", "verifier", "verifier"]);
+			expect(c.snapshot().tasks?.rows[0]?.state).toBe("verified");
 		}, 60000);
 		it("scheduled diamond wakes the right workers once", async () => {
 			const p = scheduled(["api", "web", "cli", "verifier"], [[], [1], [1], [2, 3]]);
@@ -2099,6 +2185,15 @@ describe("SwarmController with real Pi children", () => {
 			expect(c.snapshot().tasks?.rows[0]?.submission?.contributions).toEqual([{ value: sha, status: "delivered" }]);
 			expect(stub.requests.slice(from).every((r) => r.member === "worker-1")).toBe(true);
 			expect(c.board.entries.some((e) => e.to.includes("coordinator") && e.text.includes("Nominate"))).toBe(true);
+			const before = c.snapshot();
+			const view = new BoardView(before, { ...DEFAULT_POLICY });
+			for (const pane of ["tasks", "review"] as const) {
+				view.pane = pane;
+				view.render(plainKit, 100, 30);
+				view.update(c.snapshot());
+			}
+			expect(c.snapshot().tasks).toEqual(before.tasks);
+			expect(c.snapshot().members.map((m) => m.wakes)).toEqual(before.members.map((m) => m.wakes));
 			await c.reviewCandidate();
 			await until(() => parked(c, "inspect") && parked(c, "verifier"));
 			const requests = stub.requests.slice(from).filter((r) => r.member === "inspect");

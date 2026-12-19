@@ -2091,16 +2091,18 @@ export class SwarmController implements SwarmSource {
 					}
 					if (v.waitingForInputs(id).length) continue;
 					const needed = this.dependencies.producersFor(id);
-					if (
-						rows.some(
-							(r) =>
-								!r.submissionVersion &&
-								(needed.includes(r.id) ||
-									(this.plan.members.some((m) => m.id === r.owner && m.role === "worker") &&
-										this.plan.tasks!.find((t) => t.id === r.id)?.softDependsOn?.some((e) => e.checkIds.includes(id)))),
-						)
-					)
-						continue;
+					// A verifier may itself own a prerequisite. Its judgment must be able
+					// to clear a scoped blocker before the verifier can submit that task.
+					const incomplete = rows.some((row) => {
+						if (row.submissionVersion || row.owner === this.verifierId) return false;
+						if (needed.includes(row.id)) return true;
+						const task = this.plan.tasks!.find((t) => t.id === row.id);
+						return (
+							task?.softDependsOn?.some((e) => e.checkIds.includes(id)) &&
+							this.plan.members.some((m) => m.id === row.owner && m.role === "worker")
+						);
+					});
+					if (incomplete) continue;
 					this.reruns.push(id);
 				}
 			}
