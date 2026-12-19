@@ -84,6 +84,7 @@ function fakeFactory(
 				seen.leftMs === undefined
 					? "Call swarm_finish when @verifier has signed off."
 					: `This run has a time budget: about ${seen.leftMs / 60_000} minutes remain.`,
+			correction: async () => ({ data: { issues: [], serial: 0 } }),
 			task: async (req) => ({ data: { op: req.op, rows: [] } }),
 			stopMember: async (id) => `Stopped @${id}`,
 			post: (d) => {
@@ -435,6 +436,41 @@ describe("extension wiring", () => {
 		}
 	});
 
+	it("corrections require fresh approval and scope coordinator tools to live runs", async () => {
+		for (const saved of [true, false])
+			for (const start of [true, false]) {
+				const f = fakePi(),
+					args = {
+						...f.planArgs(),
+						corrections: true,
+						checks: [{ id: "test", required: true, result: "exit-code", argv: ["node", "test"] }],
+						issues: ["forged"],
+					};
+				f.answer((choices) => (start ? choices[0] : "Cancel"));
+				if (saved) {
+					writeFileSync(join(f.ctx.cwd, "p.json"), JSON.stringify(args));
+					await f.commands.get("swarm")!.handler("plan p.json", f.ctx);
+				} else {
+					await f.commands.get("swarm")!.handler(args.goal, f.ctx);
+					await f.tool("swarm_plan", args);
+				}
+				if (!start) {
+					expect(f.seen.opts).toBeUndefined();
+					continue;
+				}
+				expect(f.seen.opts?.plan.corrections).toBe(true);
+				expect(f.seen.opts?.plan).not.toHaveProperty("issues");
+				expect(f.active()).toEqual(expect.arrayContaining(["list_corrections", "route_correction"]));
+				expect(f.active()).not.toContain("close_correction");
+				f.handlers.get("agent_start")?.({}, f.ctx);
+				await f.tool("list_corrections", {});
+				await f.tool("list_corrections", {});
+				await f.tool("read_board", {});
+				expect(await f.tool("list_corrections", {})).toMatchObject({ terminate: true });
+				f.seen.endOnItsOwn?.();
+				expect(f.active()).not.toContain("route_correction");
+			}
+	});
 	it("approves corrections only with checks", async () => {
 		const args = savedPlanInput(fakePi().planArgs()),
 			model = fixturePlan().model;
@@ -442,7 +478,7 @@ describe("extension wiring", () => {
 		const saved = savedPlanInput({ ...args, checks: [check], corrections: true, issues: [{ id: "BUG-9" }] });
 		const approved = buildPlan(saved, model);
 		expect(preflight(approved, false)).toMatchObject({ corrections: true });
-		expect(() => preflight(approved)).toThrow(/not enabled/);
+		expect(preflight(approved).corrections).toBe(true);
 		expect(saved).not.toHaveProperty("issues");
 		expect(() => buildPlan({ ...args, corrections: true }, model)).toThrow(/checks/);
 		expect(buildPlan(args, model)).not.toHaveProperty("corrections");

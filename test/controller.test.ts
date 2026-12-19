@@ -25,7 +25,6 @@ import {
 	SwarmController,
 } from "../src/controller/controller.ts";
 import * as folders from "../src/controller/folders.ts";
-import * as planning from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -2301,10 +2300,6 @@ describe("SwarmController with real Pi children", () => {
 					execFileSync("git", args, { cwd });
 				writeFileSync(join(cwd, "seed"), "seed");
 			}
-			if (overrides.corrections && !vi.isMockFunction(planning.preflight)) {
-				const original = planning.preflight;
-				vi.spyOn(planning, "preflight").mockImplementation((p, start) => original(p, p.corrections ? false : start));
-			}
 			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check], ...overrides };
 			const c = controller(cwd, policy, [], undefined, undefined, {
 				plan: planChecked,
@@ -2319,7 +2314,11 @@ describe("SwarmController with real Pi children", () => {
 				replies.push(JSON.stringify(r.messages.at(-1)));
 				const next = calls[r.step - 1];
 				if (!next) return { tool: "swarm_wait" };
-				if (next.tool === "submit_verification" || next.tool === "report_acceptance")
+				if (
+					next.tool === "submit_verification" ||
+					next.tool === "report_acceptance" ||
+					next.tool === "close_correction"
+				)
 					return {
 						...next,
 						args: { ...next.args, revision: /revision.token=(\d+:[a-f0-9]+)/.exec(r.lastUser)?.[1] ?? "missing" },
@@ -2415,8 +2414,6 @@ describe("SwarmController with real Pi children", () => {
 		it.each(["assign", "escalated", "budget", "unavailable", "failed", "late", "terminal", "unread", "exit"])(
 			"corrections cap edits across replacement and misleading repeats (%s)",
 			async (outcome) => {
-				const original = planning.preflight;
-				vi.spyOn(planning, "preflight").mockImplementation((p) => original(p, false));
 				const cwd = repo(),
 					p = reviewed(),
 					notices: string[] = [],
@@ -2589,6 +2586,189 @@ describe("SwarmController with real Pi children", () => {
 			});
 			expect(bugs(c).issues).toMatchObject([{ stage: "guidance", repairs: 0 }]);
 			expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(1);
+		}, 60000);
+		const checkCall = (checkId: string) => ({ tool: "run_verification_check", args: { checkId } });
+		async function corrected(kind: "git" | "unborn" | "folder", standalone = false) {
+			const checks = ["empty", "compat", "build"].map((id) => ({
+				...check,
+				id,
+				required: standalone || id === "build",
+			}));
+			const criteria = standalone
+				? undefined
+				: [{ ...criterion, verification: { ...criterion.verification, checkIds: ["empty", "compat"] } }];
+			const { c, wake, file, cwd } = await checked(
+				kind,
+				"process.exit(1)",
+				{ corrections: true, checks, criteria },
+				{ maxActiveTurns: 1 },
+			);
+			const fallback = hook!;
+			const logs: string[] = [];
+			hook = (r) => {
+				if (r.member !== "worker-1" || !r.lastUser.includes("BUG-1") || !r.step) return fallback(r);
+				logs.push(String(r.messages.at(-1)?.content));
+				if (r.step === 2) {
+					if (kind === "folder") writeFileSync(file, "console.log(5)");
+					else landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
+				}
+				if (r.step <= 2)
+					return { tool: "submit_fix", args: { ...handoff, id: "BUG-1", expectedVersion: bugs(c).issues[0]!.version } };
+				return { tool: "swarm_wait" };
+			};
+			await wake(checkCall("empty"), {
+				...failure,
+				args: { ...failure.args, binding: standalone ? undefined : binding },
+			});
+			await until(() => c.idle() && bugs(c).issues[0]?.stage === "retest", 15000, "landed handoff");
+			expect(logs.join()).toContain("changed delivery");
+			const ids = ["E-2", "E-3", "E-4"];
+			const close = (attemptIds = ids) => ({
+				tool: "close_correction",
+				args: { id: "BUG-1", expectedVersion: bugs(c).issues[0]!.version, attemptIds, note: "observed five" },
+			});
+			const proof = standalone
+				? { ...verdict("E-2"), args: { ...verdict("E-2").args, attemptIds: ids } }
+				: { ...verified(), args: { ...verified().args, attemptIds: ids.slice(0, 2) } };
+			const log = await wake(
+				checkCall("build"),
+				checkCall("empty"),
+				checkCall("compat"),
+				checkCall("build"),
+				close(),
+				proof,
+				close([...ids].reverse()),
+			);
+			expect(log).toMatch(/order/i);
+			expect(bugs(c).issues[0]?.stage).toBe("retest");
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			await until(() => c.idle());
+			c.setCoordinatorBusy(true);
+			await expect(
+				c.correction({ op: "close_correction", ...close().args, revision: bugs(c).issues[0]!.fix!.token }),
+			).rejects.toThrow(/verifier/);
+			c.setCoordinatorBusy(false);
+			await wake(close());
+			expect(bugs(c).issues[0]).toMatchObject({
+				stage: "closed",
+				repairs: 1,
+				closure: { attemptIds: ids, verifier: "verifier" },
+			});
+			return { c, wake, cwd, file, close };
+		}
+		it.each(["git", "unborn", "folder"] as const)(
+			"corrections close only with ordered live evidence (%s)",
+			async (kind) => {
+				const { c } = await corrected(kind, kind === "unborn");
+				const terminal = readFileSync(join(c.runDir, "evidence.jsonl"), "utf8")
+					.trim()
+					.split("\n")
+					.map((row) => JSON.parse(row))
+					.filter((r) => r.event === "terminal");
+				expect(terminal.map((r) => r.checkId)).toEqual(["empty", "empty", "compat", "build"]);
+				const result = (await c.finish("verified")) as RunResults;
+				expect(result.completion?.status).toBe("complete");
+				expect(result.corrections?.issues[0]).toMatchObject({
+					stage: "closed",
+					closure: { revision: result.completion?.revision, verifier: "verifier", attemptIds: ["E-2", "E-3", "E-4"] },
+				});
+			},
+			60000,
+		);
+		it("corrections preserve unrelated closure through an approved scope edit and withdraw proof on lost export", async () => {
+			const { c } = await corrected("folder");
+			const view = await c.listAcceptance();
+			c.amendAcceptance({
+				action: "add",
+				runId: c.runId,
+				serial: view.serial,
+				criteriaVersion: view.criteriaVersion,
+				criterionId: "AC-2",
+				criterionRevision: 0,
+				criterion: {
+					...criterion,
+					id: "AC-2",
+					mandatory: false,
+					verification: { ...criterion.verification, checkIds: ["empty"] },
+				},
+			});
+			expect(bugs(c).issues[0]?.stage).toBe("closed");
+			await until(() => c.idle());
+			const cwd = resolve(c.runDir, "../../..");
+			const dir = join(cwd, "swarm-output", c.runId, "worker-1");
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "probe.cjs"), "user copy");
+			const result = (await c.finish("verified")) as RunResults;
+			expect(result.completion?.status).toBe("incomplete");
+			expect(result.completion?.gaps).toContainEqual(expect.objectContaining({ source: "correction", id: "BUG-1" }));
+		}, 60000);
+		it("corrections keep optional failures from blocking mandatory closure", async () => {
+			const checks = [
+				{ ...check, id: "optional", required: false },
+				{ ...check, id: "mandatory" },
+			];
+			const { c, wake, file } = await checked(
+				"folder",
+				"process.exit(1)",
+				{
+					corrections: true,
+					checks,
+					criteria: [
+						{ ...criterion, mandatory: false, verification: { ...criterion.verification, checkIds: ["optional"] } },
+						{ ...criterion, id: "AC-2", verification: { ...criterion.verification, checkIds: ["mandatory"] } },
+					],
+				},
+				{ maxActiveTurns: 1 },
+			);
+			const fallback = hook!;
+			hook = (r) => {
+				if (r.member !== "worker-1" || !r.step) return fallback(r);
+				if (r.step === 1) writeFileSync(file, "console.log(5)");
+				if (r.step <= 2) {
+					const issue = bugs(c).issues[r.step - 1]!;
+					return { tool: "submit_fix", args: { ...handoff, id: issue.id, expectedVersion: issue.version } };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await wake(checkCall("optional"), failure, checkCall("mandatory"), {
+				...failure,
+				args: { ...failure.args, attemptId: "E-2", binding: { ...binding, criterionId: "AC-2" } },
+			});
+			await until(() => c.idle() && bugs(c).issues.filter((i) => i.stage === "retest").length === 2);
+			await wake(checkCall("mandatory"), verified("E-3", "AC-2"), {
+				tool: "close_correction",
+				args: { id: "BUG-2", expectedVersion: bugs(c).issues[1]!.version, attemptIds: ["E-3"], note: "observed five" },
+			});
+			expect(await c.finishCheck()).toEqual([]);
+			expect(bugs(c).issues.map((i) => i.stage)).toEqual(["retest", "closed"]);
+		}, 60000);
+		it("corrections withdraw stale same-token proof, require a new closure after drift and never charge another repair", async () => {
+			const { c, wake, file, close } = await corrected("folder");
+			const v = (c as unknown as { verification: import("../src/controller/verification.ts").Verification })
+				.verification;
+			const latest = v.latest.bind(v);
+			const spy = vi
+				.spyOn(v, "latest")
+				.mockImplementation((id, b) => (id === "empty" ? { ...latest(id, b)!, stale: true } : latest(id, b)));
+			const eligible = vi.spyOn(v, "eligible").mockReturnValue(false);
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			spy.mockRestore();
+			eligible.mockRestore();
+			writeFileSync(file, "console.log(5) // unrelated");
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			const ids = ["E-5", "E-6", "E-7"];
+			await wake(
+				checkCall("empty"),
+				checkCall("compat"),
+				checkCall("build"),
+				{ ...verified(), args: { ...verified().args, attemptIds: ids.slice(0, 2) } },
+				close(ids),
+			);
+			expect(bugs(c).issues[0]).toMatchObject({ stage: "closed", repairs: 1 });
+			writeFileSync(file, "process.exit(1)");
+			await wake(checkCall("empty"));
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			expect(bugs(c).issues[0]?.repairs).toBe(1);
 		}, 60000);
 		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
 			const extra = { ...plan().members[1]!, id: "other" };

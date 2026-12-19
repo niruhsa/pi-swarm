@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { CorrectionRegistry, type Defect } from "../src/controller/corrections.ts";
+import { CorrectionRegistry, type Defect, type Issue, reruns } from "../src/controller/corrections.ts";
 import type { Receipt } from "../src/controller/verification.ts";
 
 const dirs: string[] = [];
@@ -82,4 +82,28 @@ it("corrections separate environmental observations and ignore non-evidence", ()
 		{ attemptId: "E-5", kind: "environment" },
 		{ attemptId: "E-6", kind: "environment" },
 	]);
+});
+
+it("corrections run failed checks before shared regressions", () => {
+	const checks = ["compat", "empty", "parse", "build", "other"].map((id) => ({
+		id,
+		required: id === "build",
+		argv: ["node"],
+		result: "exit-code" as const,
+		cwd: ".",
+		timeoutMs: 1000,
+	}));
+	const acceptance = {
+		rows: [
+			{ criterionRevision: 1, criterion: { id: "AC-2", verification: { checkIds: ["parse", "empty", "compat"] } } },
+		],
+	} as unknown as import("../src/controller/acceptance.ts").AcceptanceSnapshot;
+	const issues = ["parse", "empty", "empty"].map((checkId) => ({ checkId, binding, stage: "retest" }) as Issue);
+	const both = reruns(issues, checks, acceptance);
+	expect(both.first).toEqual(["empty", "parse"]);
+	expect(both.then).toEqual(["compat", "build"]);
+	const single = reruns(issues.slice(1), checks, acceptance);
+	expect(single.first).toEqual(["empty"]);
+	expect(single.then).toEqual(["compat", "parse", "build"]);
+	expect(reruns(issues.slice(1), checks.slice(1, 2)).then).toEqual([]);
 });

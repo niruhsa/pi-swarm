@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AcceptanceReport } from "../src/board/socket.ts";
 import { Acceptance, type UserAction } from "../src/controller/acceptance.ts";
 import { CandidateProvider } from "../src/controller/candidate.ts";
+import { assess } from "../src/controller/completion.ts";
+import type { CorrectionSnapshot, Issue } from "../src/controller/corrections.ts";
 import { Verification } from "../src/controller/verification.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan } from "../src/plan.ts";
@@ -78,6 +80,37 @@ async function setup() {
 }
 
 describe.skipIf(process.platform === "win32")("acceptance state", () => {
+	it("corrections block only applicable criteria across waiver, revocation and shared-check edits", async () => {
+		const { a, v, view, change } = await setup();
+		const issues = ["AC-1", "AC-2"].map(
+			(criterionId, n) =>
+				({
+					id: `BUG-${n + 1}`,
+					binding: { criterionId, criterionRevision: 1 },
+					checkId: "sum",
+					failureId: "E-1",
+					stage: "repair",
+				}) as Issue,
+		);
+		const corrections: CorrectionSnapshot = { schemaVersion: 1, serial: 1, observations: [], issues, history: [] };
+		const gaps = () =>
+			assess(v, "v", undefined, [], { acceptance: view(), corrections })
+				.gaps.filter((g) => g.source === "correction")
+				.map((g) => g.id);
+		expect(gaps()).toEqual(["BUG-1"]);
+		change({ action: "waive", reason: "defer" });
+		expect(gaps()).toEqual([]);
+		change({ action: "revoke" });
+		expect(gaps()).toEqual(["BUG-1"]);
+		change({ action: "edit", criterion: { ...criterion, expected: "updated" } });
+		expect(gaps()).toEqual([]);
+		expect(a.bindings("sum")).toEqual([
+			{ criterionId: "AC-1", criterionRevision: 2 },
+			{ criterionId: "AC-2", criterionRevision: 1 },
+		]);
+		corrections.error = "save failed";
+		expect(gaps()).toEqual(["ledger"]);
+	});
 	it("distinguishes actor claims and verifier gaps; prose and invalid references cannot verify", async () => {
 		const { view, report, a, path } = await setup();
 		const before = readFileSync(path, "utf8");

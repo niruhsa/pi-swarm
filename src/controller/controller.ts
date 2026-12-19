@@ -44,7 +44,14 @@ import {
 	type ReviewSummary,
 	type VerificationSummary,
 } from "./completion.ts";
-import { CorrectionRegistry, type Issue, sameDelivery } from "./corrections.ts";
+import {
+	CorrectionRegistry,
+	type CorrectionSnapshot,
+	type Issue,
+	reruns,
+	retestProof,
+	sameDelivery,
+} from "./corrections.ts";
 import { bounded, Scope } from "./executor.ts";
 import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
@@ -172,6 +179,7 @@ interface Member {
 }
 
 export interface RunResults {
+	corrections?: CorrectionSnapshot;
 	completion?: Completion;
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
@@ -524,7 +532,7 @@ export class SwarmController implements SwarmSource {
 	private nominating?: { scope: Scope; result: Promise<{ candidateId: string; duplicate: boolean; warning?: string }> };
 	private judgment?: Judgment;
 	private accepted?: Assessment;
-	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance" | "review">;
+	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance" | "review" | "corrections">;
 	private closing = false;
 	private startup?: Promise<void>;
 
@@ -1314,6 +1322,7 @@ export class SwarmController implements SwarmSource {
 			throw new Error("Swarm changed or ending");
 		const event = this.acceptance.amend(this.verification, change);
 		if (!event) return "Criteria unchanged";
+		this.refreshCorrections(this.observed);
 		const recipients = new Set(event.recipients);
 		let warning: string | undefined;
 		let stale: string | undefined;
@@ -1569,6 +1578,91 @@ export class SwarmController implements SwarmSource {
 		};
 	}
 
+	private retesting() {
+		return this.corrections?.issues.filter((i) => i.stage === "retest" && this.inScope(i.binding)) ?? [];
+	}
+	private proof(issues: Issue[], revision: DeliveryRevision) {
+		return retestProof(issues, this.verification!, revision, this.acceptance?.snapshot(), (r) =>
+			this.assignedReceipt(r),
+		);
+	}
+	private judged(i: Issue, revision: DeliveryRevision) {
+		const v = this.verification!;
+		if (this.acceptance) {
+			if (!i.binding) return true;
+			const row = this.acceptance.snapshot(v, revision).rows.find((r) => r.criterion.id === i.binding!.criterionId);
+			return row?.status === "verified" && row.criterionRevision === i.binding.criterionRevision;
+		}
+		const j = this.judgment;
+		return j?.verdict === "sufficient" && j.revision === revision.token && matches(v, revision, j.attemptIds, true);
+	}
+	/** A closure is a live claim. Losing its proof never grants another edit. */
+	private refreshCorrections(revision?: DeliveryRevision) {
+		const book = this.corrections;
+		if (!book || !this.verification) return;
+		try {
+			const issues = book.issues;
+			for (const issue of issues) {
+				if (issue.stage === "superseded") continue;
+				if (issue.binding && !this.inScope(issue.binding)) {
+					this.pendingRepairs.delete(issue.id);
+					const row = this.acceptance?.snapshot().rows.find((r) => r.criterion.id === issue.binding!.criterionId);
+					if (row?.criterionRevision !== issue.binding.criterionRevision)
+						book.update(
+							issue.id,
+							issue.version,
+							(i) => {
+								i.stage = "superseded";
+							},
+							"Approved binding changed",
+						);
+					continue;
+				}
+				if (issue.stage !== "closed" && issue.stage !== "retest") continue;
+				const changed = revision && revision.token !== issue.fix?.token;
+				if (issue.stage === "retest" && !changed) continue;
+				if (issue.stage === "closed" && revision && !changed && issue.closure) {
+					const batch = issues.filter((i) => issue.batch?.includes(i.id) && this.inScope(i.binding));
+					const proof = this.proof(batch, revision);
+					if (!proof.next && issue.closure.attemptIds.join() === proof.ids.join() && this.judged(issue, revision))
+						continue;
+				}
+				book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "retest";
+						i.closure = undefined;
+						if (changed) {
+							i.fix = revision;
+							i.afterAttempt = this.verification!.attemptCount;
+						}
+					},
+					"Recheck current delivery and evidence",
+				);
+			}
+		} catch (err) {
+			this.opts.onNotice?.((err as Error).message);
+		}
+	}
+	private enforceOrder(checkId: string, revision: DeliveryRevision) {
+		this.refreshCorrections(revision);
+		const all = this.retesting();
+		if (!all.length) return;
+		const v = this.verification!,
+			scope = this.acceptance?.snapshot();
+		const mandatory =
+			v.checks.some((c) => c.id === checkId && c.required) ||
+			scope?.rows.some(
+				(r) => !r.waiver && r.criterion.mandatory && r.criterion.verification.checkIds.includes(checkId),
+			);
+		const blocking = all.filter((i) => i.severity === "high");
+		const batch = mandatory && blocking.length < all.length ? blocking : all;
+		if (!batch.length) return;
+		const { order, next } = this.proof(batch, revision);
+		if (next && order.indexOf(checkId) > order.indexOf(next))
+			throw new Error(`Correction order: run ${next} before ${checkId}`);
+	}
 	private correctionGuide(m?: Member) {
 		if (!this.corrections) return "";
 		const action =
@@ -1876,6 +1970,9 @@ export class SwarmController implements SwarmSource {
 			const source = await v.provider.observe().catch(() => undefined);
 			guard();
 			this.observed = source?.revision;
+			this.refreshCorrections(source?.revision);
+			if (role === "reviewer" && (!this.review?.discussion || this.review.terminal))
+				throw new Error("Expired reviewer");
 			const { issues, observations, error, serial } = book.snapshot();
 			return {
 				data: {
@@ -1897,6 +1994,12 @@ export class SwarmController implements SwarmSource {
 			const { revision } = await v.provider.ready();
 			guard();
 			this.observed = revision;
+			if (req.op === "close_correction") {
+				if (!m || m.plan.id !== this.verifierId || role !== "verifier") throw new Error("Designated verifier only");
+				await this.lane!.validate(revision, guard);
+				guard();
+				this.refreshCorrections(revision);
+			}
 			const issue = book.issues.find((i) => i.id === req.id);
 			if (
 				!issue ||
@@ -1905,6 +2008,46 @@ export class SwarmController implements SwarmSource {
 				issue.escalation === "pending"
 			)
 				throw new Error("Stale correction version or scope");
+			if (req.op === "close_correction") {
+				if (
+					issue.stage !== "retest" ||
+					v.busy ||
+					!v.provider.current(revision) ||
+					req.revision !== revision.token ||
+					issue.fix?.token !== revision.token ||
+					sameDelivery(issue.failedAt, revision)
+				)
+					throw new Error("Stale or unchanged correction delivery");
+				// Closing one member of a shared batch must not reorder the proof for its peers.
+				let batch = book.issues.filter(
+					(i) =>
+						this.inScope(i.binding) && (i.stage === "retest" || (i.stage === "closed" && i.batch?.includes(issue.id))),
+				);
+				let proof = this.proof(batch, revision);
+				if (
+					issue.severity === "high" &&
+					batch.some((i) => i.severity === "normal") &&
+					(proof.next || proof.ids.join() !== req.attemptIds.join())
+				) {
+					batch = batch.filter((i) => i.severity === "high");
+					proof = this.proof(batch, revision);
+				}
+				if (proof.next || proof.ids.join() !== req.attemptIds.join() || !this.judged(issue, revision))
+					throw new Error("Require ordered latest eligible passes and current verifier assessment");
+				const closed = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "closed";
+						i.batch = batch.map((b) => b.id);
+						i.closure = { revision, attemptIds: proof.ids, verifier: actor.actor };
+					},
+					req.note,
+					actor,
+				);
+				this.notice(`${issue.id} closed by verifier on ${revision.token}.`, ["coordinator"]);
+				return { data: closed };
+			}
 			if (req.op === "diagnose_correction") {
 				if (
 					!m ||
@@ -2000,7 +2143,13 @@ export class SwarmController implements SwarmSource {
 		if (kind === "implementation") await this.lane!.validate(revision, guard);
 		guard();
 		const r = v.get(attemptId);
-		if (!r || !this.assignedReceipt(r) || !this.inScope(binding) || !v.currentFailure(attemptId, revision, binding))
+		if (
+			!r ||
+			(!binding && this.acceptance?.bindings(r.checkId).length) ||
+			!this.assignedReceipt(r) ||
+			!this.inScope(binding) ||
+			!v.currentFailure(attemptId, revision, binding)
+		)
 			throw new Error("Stale failure or invalid binding");
 		this.observed = revision;
 		const row = this.acceptance?.snapshot().rows.find((a) => a.criterion.id === binding?.criterionId);
@@ -2110,15 +2259,23 @@ export class SwarmController implements SwarmSource {
 					nonce: req.nonce,
 					guard,
 					remainingMs,
-					capture: this.acceptance
-						? (revision) => {
-								this.observed = revision;
-								return {
-									...this.acceptance!.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required),
-									...binding,
-								};
-							}
-						: undefined,
+					capture:
+						this.acceptance || this.corrections
+							? (revision) => {
+									this.observed = revision;
+									if (this.corrections) {
+										this.corrections.retry();
+										this.enforceOrder(req.checkId, revision);
+									}
+									guard();
+									return {
+										...(this.acceptance?.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required) ?? {
+											bindings: [],
+										}),
+										...binding,
+									};
+								}
+							: undefined,
 				})
 				.finally(() => {
 					if (this.live()) this.syncTasks();
@@ -2128,6 +2285,7 @@ export class SwarmController implements SwarmSource {
 			if (this.corrections) {
 				try {
 					this.corrections.observe(receipt);
+					this.refreshCorrections(this.provider?.current(receipt.revision) ? receipt.revision : undefined);
 				} catch (err) {
 					this.opts.onNotice?.((err as Error).message);
 				}
@@ -2552,7 +2710,7 @@ export class SwarmController implements SwarmSource {
 			const revision = this.acceptance
 				? this.observed
 				: (await this.verification.provider.observe().catch(() => undefined))?.revision;
-			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}:${this.review?.version ?? 0}`;
+			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}:${this.review?.version ?? 0}:${this.corrections?.serial ?? 0}`;
 		}
 		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
 	}
@@ -2782,6 +2940,11 @@ export class SwarmController implements SwarmSource {
 			return "\n\nUse only the assigned candidate tools. Open diff page 0 before reading discussion. Board posts never decide a review.";
 		const v = this.verification;
 		if (!v || m.plan.role !== "verifier") return this.criteriaBrief(m);
+		const batch = this.retesting();
+		const { first, then } = reruns(batch, v.checks, this.acceptance?.snapshot());
+		const order = batch.length
+			? ` Correction order: ${[...first, ...then].join(" then ")}. Use list_corrections for versions. After verification cite ordered passes in close_correction for ${batch.map((i) => i.id).join(", ")}.`
+			: "";
 		const checks = v.checks
 			.filter((c) => !this.acceptance || c.required || this.acceptance.bindings(c.id).length)
 			.map((c) => {
@@ -2789,8 +2952,8 @@ export class SwarmController implements SwarmSource {
 				return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
 			});
 		if (this.acceptance)
-			return `${this.criteriaBrief(m)} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
-		return `\n\nApproved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
+			return `${this.criteriaBrief(m)}${order} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
+		return `\n\n${order}Approved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
 	}
 
 	private async prepareLane(m: Member, guard: () => void) {
@@ -2798,7 +2961,8 @@ export class SwarmController implements SwarmSource {
 			await this.lane!.prepare(guard, this.review?.current?.revision);
 			guard();
 			const ws = this.lane!.current!;
-			if (this.acceptance) this.observed = ws.candidate.revision;
+			if (this.acceptance || this.corrections) this.observed = ws.candidate.revision;
+			this.refreshCorrections(ws.candidate.revision);
 			return `Pinned judgment workspace: ${ws.cwd} · revision.token=${ws.candidate.revision.token}. Use cd there for hands-on checks.${this.verificationBrief(m)}`;
 		} catch (err) {
 			if (this.review) throw err;
@@ -3388,7 +3552,11 @@ export class SwarmController implements SwarmSource {
 			this.reconcileReview();
 			if (this.live() && this.tasks) this.syncTasks(this.taskFacts(candidate?.revision, candidate?.gaps[0]?.reason));
 		}
+		this.refreshCorrections(
+			candidate?.gaps.length || gaps.some((g) => g.source === "delivery") ? undefined : candidate?.revision,
+		);
 		return assess(v, this.verifierId, candidate, gaps, {
+			corrections: this.corrections?.snapshot(),
 			judgment: this.judgment,
 			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
 			review: this.review?.snapshot(
@@ -3401,7 +3569,7 @@ export class SwarmController implements SwarmSource {
 	private unmet(assessment: Assessment): Unmet[] {
 		return assessment.gaps.map((g) => ({
 			text: `${g.source}/${g.id}: ${g.reason}`,
-			who: this.corrections && g.source === "acceptance" ? ["coordinator", this.verifierId] : g.who,
+			who: g.who,
 		}));
 	}
 
@@ -3649,6 +3817,7 @@ export class SwarmController implements SwarmSource {
 			this.finalFacts = {
 				completion: disposition(final, this.accepted, endedBy),
 				verification: final.verification,
+				...(final.corrections ? { corrections: final.corrections } : {}),
 				...(final.acceptance ? { acceptance: final.acceptance } : {}),
 				...(final.review ? { review: final.review } : {}),
 			};
@@ -3656,6 +3825,7 @@ export class SwarmController implements SwarmSource {
 			const review = this.review?.snapshot();
 			this.finalFacts = {
 				...(review ? { review } : {}),
+				...(this.corrections ? { corrections: this.corrections.snapshot() } : {}),
 				...(this.acceptance ? { acceptance: this.acceptance.snapshot() } : {}),
 				completion: {
 					status: "incomplete",

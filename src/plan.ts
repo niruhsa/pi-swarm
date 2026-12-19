@@ -250,7 +250,6 @@ export function savedPlanInput(value: unknown): PlanInput {
 	};
 }
 
-const CORRECTIONS_ENABLED = false;
 export const EVIDENCE_ENABLED = true;
 export const CRITERIA_ENABLED = true;
 export const REVIEW_ENABLED = true;
@@ -266,7 +265,6 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	if (plan.corrections !== undefined && typeof plan.corrections !== "boolean")
 		throw new Error("corrections must be a boolean");
 	if (plan.corrections && !checks.length) throw new Error("corrections require approved checks");
-	if (plan.corrections && starting && !CORRECTIONS_ENABLED) throw new Error("corrections not enabled yet");
 	if (plan.criteria !== undefined) {
 		plan.criteria = normalizeCriteria(plan.criteria, plan.members, checks);
 		if (starting && !CRITERIA_ENABLED) throw new Error("Structured criteria not enabled yet");

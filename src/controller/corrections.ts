@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { DeliveryRevision, MemberId } from "../types.ts";
-import type { Actor, Binding, Receipt } from "./verification.ts";
+import type { CheckDefinition, DeliveryRevision, MemberId } from "../types.ts";
+import type { AcceptanceSnapshot } from "./acceptance.ts";
+import type { Actor, Binding, Receipt, Verification } from "./verification.ts";
 export type FailureKind = "unclassified" | "environment" | "uncertain" | "implementation";
 export type Stage = "route" | "repair" | "retest" | "diagnose" | "decide" | "guidance" | "closed" | "superseded";
 export type Defect = { checkId: string; binding?: Binding; taskId?: string; owner?: MemberId; reportedBy: MemberId } & {
@@ -24,6 +25,7 @@ export type Issue = Defect & {
 	guidance?: string;
 	fix?: DeliveryRevision;
 	afterAttempt?: number;
+	batch?: string[];
 	closure?: { revision: DeliveryRevision; attemptIds: string[]; verifier: MemberId };
 };
 export type Observation = { attemptId: string; kind: FailureKind; note?: string; binding?: Binding };
@@ -48,6 +50,70 @@ export function sameDelivery(a: DeliveryRevision, b: DeliveryRevision) {
 	return a.kind === "git"
 		? b.kind === "git" && a.commit === b.commit
 		: b.kind === "folder" && a.manifest === b.manifest;
+}
+export function reruns(issues: readonly Issue[], checks: readonly CheckDefinition[], acceptance?: AcceptanceSnapshot) {
+	const targets = new Set(issues.map((i) => i.checkId));
+	const related = new Set<string>();
+	for (const row of acceptance?.rows ?? []) {
+		if (
+			row.waiver ||
+			!issues.some(
+				(i) => i.binding?.criterionId === row.criterion.id && i.binding.criterionRevision === row.criterionRevision,
+			)
+		)
+			continue;
+		for (const id of row.criterion.verification.checkIds) related.add(id);
+	}
+	return {
+		first: checks.filter((c) => targets.has(c.id)).map((c) => c.id),
+		// biome-ignore lint/suspicious/noThenProperty: The ordered second group is an array, never a thenable.
+		then: checks.filter((c) => !targets.has(c.id) && (c.required || related.has(c.id))).map((c) => c.id),
+	};
+}
+
+/** A batch shares a handoff boundary and a single, deduplicated sequence of receipts. */
+export function retestProof(
+	issues: readonly Issue[],
+	v: Verification,
+	revision: DeliveryRevision,
+	acceptance: AcceptanceSnapshot | undefined,
+	assigned: (r: Readonly<Receipt>) => boolean,
+) {
+	const { first, then } = reruns(issues, v.checks, acceptance);
+	const order = [...first, ...then],
+		ids: string[] = [];
+	let boundary = Math.max(...issues.map((i) => i.afterAttempt ?? 0));
+	for (const checkId of order) {
+		const bindings: (Binding | undefined)[] = [];
+		for (const row of acceptance?.rows ?? []) {
+			if (
+				row.criterion.verification.checkIds.includes(checkId) &&
+				!row.waiver &&
+				issues.some(
+					(i) => i.binding?.criterionId === row.criterion.id && i.binding.criterionRevision === row.criterionRevision,
+				)
+			)
+				bindings.push({ criterionId: row.criterion.id, criterionRevision: row.criterionRevision });
+		}
+		if (!bindings.length || v.checks.some((c) => c.id === checkId && c.required)) bindings.push(undefined);
+		const r = v.latest(checkId, bindings[0]);
+		if (!r || Number(r.attemptId.slice(2)) <= boundary) break;
+		const current = bindings.every((binding) => {
+			const latest = v.latest(checkId, binding);
+			return (
+				latest?.attemptId === r.attemptId &&
+				!latest.stale &&
+				latest.status === "passed" &&
+				latest.revision.token === revision.token &&
+				assigned(latest) &&
+				v.eligible(r.attemptId, checkId, revision, binding)
+			);
+		});
+		if (!current) break;
+		ids.push(r.attemptId);
+		boundary = Number(r.attemptId.slice(2));
+	}
+	return { order, ids, next: order[ids.length] };
 }
 export class CorrectionRegistry {
 	private state: CorrectionSnapshot = { schemaVersion: 1, serial: 0, observations: [], issues: [], history: [] };
