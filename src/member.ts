@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { BoardClient } from "./board/socket.ts";
+import { BoardClient, reportSchema } from "./board/socket.ts";
 import type { BoardPage } from "./board/store.ts";
 import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
@@ -106,6 +106,32 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
 	delete process.env.PI_SWARM_CAPABILITY;
 	pi.on("session_shutdown", () => board.close());
+	if (process.env.PI_SWARM_ACCEPTANCE === "1") {
+		pi.registerTool({
+			name: "list_acceptance",
+			label: "List acceptance criteria",
+			description:
+				"Get approved criteria, owners, revisions, latest check references, gaps and waivers without reading the board.",
+			parameters: Type.Object({}, { additionalProperties: false }),
+			executionMode: "sequential",
+			async execute() {
+				const reply = await board.request({ op: "list_acceptance" });
+				return { content: text(JSON.stringify(reply)), details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "report_acceptance",
+			label: "Report acceptance",
+			description:
+				"Use revision.token from list_acceptance. Worker owner: implemented handoff. Verifier: gap, or verified with exactly the latest passing attemptIds for all linked checks. Describe observed behavior in note.",
+			parameters: reportSchema,
+			executionMode: "sequential",
+			async execute(_id, params) {
+				const reply = await board.request({ ...params, op: "report_acceptance" });
+				return { content: text(JSON.stringify(reply)), details: {} };
+			},
+		});
+	}
 	const verification = process.env.PI_SWARM_VERIFICATION;
 	if (verification) {
 		pi.registerTool({

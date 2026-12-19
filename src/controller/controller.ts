@@ -14,6 +14,7 @@ import type { SwarmSource } from "../source.ts";
 import {
 	addUsage,
 	type BoardEntry,
+	type DeliveryRevision,
 	fullModelId,
 	type MemberId,
 	type MemberState,
@@ -26,6 +27,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "../types.ts";
+import { Acceptance, type AcceptanceSnapshot, type Amendment } from "./acceptance.ts";
 import { type Candidate, CandidateProvider } from "./candidate.ts";
 import {
 	type Assessment,
@@ -278,6 +280,7 @@ export function promptVars(
 			noGit ? undefined : branch,
 			undefined,
 			!!plan.checks?.length,
+			!!plan.criteria,
 		),
 		finish_now: finishNow(),
 	};
@@ -294,12 +297,15 @@ export function finishRule(
 	branch: string | undefined,
 	timed?: { leftMs: number; warnMinutes: number },
 	checked = false,
+	structured = false,
 ): string {
-	const signed = checked
-		? `all required approved checks pass on current delivery and @${verifier} submits sufficient coverage via submit_verification (Bash and board posts are not evidence)`
-		: branch
-			? `@${verifier} has signed off on a commit of \`${branch}\`, saying which commit`
-			: `@${verifier} has signed off on the workers' files as they are now`;
+	const signed = structured
+		? `all required checks pass on current delivery and every mandatory criterion is verified by @${verifier} via report_acceptance with current evidence or explicitly waived by the user. Use list_acceptance; Bash, handoffs and posts are not evidence`
+		: checked
+			? `all required approved checks pass on current delivery and @${verifier} submits sufficient coverage via submit_verification (Bash and board posts are not evidence)`
+			: branch
+				? `@${verifier} has signed off on a commit of \`${branch}\`, saying which commit`
+				: `@${verifier} has signed off on the workers' files as they are now`;
 	if (!timed) return `Call swarm_finish when ${signed}.`;
 	return [
 		`This run has a time budget: about ${minutesOf(timed.leftMs)} minutes remain.`,
@@ -467,6 +473,10 @@ export class SwarmController implements SwarmSource {
 	results: RunResults | undefined;
 	private provider?: CandidateProvider;
 	private verification?: Verification;
+	private acceptance?: Acceptance;
+	private observed?: DeliveryRevision;
+	private unavailable?: string;
+	private observing?: Promise<void>;
 	private lane?: JudgmentLane;
 	private judgment?: Judgment;
 	private accepted?: Assessment;
@@ -556,6 +566,9 @@ export class SwarmController implements SwarmSource {
 			startedAt: this.startedAt,
 			now,
 			members: views,
+			...(this.acceptance
+				? { acceptance: this.acceptance.snapshot(this.verification, this.observed, this.unavailable) }
+				: {}),
 			posts: [...this.board.entries],
 			...(this.stall ? { stall: this.stall } : {}),
 			...(this.monitorCheckedAt ? { monitorCheckedAt: this.monitorCheckedAt } : {}),
@@ -738,7 +751,12 @@ export class SwarmController implements SwarmSource {
 		const approved = preflight(plan);
 		if (approved.checks?.length)
 			Object.defineProperty(plan, "checks", { value: approved.checks, writable: false, configurable: false });
+		if (approved.criteria) {
+			Object.defineProperty(plan, "criteria", { value: approved.criteria, writable: false, configurable: false });
+			this.acceptance = new Acceptance(this.runDir, plan);
+		}
 		try {
+			this.acceptance?.initialize();
 			this.startup = this.startMembers(plan);
 			await this.startup;
 		} catch (err) {
@@ -788,8 +806,8 @@ export class SwarmController implements SwarmSource {
 			this.verification = new Verification(this.runDir, this.runId, this.provider, plan.checks, warn);
 			this.lane = new JudgmentLane(this.provider, join(this.runDir, "scratch", this.verifierId), warn);
 			const sections = { ...this.prompts.sections };
-			sections["role: verifier"] = sections["evidence: verifier"];
-			sections["wake: coordinator"] = sections["evidence: coordinator"];
+			sections["role: verifier"] = sections[this.acceptance ? "acceptance: verifier" : "evidence: verifier"];
+			sections["wake: coordinator"] = sections[this.acceptance ? "acceptance: coordinator" : "evidence: coordinator"];
 			this.prompts = { ...this.prompts, sections };
 		}
 		if (this.closing) throw new Error("Swarm stopped during startup");
@@ -969,7 +987,9 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
 				PI_SWARM_CAPABILITY: m.capability,
-				PI_SWARM_VERIFICATION: this.verification && m.plan.role === "verifier" ? "standalone" : undefined,
+				PI_SWARM_VERIFICATION:
+					this.verification && m.plan.role === "verifier" ? (this.acceptance ? "criteria" : "standalone") : undefined,
+				PI_SWARM_ACCEPTANCE: this.acceptance ? "1" : undefined,
 				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
 				// A private temp folder: the member may write there and nowhere else outside its workspace.
 				PI_SWARM_SCRATCH: scratch,
@@ -1064,11 +1084,89 @@ export class SwarmController implements SwarmSource {
 		return guard;
 	}
 
-	private async operation(m: Member, req: Operation, guard: () => void): Promise<{ data: unknown }> {
+	/** Refresh independently of board cursors. Rendering a snapshot never initiates I/O. */
+	private refreshAcceptance(): Promise<void> {
+		if (!this.acceptance || !this.provider || !this.live()) return Promise.resolve();
+		this.observing ??= this.provider
+			.observe()
+			.then(
+				(source) => {
+					if (this.live()) this.observed = source.revision;
+				},
+				(err: Error) => {
+					if (this.live()) {
+						this.observed = undefined;
+						this.unavailable = err.message;
+					}
+				},
+			)
+			.finally(() => {
+				this.observing = undefined;
+				if (this.live()) this.emit();
+			});
+		return this.observing;
+	}
+
+	async listAcceptance(): Promise<AcceptanceSnapshot> {
+		await this.refreshAcceptance();
+		if (!this.live() || !this.acceptance) throw new Error("No running structured swarm");
+		return this.acceptance.snapshot(this.verification, this.observed, this.unavailable);
+	}
+
+	/** Only the parent interactive confirmation calls this; never a board operation. */
+	amendAcceptance(change: Amendment): string {
+		if (change.runId !== this.runId || !this.live() || this.ending || !this.acceptance || !this.verification)
+			throw new Error("Swarm changed or ending");
+		const event = this.acceptance.amend(this.verification, change);
+		if (!event) return "Criteria unchanged";
+		// Scope consumers extend this one committed event and recipient set, never replay the board.
+		const warning = this.notice(event.text, event.recipients);
+		this.emit();
+		return warning ?? event.text;
+	}
+
+	private async operation(
+		m: Member,
+		req: Operation,
+		guard: () => void,
+	): Promise<import("../board/socket.ts").BoardReply> {
 		guard();
 		const v = this.verification;
-		if (!v || m.plan.role !== "verifier" || m.plan.id !== this.verifierId) throw new Error("Verifier only");
 		const actor = { actor: m.plan.id, generation: m.generation };
+		if (req.op === "list_acceptance") {
+			const acceptance = await this.listAcceptance();
+			guard();
+			return { acceptance };
+		}
+		if (req.op === "report_acceptance") {
+			const a = this.acceptance;
+			if (!a || !v) throw new Error("No structured criteria");
+			if (req.kind === "implemented" ? m.plan.role !== "worker" : actor.actor !== this.verifierId)
+				throw new Error("Unauthorized acceptance role");
+			const source = req.kind === "verified" ? await v.provider.ready() : await v.provider.observe();
+			guard();
+			if (req.revision !== source.revision.token) throw new Error("Stale delivery revision");
+			if (req.kind === "verified") await this.lane!.validate(source.revision, guard);
+			guard();
+			const changed = a.report(v, actor, source.revision, req);
+			this.observed = source.revision;
+			const row = a.snapshot(v, this.observed).rows.find((r) => r.criterion.id === req.criterionId)!;
+			const to =
+				req.kind === "implemented"
+					? [this.verifierId]
+					: req.kind === "gap"
+						? [row.criterion.owner, "coordinator"]
+						: ["coordinator"];
+			const warning = changed
+				? this.notice(
+						`${req.criterionId} r${row.criterionRevision}: @${actor.actor} reported ${req.kind} · ${req.note}`,
+						to,
+					)
+				: undefined;
+			if (changed) this.emit();
+			return { data: { row, changed, warning } };
+		}
+		if (!v || m.plan.role !== "verifier" || m.plan.id !== this.verifierId) throw new Error("Verifier only");
 		if (req.op === "cancel_check")
 			return { data: { cancelled: v.cancel("tool abort", { ...actor, nonce: req.nonce }) } };
 		if (req.op === "run_verification_check") {
@@ -1077,7 +1175,19 @@ export class SwarmController implements SwarmSource {
 					? undefined
 					: (this.endingAt ?? this.deadline) + this.opts.policy.finalMinutes * 60000 - this.mono();
 			const receipt = await v
-				.run({ ...actor, checkId: req.checkId, nonce: req.nonce, guard, remainingMs })
+				.run({
+					...actor,
+					checkId: req.checkId,
+					nonce: req.nonce,
+					guard,
+					remainingMs,
+					capture: this.acceptance
+						? (revision) => {
+								this.observed = revision;
+								return this.acceptance!.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required);
+							}
+						: undefined,
+				})
 				.finally(() => {
 					this.pump();
 					this.emit();
@@ -1085,6 +1195,7 @@ export class SwarmController implements SwarmSource {
 			const { argv: _argv, setup, ...data } = receipt;
 			return { data: { ...data, ...(setup ? { setup: { ...setup, argv: undefined } } : {}) } };
 		}
+		if (this.acceptance) throw new Error("Use report_acceptance, not submit_verification");
 		if (req.op !== "submit_verification") throw new Error("Unsupported operation");
 		const candidate = await v.provider.ready();
 		guard();
@@ -1300,7 +1411,7 @@ export class SwarmController implements SwarmSource {
 
 	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
 	coordinatorPrompt(): string {
-		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars());
+		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars()) + this.criteriaBrief();
 	}
 
 	/**
@@ -1309,7 +1420,10 @@ export class SwarmController implements SwarmSource {
 	 */
 	coordinatorWake(): string {
 		const wake = section(this.prompts, "wake: coordinator", this.coordinatorVars()) ?? "";
-		return this.verification && !wake.includes(this.finishRule()) ? `${wake} ${this.finishRule()}` : wake;
+		return (
+			(this.verification && !wake.includes(this.finishRule()) ? `${wake} ${this.finishRule()}` : wake) +
+			this.criteriaBrief()
+		);
 	}
 
 	/** Milliseconds left in a timed run; undefined without a time limit or before it starts. */
@@ -1332,6 +1446,7 @@ export class SwarmController implements SwarmSource {
 			this.noGit ? undefined : this.branch,
 			leftMs === undefined ? undefined : { leftMs, warnMinutes: this.opts.policy.warnMinutes },
 			!!this.verification,
+			!!this.acceptance,
 		);
 	}
 
@@ -1442,7 +1557,7 @@ export class SwarmController implements SwarmSource {
 		const posted = Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0));
 		if (this.verification) {
 			const source = await this.verification.provider.observe().catch(() => undefined);
-			return `${posted}:${source?.revision.token}:${this.verification.version}`;
+			return `${posted}:${source?.revision.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}`;
 		}
 		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
 	}
@@ -1636,13 +1751,29 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
+	private criteriaBrief(member?: Member) {
+		if (!this.acceptance) return "";
+		const rows = this.acceptance.snapshot(this.verification, this.observed).rows;
+		const labels = rows.map(
+			(r) =>
+				`${r.criterion.id} r${r.criterionRevision} @${r.criterion.owner} ${r.status}${r.assessmentCurrent && r.assessment?.kind === "gap" ? ` gap: ${r.assessment.note.slice(0, 120)}` : ""}`,
+		);
+		const action =
+			member?.plan.role === "worker"
+				? " Use report_acceptance kind implemented with a handoff note for your own work, not a pass."
+				: "";
+		return `\n\nCurrent criteria: ${labels.join("; ")}. Use list_acceptance for authoritative requirements, revisions, assignments and gaps, not old briefs.${action}`;
+	}
+
 	private verificationBrief(m: Member) {
 		const v = this.verification;
-		if (!v || m.plan.role !== "verifier") return "";
+		if (!v || m.plan.role !== "verifier") return this.criteriaBrief(m);
 		const checks = v.checks.map((c) => {
 			const r = v.latest(c.id);
 			return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
 		});
+		if (this.acceptance)
+			return `${this.criteriaBrief(m)} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
 		return `\n\nApproved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
 	}
 
@@ -1664,7 +1795,12 @@ export class SwarmController implements SwarmSource {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 			...this.finishVars(),
 		});
-		return [`New posts for you on the swarm board: ${which}.`, this.checkoutNote(latest), wake]
+		return [
+			`New posts for you on the swarm board: ${which}.`,
+			this.checkoutNote(latest),
+			wake,
+			m.plan.role === "worker" ? this.criteriaBrief(m) : "",
+		]
 			.filter(Boolean)
 			.join("\n\n");
 	}
@@ -1707,7 +1843,7 @@ export class SwarmController implements SwarmSource {
 	 */
 	private async signOffNote(e: BoardEntry): Promise<string | undefined> {
 		if (this.verification && e.from === this.verifierId && e.kind === "result")
-			return "Handoff posted. Only approved receipts and submit_verification count.";
+			return `Handoff posted. Only approved receipts and ${this.acceptance ? "report_acceptance" : "submit_verification"} count.`;
 		const cov = this.covered.get(e.seq);
 		if (cov) {
 			if (cov.gap) return `This sign-off does not count: ${cov.gap.text}`;

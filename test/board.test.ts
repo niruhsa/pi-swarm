@@ -131,6 +131,25 @@ describe("board socket", () => {
 		try {
 			for (const req of [
 				{ op: "oops" },
+				{ op: "list_acceptance", member: "v" },
+				...[
+					{ kind: "waive" },
+					{ actor: "user" },
+					{ criterionId: "AC-00" },
+					{ expectedCriterionRevision: 0 },
+					{ note: " " },
+					{ note: "x".repeat(1001) },
+					{ attemptIds: ["E-1", "E-1"] },
+					{ attemptIds: ["file"] },
+				].map((extra) => ({
+					op: "report_acceptance",
+					criterionId: "AC-1",
+					expectedCriterionRevision: 1,
+					kind: "verified",
+					revision: "1:abc",
+					note: "observed",
+					...extra,
+				})),
 				{ op: "read", limit: -1 },
 				{ op: "post", draft: { text: "@verifier", explicit: true } },
 				{ op: "run_verification_check", nonce: "a".repeat(32), checkId: "test", argv: ["ls"] },

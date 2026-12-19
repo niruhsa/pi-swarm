@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
+import { Acceptance, type Amendment } from "../src/controller/acceptance.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, isSleep, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
 import { buildPlan, normalizeChecks, savedPlanInput } from "../src/plan.ts";
 import { FixtureSource } from "../src/source.ts";
 import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
+import { manageCriteria } from "../src/ui/acceptance.ts";
 import { plainTheme } from "../src/ui/plain.ts";
 
 interface Message {
@@ -271,7 +273,14 @@ describe("extension wiring", () => {
 		expect([...f.commands.keys()]).toEqual(["swarm"]);
 		expect([...f.shortcuts.keys()].sort()).toEqual(["alt+s", "alt+t", "alt+w"]);
 		expect(f.renderers).toEqual(new Set(["swarm-plan", "swarm-open", "swarm-status"]));
-		expect([...f.tools.keys()].sort()).toEqual(["post_message", "read_board", "swarm_finish", "swarm_plan"]);
+		expect([...f.tools.keys()].sort()).toEqual([
+			"list_acceptance",
+			"post_message",
+			"read_board",
+			"swarm_finish",
+			"swarm_plan",
+		]);
+		expect(f.active()).not.toContain("list_acceptance");
 		expect(f.active()).toEqual(["read", "bash"]);
 	});
 
@@ -298,7 +307,7 @@ describe("extension wiring", () => {
 			return { editor, submitted, type };
 		};
 
-		it.each(["board", "status", "triage", "stop", "demo"])(
+		it.each(["board", "status", "criteria", "triage", "stop", "demo"])(
 			"a fully typed /swarm %s runs on the first Enter",
 			async (sub) => {
 				const { submitted, type } = editorFor();
@@ -461,6 +470,74 @@ describe("extension wiring", () => {
 			}
 		},
 	);
+
+	it("requires explicit parent approval, rejects stale dialogs and displays the full new binding", async () => {
+		const f = fakePi();
+		const criterion = {
+			id: "AC-1",
+			owner: "worker-1",
+			mandatory: true,
+			expected: "five",
+			verification: { checkIds: ["sum"], procedure: "run" },
+		};
+		const check = { id: "sum", required: false, result: "exit-code" as const, argv: ["node", "sum.mjs"] };
+		const plan = buildPlan(
+			savedPlanInput({ ...f.planArgs(), criteria: [criterion], checks: [check] }),
+			fixturePlan().model,
+		);
+		const view = new Acceptance(f.ctx.cwd, plan).snapshot();
+		const changes: Amendment[] = [];
+		const swarm = {
+			runId: "run",
+			snapshot: () => ({ plan, acceptance: view }),
+			listAcceptance: async () => structuredClone(view),
+			amendAcceptance: (c: Amendment) => {
+				changes.push(c);
+				return "saved";
+			},
+		} as unknown as LiveSwarm;
+		const run = () => manageCriteria(f.ctx as never, swarm, () => swarm);
+		let action = "Waive";
+		const titles: string[] = [];
+		Object.assign(f.ctx.ui, {
+			select: async (title: string, choices: string[]) => {
+				titles.push(title);
+				return choices.includes(action) ? action : choices[0];
+			},
+			input: async () => "defer",
+			confirm: async () => false,
+		});
+		await run();
+		Object.assign(f.ctx.ui, {
+			confirm: async () => {
+				view.serial++;
+				return true;
+			},
+		});
+		await expect(run()).rejects.toThrow(/changed/);
+		expect(changes).toEqual([]);
+		Object.assign(f.ctx.ui, {
+			confirm: async () => true,
+			editor: async () =>
+				JSON.stringify({
+					criterion: { ...criterion, verification: { procedure: "new probe", checkIds: ["new"] } },
+					check: { ...check, id: "new", argv: ["node", "new.mjs"] },
+				}),
+		});
+		await run();
+		expect(changes[0]).toMatchObject({
+			runId: "run",
+			criterionId: "AC-1",
+			criterionRevision: 1,
+			action: "waive",
+			reason: "defer",
+		});
+		action = "Edit";
+		await run();
+		expect(changes[1]).toMatchObject({ action: "edit", check: { id: "new", required: false } });
+		for (const value of ["Before:", "After:", "Affected: AC-1", "OS privileges", "new.mjs"])
+			expect(titles.join(" ")).toContain(value);
+	});
 
 	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {
 		const f = fakePi();

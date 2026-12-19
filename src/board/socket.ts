@@ -12,7 +12,21 @@ import type { BoardDraft, BoardPage } from "./store.ts";
 const strict = { additionalProperties: false };
 const nonce = Type.String({ pattern: "^[a-f0-9-]{32,64}$" });
 const fingerprints = Type.Record(Type.String(), Type.String({ maxLength: 128 }));
+export const reportFields = {
+	criterionId: Type.String({ pattern: "^AC-[1-9][0-9]{0,11}$" }),
+	expectedCriterionRevision: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+	revision: Type.String({ minLength: 1, maxLength: 128 }),
+	kind: Type.Union([Type.Literal("implemented"), Type.Literal("verified"), Type.Literal("gap")]),
+	note: Type.String({ minLength: 1, maxLength: 1000, pattern: "\\S" }),
+	attemptIds: Type.Optional(
+		Type.Array(Type.String({ pattern: "^E-[1-9][0-9]{0,3}$" }), { minItems: 1, maxItems: 16, uniqueItems: true }),
+	),
+};
+export const reportSchema = Type.Object(reportFields, strict);
+export type AcceptanceReport = Type.Static<typeof reportSchema>;
 const Operation = Type.Union([
+	Type.Object({ op: Type.Literal("list_acceptance") }, strict),
+	Type.Object({ op: Type.Literal("report_acceptance"), ...reportFields }, strict),
 	Type.Object(
 		{ op: Type.Literal("run_verification_check"), checkId: Type.String({ minLength: 1, maxLength: 48 }), nonce },
 		strict,
@@ -93,6 +107,7 @@ export type BoardRequest =
 
 /** A reply; `note` is a line from the controller for the member (where its checkout is, say). */
 export type BoardReply = (
+	| { acceptance: import("../controller/acceptance.ts").AcceptanceSnapshot }
 	| { data: unknown }
 	| { entry: BoardEntry }
 	| { page: BoardPage }

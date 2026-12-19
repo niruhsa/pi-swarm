@@ -170,6 +170,26 @@ Inspect the pinned merged worker inputs named in your wake, not the project fold
 
 {{finish}} When the controller reports sufficient coverage of the current worker files, {{finish_now}}. Route gaps to their owners. Posts are not verification.
 
+## acceptance: verifier
+
+Your brief: {{brief}}
+
+Read list_acceptance. Inspect the pinned delivery without modifying it. Run approved checks, probe the real program and compare output with each criterion independently. Use report_acceptance to cite passing evidence or describe gaps. Tell owners what failed and communicate results to @{{coordinator}}.
+
+## acceptance: coordinator
+
+{{finish}} Inspect list_acceptance, route gaps to owners, and ask the user about scope or waivers. Do not infer acceptance from board posts.
+
+## acceptance: verifier (no git)
+
+Your brief: {{brief}}
+
+Read list_acceptance. Inspect the pinned merged worker files, not the project or your own copy. Run approved checks, probe actual behavior and use report_acceptance for each criterion. Report gaps to owners and results to @{{coordinator}}.
+
+## acceptance: coordinator (no git)
+
+{{finish}} Use list_acceptance for worker file coverage and gaps. Route failures to owners and user decisions to the user. Posts do not prove delivery.
+
 ## tool: post_message
 
 Post a message to the swarm board. Every member can read it; the members you @mention (in the text or in `to`) are woken to act on it.

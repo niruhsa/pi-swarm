@@ -13,8 +13,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { BoardClient } from "../src/board/socket.ts";
+import type { CandidateProvider } from "../src/controller/candidate.ts";
 import {
 	COORDINATOR_POSTS_PER_TURN,
 	type FinishRefusal,
@@ -22,6 +23,7 @@ import {
 	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
+import * as planning from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -1445,6 +1447,7 @@ describe("SwarmController with real Pi children", () => {
 	describe.skipIf(process.platform === "win32")("checked delivery", () => {
 		afterEach(() => {
 			hook = undefined;
+			vi.restoreAllMocks();
 		});
 		const check = {
 			id: "probe",
@@ -1459,7 +1462,22 @@ describe("SwarmController with real Pi children", () => {
 			tool: "submit_verification",
 			args: { attemptIds: [id], verdict, note: "Exercised normal and empty inputs" },
 		});
-		async function checked(kind: "git" | "folder" | "unborn" = "git", code = "console.log('ok')") {
+		const criterion = {
+			id: "AC-1",
+			owner: "worker-1",
+			expected: "returns five",
+			mandatory: true,
+			verification: { procedure: "check output", checkIds: ["probe"] },
+		};
+		// Until A4, exercise the controller below the public activation gate only.
+		const validate = planning.preflight;
+		async function checked(
+			kind: "git" | "folder" | "unborn" = "git",
+			code = "console.log('ok')",
+			overrides: Partial<SwarmPlan> = {},
+			policy: Partial<SwarmPolicy> = {},
+		) {
+			if (overrides.criteria) vi.spyOn(planning, "preflight").mockImplementation((p) => validate(p, false));
 			const cwd = kind === "git" ? repo() : mkdtempSync(join(tmpdir(), "swarm-checked-"));
 			if (kind === "unborn") {
 				for (const args of [
@@ -1470,8 +1488,8 @@ describe("SwarmController with real Pi children", () => {
 					execFileSync("git", args, { cwd });
 				writeFileSync(join(cwd, "seed"), "seed");
 			}
-			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check] };
-			const c = controller(cwd, {}, [], undefined, undefined, { plan: planChecked, finishGraceMs: 500 });
+			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check], ...overrides };
+			const c = controller(cwd, policy, [], undefined, undefined, { plan: planChecked, finishGraceMs: 500 });
 			let calls: Call[] = [];
 			const replies: string[] = [];
 			hook = (r) => {
@@ -1480,7 +1498,7 @@ describe("SwarmController with real Pi children", () => {
 				replies.push(JSON.stringify(r.messages.at(-1)));
 				const next = calls[r.step - 1];
 				if (!next) return { tool: "swarm_wait" };
-				if (next.tool === "submit_verification")
+				if (next.tool === "submit_verification" || next.tool === "report_acceptance")
 					return {
 						...next,
 						args: { ...next.args, revision: /revision.token=(\d+:[a-f0-9]+)/.exec(r.lastUser)?.[1] ?? "missing" },
@@ -1503,6 +1521,78 @@ describe("SwarmController with real Pi children", () => {
 			};
 			return { c, cwd, head, worker, file, wake };
 		}
+		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
+			const extra = { ...plan().members[1]!, id: "other" };
+			const { c } = await checked(
+				"git",
+				undefined,
+				{ criteria: [criterion], members: [...plan().members, extra] },
+				{ board: { wake: ["channel", "thread"] } },
+			);
+			await until(() => parked(c, "other"));
+			const view = await c.listAcceptance();
+			expect(c.coordinatorWake()).toMatch(/report_acceptance.*AC-1.*list_acceptance/s);
+			expect(c.finishRule()).not.toContain("submit_verification");
+			const baseline = JSON.parse(readFileSync(join(c.runDir, "plan.json"), "utf8"));
+			const other = () => c.snapshot().members.find((m) => m.id === "other")!.wakes;
+			const before = other();
+			c.amendAcceptance({
+				runId: c.runId,
+				serial: view.serial,
+				criteriaVersion: 1,
+				criterionId: "AC-1",
+				criterionRevision: 1,
+				action: "edit",
+				criterion: { ...criterion, expected: "five not six @other" },
+			});
+			expect(c.board.entries.at(-1)?.to).toEqual(["worker-1", "verifier"]);
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			expect(other()).toBe(before);
+			expect(JSON.parse(readFileSync(join(c.runDir, "plan.json"), "utf8"))).toEqual(baseline);
+			const state = c as unknown as {
+				provider: CandidateProvider;
+				server: { path: string };
+				members: Map<string, { capability: string; admitted?: number }>;
+			};
+			hook = (r) => (!r.step ? { tool: "read_board", delayMs: 1500 } : { tool: "swarm_wait" });
+			const member = state.members.get("worker-1")!;
+			const client = new BoardClient(state.server.path, "worker-1", member.capability);
+			try {
+				c.wake("worker-1");
+				await until(() => !!member.admitted);
+				const req = {
+					op: "report_acceptance" as const,
+					kind: "implemented" as const,
+					criterionId: "AC-1",
+					expectedCriterionRevision: 2,
+					revision: view.revision!.token,
+					note: "ready",
+				};
+				await expect(client.request({ ...req, kind: "gap" })).rejects.toThrow(/Unauthorized/);
+				let release!: () => void;
+				const barrier = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const observe = state.provider.observe.bind(state.provider);
+				const spy = vi.spyOn(state.provider, "observe").mockImplementationOnce(async () => {
+					await barrier;
+					return observe();
+				});
+				const late = expect(client.request(req)).rejects.toThrow(/expired|closed/);
+				await until(() => spy.mock.calls.length > 0);
+				const replacing = c.replace("worker-1");
+				await until(() => !member.admitted);
+				release();
+				await late;
+				await replacing;
+				await until(() => parked(c, "worker-1"));
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.system).toContain("AC-1 r2 @worker-1 pending");
+				expect(c.snapshot().acceptance?.serial).toBe(1);
+			} finally {
+				client.close();
+			}
+		}, 60000);
+
 		it("refuses failed approved command despite git status, result post and confident verdict", async () => {
 			const { c, wake, head } = await checked("git", "process.exit(4)");
 			const reply = await wake(

@@ -204,6 +204,7 @@ export interface SwarmPlan {
 }
 
 export interface SwarmSnapshot {
+	acceptance?: import("./controller/acceptance.ts").AcceptanceSnapshot;
 	plan: SwarmPlan;
 	phase: "planned" | "running" | "stalled" | "done" | "stopped";
 	startedAt: number;

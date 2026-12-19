@@ -9,6 +9,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import type { AcceptanceSnapshot, Amendment } from "./controller/acceptance.ts";
 import { type Completion, completionText } from "./controller/completion.ts";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
@@ -40,6 +41,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "./types.ts";
+import { acceptanceLines, manageCriteria } from "./ui/acceptance.ts";
 import { BoardView } from "./ui/board.ts";
 import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
@@ -54,6 +56,7 @@ const COORDINATOR_TOOLS = ["post_message", "read_board", "swarm_finish"];
 export const SUBCOMMANDS: readonly { name: string; description: string }[] = [
 	{ name: "board", description: "Open the swarm board (alt+s)" },
 	{ name: "status", description: "Show members, tokens and cost" },
+	{ name: "criteria", description: "Inspect or amend approved acceptance criteria" },
 	{ name: "triage", description: "Open stall triage (alt+t)" },
 	{ name: "stop", description: "Stop the swarm, or one member: /swarm stop @worker-1" },
 	{ name: "plan", description: "Start a saved plan for approval: /swarm plan <file.json>" },
@@ -93,6 +96,8 @@ export const checkoutWarning = (r: Ended): string =>
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
+	listAcceptance?(): Promise<AcceptanceSnapshot>;
+	amendAcceptance?(change: Amendment): string;
 	snapshot(): SwarmSnapshot;
 	start(): Promise<void>;
 	stop(): Promise<Ended>;
@@ -308,6 +313,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let repliesSinceTurnEnd = 0;
 		// Waits for members' posts in the coordinator's current turn (see COORDINATOR_WAITS_PER_TURN).
 		let waits = 0;
+		let lastAcceptance: string | undefined;
 		// The pages read_board returned in this turn, by position asked for (after, limit), with the last
 		// post each held: the same position again with no newer post is a poll, not progress.
 		const pagesThisTurn = new Map<string, number>();
@@ -340,6 +346,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		// Keep the tray and footer status in step with whichever source is showing.
 		const refresh = () => {
+			if (live && !running() && pi.getActiveTools().includes("list_acceptance"))
+				pi.setActiveTools(pi.getActiveTools().filter((tool) => tool !== "list_acceptance"));
 			const ctx = uiCtx;
 			if (!ctx?.hasUI) return;
 			const snap = active();
@@ -460,6 +468,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			repliesSinceTurnEnd = 0;
 			waits = 0;
 			pagesThisTurn.clear();
+			lastAcceptance = undefined;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
@@ -732,7 +741,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			swarm.recordCoordinatorUsage(turnUsage);
 			await swarm.start();
 			startedCards.add(cardId);
-			pi.setActiveTools([...new Set([...pi.getActiveTools(), ...COORDINATOR_TOOLS])]);
+			pi.setActiveTools([
+				...new Set([
+					...pi.getActiveTools(),
+					...COORDINATOR_TOOLS,
+					...(plan.criteria && running() ? ["list_acceptance"] : []),
+				]),
+			]);
 			trayHidden = false;
 			if (ctx.hasUI) showTray(ctx);
 			refresh();
@@ -901,6 +916,26 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!s) throw new Error("No swarm is running");
 			return s;
 		};
+
+		pi.registerTool({
+			name: "list_acceptance",
+			label: "List acceptance criteria",
+			defaultActive: false,
+			description:
+				"Read current acceptance criteria, ownership, check references, waivers and gaps. Does not advance the board cursor. Do not poll.",
+			parameters: Type.Object({}, { additionalProperties: false }),
+			executionMode: "sequential",
+			async execute() {
+				const swarm = needLive();
+				if (!swarm.listAcceptance || !swarm.snapshot().acceptance) throw new Error("No structured criteria");
+				const summary = JSON.stringify(await swarm.listAcceptance());
+				const repeat = lastAcceptance === summary;
+				lastAcceptance = summary;
+				if (!repeat) return { content: text(summary), details: {} };
+				const w = waited("Acceptance criteria and receipts unchanged.");
+				return { content: text(`${summary}\n${w.note}`), details: {}, ...(w.endTurn ? { terminate: true } : {}) };
+			},
+		});
 
 		pi.registerTool({
 			name: "post_message",
@@ -1109,15 +1144,24 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}
 		};
 
-		const showStatus = (ctx: ExtensionContext) => {
+		const showStatus = async (ctx: ExtensionContext) => {
 			const snap = requireSwarm(ctx);
 			if (!snap) return;
+			if (snap.acceptance)
+				await running()
+					?.listAcceptance?.()
+					.catch(() => undefined);
 			pi.appendEntry("swarm-status", { at: snap.now });
 		};
 		pi.registerEntryRenderer("swarm-status", (_entry, _options, theme) => ({
 			render: (width: number) => {
 				const snap = active();
-				return snap ? trayLines(kitFor(theme), snap, policy, width) : [theme.fg("muted", "no swarm running")];
+				return snap
+					? [
+							...trayLines(kitFor(theme), snap, policy, width),
+							...(snap.acceptance ? acceptanceLines(snap.acceptance, width) : []),
+						]
+					: [theme.fg("muted", "no swarm running")];
 			},
 			invalidate() {},
 		}));
@@ -1227,7 +1271,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		pi.registerCommand("swarm", {
-			description: "Plan and start a swarm: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>",
+			description:
+				"Plan and start a swarm: /swarm <goal> · board · status · criteria · triage · stop [@member] · demo <scene>",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 				const [sub, rest] = prefix.split(/\s+/, 2);
 				if (sub === "demo" && rest !== undefined) {
@@ -1250,12 +1295,26 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				switch (sub) {
 					case "":
 						if (active()) return showStatus(ctx);
-						ctx.ui.notify("Usage: /swarm <goal> · board · status · triage · stop [@member] · demo <scene>", "info");
+						ctx.ui.notify(
+							"Usage: /swarm <goal> · board · status · criteria · triage · stop [@member] · demo <scene>",
+							"info",
+						);
 						return;
 					case "board":
 						return openBoard(ctx);
 					case "status":
 						return showStatus(ctx);
+					case "criteria": {
+						const swarm = running();
+						if (!ctx.hasUI || !swarm?.snapshot().acceptance)
+							return ctx.ui.notify("No interactive structured swarm running.", "info");
+						try {
+							await manageCriteria(ctx, swarm, running);
+						} catch (err) {
+							ctx.ui.notify(`Criteria unchanged: ${(err as Error).message}`, "error");
+						}
+						return;
+					}
 					case "triage":
 						return openTriage(ctx);
 					case "stop":
