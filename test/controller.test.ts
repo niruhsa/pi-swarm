@@ -1593,6 +1593,191 @@ describe("SwarmController with real Pi children", () => {
 			}
 		}, 60000);
 
+		const verified = (id = "E-1", criterionId = "AC-1", expectedCriterionRevision = 1) => ({
+			tool: "report_acceptance",
+			args: { criterionId, expectedCriterionRevision, kind: "verified", note: "observed five", attemptIds: [id] },
+		});
+		const waive = (c: SwarmController, criterionId = "AC-1") => {
+			const view = c.snapshot().acceptance!;
+			return c.amendAcceptance({
+				action: "waive",
+				runId: c.runId,
+				serial: view.serial,
+				criteriaVersion: view.criteriaVersion,
+				criterionId,
+				criterionRevision: 1,
+				reason: "explicitly deferred",
+			});
+		};
+		it("does not replace failed required evidence with a board post, successful Bash, or a criterion waiver", async () => {
+			const { c, wake } = await checked("git", "process.exit(3)", { criteria: [criterion] });
+			const reply = await wake(
+				runCheck,
+				{ tool: "bash", args: { command: "cd judgment-*/workspace && git status" } },
+				{ tool: "post_message", args: { kind: "result", text: "Verified AC-1! @coordinator" } },
+				verified(),
+			);
+			expect(reply).toContain("working tree clean");
+			expect(reply).toContain("eligible passes");
+			expect((await c.finishCheck()).join()).toContain("acceptance/AC-1");
+			waive(c);
+			const refusal = (await c.finish("ok")) as FinishRefusal;
+			expect(refusal.refused).toContain("probe: failed");
+			expect(refusal.refused).not.toContain("acceptance/AC-1");
+			expect(await c.finish("blocked", "cannot repair now")).toMatchObject({
+				outcome: "done",
+				completion: { status: "incomplete" },
+				acceptance: {
+					counts: { verified: 0, waived: 1 },
+					rows: [{ status: "waived", waiver: { actor: "user", reason: "explicitly deferred" } }],
+				},
+			});
+		}, 60000);
+		it("requires judgment after each admission, leaves optional misses visible and preserves final facts", async () => {
+			const marker = join(mkdtempSync(join(tmpdir(), "probe-")), "fail");
+			const { c, wake } = await checked(
+				"git",
+				`if(require('fs').existsSync(${JSON.stringify(marker)})) process.exit(1);console.log(5)`,
+				{ criteria: [criterion, { ...criterion, id: "AC-2", mandatory: false }] },
+			);
+			expect(await wake({ tool: "list_acceptance" }, runCheck)).toContain("criterionRevision");
+			expect((await c.finishCheck()).join()).toMatch(/acceptance\/AC-1.*assessment needed/);
+			expect(await wake(verified())).toContain("observed five");
+			expect(await c.finishCheck()).toEqual([]);
+			writeFileSync(marker, "fail");
+			await wake(runCheck);
+			expect((await c.finishCheck()).join()).toMatch(/failed.*AC-1.*recheck needed/);
+			rmSync(marker);
+			expect(await wake(runCheck, verified())).toContain("eligible passes");
+			expect((await c.finishCheck()).join()).toContain("AC-1");
+			await wake(verified("E-3"));
+			await c.replace("verifier");
+			await until(() => parked(c, "verifier"));
+			c.setCoordinatorBusy(true);
+			const first = c.finish("verified");
+			expect(await c.finish("duplicate")).toHaveProperty("refused");
+			const result = (await first) as RunResults;
+			expect(result).toMatchObject({
+				completion: { status: "complete", gaps: [] },
+				acceptance: {
+					criteriaVersion: 1,
+					counts: { verified: 1, waived: 0, outstanding: 1 },
+					rows: [
+						{ status: "verified", assessment: { attemptIds: ["E-3"] } },
+						{ status: "pending", reason: "verifier assessment needed" },
+					],
+				},
+			});
+			expect(result.verification).not.toHaveProperty("judgment");
+			expect(() => waive(c)).toThrow(/ending/);
+			const original = JSON.stringify(result.acceptance);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 2 });
+			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).acceptance)).toBe(
+				original,
+			);
+		}, 90000);
+		it("allows a waived binding without running its non-global check; a failed board notification cannot undo it", async () => {
+			const { c } = await checked("git", undefined, { criteria: [criterion], checks: [{ ...check, required: false }] });
+			expect((await c.finishCheck()).join()).toMatch(/AC-1.*not_run/);
+			vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+				throw new Error("notification failed");
+			});
+			expect(waive(c)).toContain("Saved; board notification failed");
+			expect(await c.finish("deferred")).toMatchObject({
+				completion: { status: "complete-with-waivers", gaps: [] },
+				verification: { checks: [{ state: "not_run" }] },
+				acceptance: { counts: { verified: 0, waived: 1, outstanding: 0 } },
+			});
+		}, 60000);
+		it("keeps adjacent evidence usable on same-source scope changes but never transfers a pass to another delivery", async () => {
+			const { c, wake, cwd } = await checked("unborn", "console.log(5)", {
+				criteria: [criterion, { ...criterion, id: "AC-2" }],
+			});
+			await wake(runCheck, verified(), verified("E-1", "AC-2"));
+			expect(await c.finishCheck()).toEqual([]);
+			c.amendAcceptance({
+				action: "edit",
+				runId: c.runId,
+				criteriaVersion: 1,
+				serial: 2,
+				criterionId: "AC-1",
+				criterionRevision: 1,
+				criterion: { ...criterion, verification: { procedure: "read result", checkIds: ["fresh"] } },
+				check: { ...check, id: "fresh", required: false },
+			});
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			expect(await c.finishCheck()).toEqual([expect.stringMatching(/AC-1.*fresh: not_run/)]);
+			await wake({ tool: "run_verification_check", args: { checkId: "fresh" } }, verified("E-2", "AC-1", 2));
+			expect(await c.finishCheck()).toEqual([]);
+			c.board.subscribe((e) => {
+				if (e.from === "coordinator" && e.kind === "result") landFile(cwd, c.branch, "late", "drift");
+			});
+			const result = (await c.finish("all done")) as RunResults;
+			expect(result).toMatchObject({
+				completion: { status: "incomplete" },
+				acceptance: { criteriaVersion: 2, counts: { verified: 0, outstanding: 2 } },
+			});
+			expect(result.completion?.gaps.filter((g) => g.source === "acceptance").map((g) => g.id)).toEqual([
+				"AC-1",
+				"AC-2",
+			]);
+		}, 60000);
+		it("stales folder verdicts on coverage, conflicts, permissions and content; identical skipped exports remain incomplete", async () => {
+			const extra = { ...folderPlan().members[1]!, id: "extra" };
+			const { c, wake, cwd, file } = await checked("folder", "console.log(5)", {
+				criteria: [criterion],
+				members: [...folderPlan().members, extra],
+			});
+			const second = join(c.runDir, "folders", "extra", "probe.cjs");
+			cpSync(file, second);
+			await wake(runCheck, verified());
+			expect(await c.finishCheck()).toEqual([]);
+			rmSync(second);
+			expect((await c.finishCheck()).join()).toMatch(/empty.*AC-1.*stale/);
+			writeFileSync(second, "different");
+			expect((await c.finishCheck()).join()).toMatch(/Conflicting.*AC-1/);
+			cpSync(file, second);
+			await wake(runCheck, verified("E-2"));
+			expect(await c.finishCheck()).toEqual([]);
+			for (const path of [file, second]) chmodSync(path, 0o755);
+			c.runMonitor();
+			await until(() => c.snapshot().acceptance?.counts.verified === 0);
+			for (const path of [file, second]) writeFileSync(path, "console.log(5);\n");
+			await wake(runCheck, verified("E-3"));
+			expect(await c.finishCheck()).toEqual([]);
+			const out = join(cwd, "swarm-output", c.runId, "worker-1");
+			mkdirSync(out, { recursive: true });
+			cpSync(file, join(out, "probe.cjs"));
+			const result = (await c.finish("checked")) as RunResults;
+			expect(result.completion).toMatchObject({
+				status: "incomplete",
+				gaps: expect.arrayContaining([expect.objectContaining({ id: "export" })]),
+			});
+			expect(result.output?.skipped).toContain("worker-1/probe.cjs");
+		}, 90000);
+		it("retains unmet criteria through timed final and user stop during an in-flight check and finish", async () => {
+			const { c } = await checked("git", undefined, { criteria: [criterion] });
+			c.finalRound();
+			expect(() => waive(c)).toThrow(/ending/);
+			expect(await c.finish("deadline")).toMatchObject({
+				outcome: "done",
+				completion: { status: "incomplete" },
+				acceptance: { counts: { outstanding: 1 } },
+			});
+			const { c: other } = await checked("git", "setTimeout(()=>{},10000)", { criteria: [criterion] });
+			hook = (r) => (!r.step ? runCheck : { tool: "swarm_wait" });
+			other.wake("verifier");
+			await until(() => existsSync(join(other.runDir, "evidence.jsonl")));
+			const pending = other.finish("not ready");
+			expect(await other.stop()).toMatchObject({
+				outcome: "stopped",
+				completion: { status: "incomplete" },
+				acceptance: { counts: { outstanding: 1 } },
+				verification: { checks: [{ eligible: false }] },
+			});
+			expect(await pending).toHaveProperty("refused");
+		}, 90000);
+
 		it("refuses failed approved command despite git status, result post and confident verdict", async () => {
 			const { c, wake, head } = await checked("git", "process.exit(4)");
 			const reply = await wake(
@@ -1699,6 +1884,43 @@ describe("SwarmController with real Pi children", () => {
 			},
 			60000,
 		);
+		it("preserves criteria on budget or failed startup and rejects checked shared/mixed layouts before branch creation", async () => {
+			vi.spyOn(planning, "preflight").mockImplementation((p) => validate(p, false));
+			for (const mixed of [false, true]) {
+				const cwd = repo();
+				const invalid = { ...plan(), criteria: [criterion], checks: [check] };
+				if (mixed) invalid.members.push({ ...invalid.members[1]!, id: "other" });
+				invalid.members[1]!.workspace.kind = "shared";
+				const blocked = controller(cwd, {}, [], undefined, undefined, { plan: invalid });
+				await expect(blocked.start()).rejects.toThrow(/shared/);
+				expect(execFileSync("git", ["branch", "--list", blocked.branch], { cwd, encoding: "utf8" })).toBe("");
+			}
+			const approved = { ...plan(), criteria: [criterion], checks: [check] };
+			const failed = track(
+				new SwarmController({
+					cwd: repo(),
+					plan: approved,
+					policy: DEFAULT_POLICY,
+					pi: { command: "missing-swarm-bin", args: [] },
+					memberExtension: MEMBER_EXT,
+				}),
+			);
+			await expect(failed.start()).rejects.toThrow(/Could not start/);
+			expect(failed.results).toMatchObject({
+				outcome: "failed",
+				completion: { status: "incomplete" },
+				acceptance: { criteriaVersion: 1, counts: { outstanding: 1 } },
+			});
+			const held = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, undefined, { plan: approved });
+			await held.start();
+			await until(() => !!held.results);
+			expect(held.results?.cannotGoOn?.missing.join()).toContain("acceptance/AC-1");
+			expect(held.results).toMatchObject({
+				outcome: "stopped",
+				completion: { status: "incomplete" },
+				acceptance: { counts: { outstanding: 1 } },
+			});
+		}, 60000);
 		it("fails closed on shared layout, startup failure and budget exhaustion", async () => {
 			const cwd = repo();
 			const invalid = plan();

@@ -151,6 +151,7 @@ interface Member {
 export interface RunResults {
 	completion?: Completion;
 	verification?: VerificationSummary;
+	acceptance?: AcceptanceSnapshot;
 	runId: string;
 	swarm: string;
 	goal: string;
@@ -480,7 +481,7 @@ export class SwarmController implements SwarmSource {
 	private lane?: JudgmentLane;
 	private judgment?: Judgment;
 	private accepted?: Assessment;
-	private finalFacts?: Pick<RunResults, "completion" | "verification">;
+	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance">;
 	private closing = false;
 	private startup?: Promise<void>;
 
@@ -567,7 +568,11 @@ export class SwarmController implements SwarmSource {
 			now,
 			members: views,
 			...(this.acceptance
-				? { acceptance: this.acceptance.snapshot(this.verification, this.observed, this.unavailable) }
+				? {
+						acceptance: this.finalFacts?.acceptance
+							? structuredClone(this.finalFacts.acceptance)
+							: this.acceptance.snapshot(this.verification, this.observed, this.unavailable),
+					}
 				: {}),
 			posts: [...this.board.entries],
 			...(this.stall ? { stall: this.stall } : {}),
@@ -1556,8 +1561,11 @@ export class SwarmController implements SwarmSource {
 	private async progress(): Promise<string> {
 		const posted = Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0));
 		if (this.verification) {
-			const source = await this.verification.provider.observe().catch(() => undefined);
-			return `${posted}:${source?.revision.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}`;
+			if (this.acceptance) await this.refreshAcceptance();
+			const revision = this.acceptance
+				? this.observed
+				: (await this.verification.provider.observe().catch(() => undefined))?.revision;
+			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}`;
 		}
 		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
 	}
@@ -1611,9 +1619,10 @@ export class SwarmController implements SwarmSource {
 			}
 			this.stuckWakes.push({ who, progress });
 			const text = changed
-				? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\nMembers have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act. Nothing else will wake anyone.`
+				? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\n${this.acceptance ? `Progress since refusal. Inspect list_acceptance. ${this.finishRule()}` : "Members have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act."} Nothing else will wake anyone.`
 				: `${names(who)} swarm_finish was refused, and every member has stopped, so the run is stuck until you act. It lacked:\n${lacked}\n\n${who[0] === "coordinator" ? "@mention the members who must act on it now." : "Do what it needs now, then post what you did and mention the coordinator."}`;
-			this.board.postSync("system", { kind: "system", to: who, text });
+			if (this.acceptance) this.notice(text, who);
+			else this.board.postSync("system", { kind: "system", to: who, text });
 		} finally {
 			this.checkingStuck = false;
 		}
@@ -1768,10 +1777,12 @@ export class SwarmController implements SwarmSource {
 	private verificationBrief(m: Member) {
 		const v = this.verification;
 		if (!v || m.plan.role !== "verifier") return this.criteriaBrief(m);
-		const checks = v.checks.map((c) => {
-			const r = v.latest(c.id);
-			return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
-		});
+		const checks = v.checks
+			.filter((c) => !this.acceptance || c.required || this.acceptance.bindings(c.id).length)
+			.map((c) => {
+				const r = v.latest(c.id);
+				return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
+			});
 		if (this.acceptance)
 			return `${this.criteriaBrief(m)} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
 		return `\n\nApproved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
@@ -1782,6 +1793,7 @@ export class SwarmController implements SwarmSource {
 			await this.lane!.prepare(guard);
 			guard();
 			const ws = this.lane!.current!;
+			if (this.acceptance) this.observed = ws.candidate.revision;
 			return `Pinned judgment workspace: ${ws.cwd} · revision.token=${ws.candidate.revision.token}. Use cd there for hands-on checks.${this.verificationBrief(m)}`;
 		} catch (err) {
 			return `No pinned candidate yet: ${(err as Error).message}. Wait for a fresh handoff.${this.verificationBrief(m)}`;
@@ -1915,6 +1927,7 @@ export class SwarmController implements SwarmSource {
 						if (!current()) throw new Error("Stale turn");
 					})
 				: "";
+			if (this.acceptance && !pinned) await this.refreshAcceptance();
 			const latest = pinned ? undefined : await this.followTeam(m);
 			if (!current()) return;
 			m.admitted = turn;
@@ -2007,6 +2020,7 @@ export class SwarmController implements SwarmSource {
 			m.toolErrors++;
 		}
 		this.writeMembers();
+		if (this.acceptance) void this.refreshAcceptance();
 		this.endIfBudgetHeld();
 		// A post that raced with parking still gets its wake, but only after a turn that read the
 		// board: a turn that failed before reading is left to the monitor's slower retry.
@@ -2029,7 +2043,8 @@ export class SwarmController implements SwarmSource {
 	runMonitor(): void {
 		if (this.phase !== "running" && this.phase !== "stalled") return;
 		const now = this.clock();
-		if (this.provider && !this.verification?.busy) void this.provider.observe().catch(() => {});
+		if (this.acceptance) void this.refreshAcceptance();
+		else if (this.provider && !this.verification?.busy) void this.provider.observe().catch(() => {});
 		this.monitorCheckedAt = now;
 		const finding = checkMonitor(
 			{
@@ -2267,7 +2282,11 @@ export class SwarmController implements SwarmSource {
 				if (m.turnActive || m.queued || m.changing)
 					gaps.push({ source: "readiness", id: m.plan.id, reason: `@${m.plan.id} is still working`, who: [] });
 		if (v.busy) gaps.push({ source: "readiness", id: "check", reason: "Executor still working", who: [] });
-		return assess(v, this.verifierId, candidate, gaps, { judgment: this.judgment });
+		if (this.acceptance) this.observed = candidate?.revision;
+		return assess(v, this.verifierId, candidate, gaps, {
+			judgment: this.judgment,
+			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
+		});
 	}
 
 	private unmet(assessment: Assessment): Unmet[] {
@@ -2512,9 +2531,14 @@ export class SwarmController implements SwarmSource {
 						who: ["coordinator"],
 					});
 			const endedBy = outcome !== "done" ? outcome : this.earlyFinish?.blocker;
-			this.finalFacts = { completion: disposition(final, this.accepted, endedBy), verification: final.verification };
+			this.finalFacts = {
+				completion: disposition(final, this.accepted, endedBy),
+				verification: final.verification,
+				...(final.acceptance ? { acceptance: final.acceptance } : {}),
+			};
 		} else if (this.plan.checks?.length) {
 			this.finalFacts = {
+				...(this.acceptance ? { acceptance: this.acceptance.snapshot() } : {}),
 				completion: {
 					status: "incomplete",
 					gaps: [{ source: "lifecycle", id: "startup", reason: summary ?? "Failed start", who: ["coordinator"] }],

@@ -1,4 +1,5 @@
 import type { DeliveryRevision } from "../types.ts";
+import type { AcceptanceSnapshot } from "./acceptance.ts";
 import type { Candidate } from "./candidate.ts";
 import type { Actor, Receipt, Verification } from "./verification.ts";
 
@@ -29,6 +30,7 @@ export interface Assessment {
 	gaps: Gap[];
 	version: number;
 	verification: VerificationSummary;
+	acceptance?: AcceptanceSnapshot;
 	waivers?: string[];
 	criteriaVersion?: number;
 	candidateId?: string;
@@ -54,7 +56,7 @@ export function assess(
 	verifier: string,
 	candidate: Candidate | undefined,
 	gaps: Gap[],
-	standalone?: { judgment?: Judgment },
+	facts: { judgment?: Judgment; acceptance?: AcceptanceSnapshot },
 ): Assessment {
 	const revision = candidate?.revision;
 	for (const g of candidate?.gaps ?? []) gaps.push({ source: "delivery", ...g });
@@ -76,8 +78,26 @@ export function assess(
 		return { checkId: c.id, required: c.required, state, eligible, latest };
 	});
 	const summary: VerificationSummary = { checks };
-	if (standalone) {
-		const j = standalone.judgment;
+	const { acceptance } = facts;
+	const waivers: string[] = [];
+	if (acceptance) {
+		for (const row of acceptance.rows) {
+			const { id, owner, mandatory } = row.criterion;
+			if (!mandatory || row.status === "verified") continue;
+			if (row.status === "waived") {
+				waivers.push(id);
+				continue;
+			}
+			const defect = row.assessmentCurrent && row.assessment?.kind === "gap";
+			gaps.push({
+				source: "acceptance",
+				id,
+				reason: `@${owner} r${row.criterionRevision} · ${row.reason ?? "not verified"}`,
+				who: verification.busy || !candidate || candidate.gaps.length ? [] : [defect ? owner : verifier],
+			});
+		}
+	} else {
+		const j = facts.judgment;
 		const current = !!(
 			revision &&
 			j &&
@@ -95,7 +115,13 @@ export function assess(
 				who: verification.busy ? [] : [verifier],
 			});
 	}
-	return { candidate, gaps, version: verification.version, verification: structuredClone(summary) };
+	return {
+		candidate,
+		gaps,
+		version: verification.version,
+		verification: structuredClone(summary),
+		...(acceptance ? { acceptance, criteriaVersion: acceptance.criteriaVersion, waivers } : {}),
+	};
 }
 
 /** Ending is not itself evidence. Reconcile facts accepted at finish against actual post-stop delivery. */
@@ -114,6 +140,7 @@ export function disposition(final: Assessment, accepted: Assessment | undefined,
 		if (
 			final.version !== accepted.version ||
 			final.criteriaVersion !== accepted.criteriaVersion ||
+			final.acceptance?.serial !== accepted.acceptance?.serial ||
 			final.candidateId !== accepted.candidateId
 		)
 			gaps.push({
