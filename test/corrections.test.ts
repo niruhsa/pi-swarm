@@ -17,7 +17,7 @@ function registry() {
 const binding = { criterionId: "AC-2", criterionRevision: 1 };
 function failure(n: number) {
 	const receipt = {
-		attemptId: "E-" + n,
+		attemptId: `E-${n}`,
 		checkId: "test",
 		actor: "verifier",
 		generation: n,
@@ -32,7 +32,7 @@ function failure(n: number) {
 		failedAt: receipt.revision,
 		checkId: "test",
 		binding,
-		owner: "worker-" + n,
+		owner: `worker-${n}`,
 		severity: "high",
 		expected: "5",
 		actual: String(n),
@@ -59,7 +59,7 @@ it("corrections retain one budget across evidence and wording", () => {
 	expect(state.issues).toMatchObject([{ id: "BUG-1", repairs: 1 }]);
 	expect(() => book.classify("E-2", "environment", "service", binding)).toThrow();
 	expect(() => book.confirm({ ...b.defect, binding: undefined })).toThrow();
-	renameSync(file, file + ".old");
+	renameSync(file, `${file}.old`);
 	mkdirSync(file);
 	const other = { ...b.defect, binding: b.receipt.bindings[1] };
 	expect(() => book.confirm(other)).toThrow();

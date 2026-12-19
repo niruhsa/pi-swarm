@@ -25,6 +25,7 @@ import {
 	SwarmController,
 } from "../src/controller/controller.ts";
 import * as folders from "../src/controller/folders.ts";
+import * as planning from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -2300,6 +2301,10 @@ describe("SwarmController with real Pi children", () => {
 					execFileSync("git", args, { cwd });
 				writeFileSync(join(cwd, "seed"), "seed");
 			}
+			if (overrides.corrections && !vi.isMockFunction(planning.preflight)) {
+				const original = planning.preflight;
+				vi.spyOn(planning, "preflight").mockImplementation((p, start) => original(p, p.corrections ? false : start));
+			}
 			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check], ...overrides };
 			const c = controller(cwd, policy, [], undefined, undefined, {
 				plan: planChecked,
@@ -2337,6 +2342,75 @@ describe("SwarmController with real Pi children", () => {
 			};
 			return { c, cwd, head, worker, file, wake };
 		}
+		const binding = { criterionId: "AC-1", criterionRevision: 1 };
+		const failure = {
+			tool: "classify_failure",
+			args: { attemptId: "E-1", kind: "implementation", actual: "returns four @channel", binding },
+		};
+		const bugs = (c: SwarmController) =>
+			JSON.parse(
+				readFileSync(join(c.runDir, "corrections.json"), "utf8"),
+			) as import("../src/controller/corrections.ts").CorrectionSnapshot;
+		it.each(["unclassified", "environment", "uncertain", "implementation"])(
+			"corrections distinguish a missing service from a defect (%s)",
+			async (kind) => {
+				const { c, wake } = await checked(
+					"git",
+					kind === "environment"
+						? "console.error('service unavailable');process.exit(1)"
+						: "console.log(4);process.exit(1)",
+					{ criteria: [criterion], corrections: true, tasks: [{ ...tracked[0]!, owner: "worker-1" }] },
+				);
+				const classify = { ...failure, args: { ...failure.args, kind } };
+				const gap = {
+					tool: "report_acceptance",
+					args: { criterionId: "AC-1", expectedCriterionRevision: 1, kind: "gap", note: "service unavailable" },
+				};
+				const log = await wake(runCheck, ...(kind === "unclassified" ? [] : [classify, classify]), gap);
+				expect(log).toContain("classify_failure");
+				expect(bugs(c).observations).toMatchObject([{ kind }]);
+				expect(c.holdTaskForCorrection("T-1")).toBe(true);
+				expect(c.holdTaskForCorrection("T-2")).toBe(false);
+				const alerts = c.board.entries.filter((e) => e.text.includes("BUG-1") && e.to.includes("worker-1"));
+				expect(alerts.map((e) => e.to)).toEqual(kind === "implementation" ? [["worker-1"]] : []);
+				if (kind !== "implementation") {
+					expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(1);
+					c.board.postSync("coordinator", { text: "@worker-1 ordinary question" });
+					await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.wakes === 2);
+				}
+				waive(c);
+				expect(c.holdTaskForCorrection("T-1")).toBe(false);
+			},
+			60000,
+		);
+		it("corrections reject invented, unlinked, superseded and unbound reports", async () => {
+			const { c, wake } = await checked("folder", "process.exit(1)", { criteria: [criterion], corrections: true });
+			const log = await wake(
+				runCheck,
+				...[{ attemptId: "E-99" }, { taskId: "T-9" }, { binding: undefined }].map((p) => ({
+					...failure,
+					args: { ...failure.args, ...p },
+				})),
+				runCheck,
+				failure,
+			);
+			expect(log).toContain("Stale");
+			expect(bugs(c).issues).toEqual([]);
+			c.setCoordinatorBusy(true);
+			await expect(
+				c.correction({ op: "classify_failure", kind: "implementation", attemptId: "E-2", actual: "fake", binding }),
+			).rejects.toThrow(/verifier/i);
+		}, 60000);
+		it("corrections route ambiguous standalone checks to the coordinator", async () => {
+			const base = plan();
+			const { c, wake } = await checked("git", "process.exit(1)", {
+				members: [...base.members, { ...base.members[1]!, id: "other" }],
+				corrections: true,
+			});
+			await wake(runCheck, { ...failure, args: { ...failure.args, binding: undefined } });
+			expect(bugs(c).issues).toMatchObject([{ stage: "route", repairs: 0 }]);
+			expect(c.board.entries.find((e) => e.text.includes("BUG-1"))?.to).toEqual(["coordinator"]);
+		}, 60000);
 		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
 			const extra = { ...plan().members[1]!, id: "other" };
 			const scopeChanged = vi.fn(() => ["worker-1"]);

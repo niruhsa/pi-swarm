@@ -13,6 +13,7 @@ import type { AcceptanceSnapshot, Amendment } from "./controller/acceptance.ts";
 import { type Completion, completionText } from "./controller/completion.ts";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
+import { coordinatorCorrections, registerCorrectionTools } from "./correction-tools.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
@@ -98,6 +99,7 @@ export const checkoutWarning = (r: Ended): string =>
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
+	correction?: SwarmController["correction"];
 	task?: SwarmController["task"];
 	reviewCandidate?(signal?: AbortSignal): Promise<{ candidateId: string; duplicate: boolean; warning?: string }>;
 	listAcceptance?(): Promise<AcceptanceSnapshot>;
@@ -323,6 +325,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const pagesThisTurn = new Map<string, number>();
 		const taskPages = new Map<string, string>();
 		let registeredTasks = false;
+		let registeredCorrections = false;
 		/**
 		 * Count one wait in the coordinator's turn. At the limit, its turn ends here (the same latch as
 		 * the post limit's) and the note says why; below it, the note says to end the turn instead.
@@ -354,7 +357,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const refresh = () => {
 			const snap = active();
 			if (live && (snap?.phase === "done" || snap?.phase === "stopped")) {
-				const scoped = ["list_acceptance", "swarm_review_candidate", ...(snap.plan.tasks ? taskTools : [])];
+				const scoped = [
+					"list_acceptance",
+					"swarm_review_candidate",
+					...(snap.plan.corrections ? coordinatorCorrections : []),
+					...(snap.plan.tasks ? taskTools : []),
+				];
 				const activeTools = pi.getActiveTools();
 				if (activeTools.some((t) => scoped.includes(t)))
 					pi.setActiveTools(activeTools.filter((t) => !scoped.includes(t)));
@@ -753,6 +761,24 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			swarm.recordCoordinatorUsage(turnUsage);
 			await swarm.start();
 			startedCards.add(cardId);
+			if (plan.corrections && running() && !registeredCorrections) {
+				registerCorrectionTools(pi, "coordinator", async (req) => {
+					const current = needLive();
+					if (!current.correction || !current.snapshot().plan.corrections) throw new Error("No correction registry");
+					const result = await current.correction(req);
+					if (req.op === "list_corrections") {
+						const key = `corrections/${req.id ?? ""}`;
+						const page = createHash("sha256").update(JSON.stringify(result.data)).digest("hex");
+						if (taskPages.get(key) === page) {
+							const w = waited("Corrections unchanged.");
+							return { data: { corrections: result.data, note: w.note }, endTurn: w.endTurn ? w.note : undefined };
+						}
+						taskPages.set(key, page);
+					}
+					return result;
+				});
+				registeredCorrections = true;
+			}
 			if (plan.tasks && running() && !registeredTasks) {
 				registerTaskTools(pi, true, async (req) => {
 					const current = needLive();
@@ -778,6 +804,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
 					...(plan.tasks && running() ? taskTools : []),
+					...(plan.corrections && running() ? coordinatorCorrections : []),
 					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);

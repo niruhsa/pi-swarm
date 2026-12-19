@@ -58,7 +58,7 @@ export class CorrectionRegistry {
 	retry() {
 		if (!this.pending) return;
 		const file = join(this.dir, "corrections.json"),
-			tmp = file + "." + randomUUID() + ".tmp";
+			tmp = `${file}.${randomUUID()}.tmp`;
 		try {
 			writeFileSync(tmp, JSON.stringify(this.pending), { flag: "wx", mode: 0o600 });
 			renameSync(tmp, file);
@@ -66,7 +66,7 @@ export class CorrectionRegistry {
 			this.pending = undefined;
 			this.error = undefined;
 		} catch (err) {
-			this.error = "Correction save failed: " + (err as Error).message;
+			this.error = `Correction save failed: ${(err as Error).message}`;
 			rmSync(tmp, { force: true });
 			throw new Error(this.error);
 		}
@@ -125,7 +125,7 @@ export class CorrectionRegistry {
 		}
 		const issue: Issue = prior ?? {
 			...defect,
-			id: "BUG-" + (issues.length + 1),
+			id: `BUG-${issues.length + 1}`,
 			version: 0,
 			stage: "route",
 			repairs: 0,

@@ -5,8 +5,36 @@ import { describe, expect, it } from "vitest";
 import { parseMentions } from "../src/board/mentions.ts";
 import { BoardClient, BoardServer } from "../src/board/socket.ts";
 import { type BoardPage, LocalBoard } from "../src/board/store.ts";
+import { isCorrectionOperation } from "../src/correction-tools.ts";
 import type { BoardEntry } from "../src/types.ts";
 
+it("corrections validate versions, bounded evidence and reject forged authority", () => {
+	const good = {
+		op: "close_correction",
+		id: "BUG-1",
+		expectedVersion: 1,
+		revision: "1:abc",
+		attemptIds: ["E-1"],
+		note: "observed",
+	};
+	expect(isCorrectionOperation(good)).toBe(true);
+	for (const patch of [
+		{ actor: "verifier" },
+		{ generation: 2 },
+		{ path: "." },
+		{ model: "other" },
+		{ command: "ls" },
+		{ id: "BUG-01" },
+		{ expectedVersion: 0 },
+		{ attemptIds: [] },
+		{ attemptIds: ["E-1", "E-1"] },
+		{ note: "  " },
+		{ note: "a\nb" },
+		{ note: "x".repeat(1001) },
+	])
+		expect(isCorrectionOperation({ ...good, ...patch })).toBe(false);
+	expect(isCorrectionOperation({ op: "holdTaskForCorrection", taskId: "T-1" })).toBe(false);
+});
 const ROSTER = ["coordinator", "worker-1", "worker-2", "verifier"];
 const tmp = () => mkdtempSync(join(tmpdir(), "swarm-board-"));
 
