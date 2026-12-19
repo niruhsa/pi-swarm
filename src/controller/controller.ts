@@ -16,6 +16,7 @@ import {
 	type BoardEntry,
 	type DeliveryRevision,
 	fullModelId,
+	isSpawnedRole,
 	type MemberId,
 	type MemberState,
 	type MemberView,
@@ -211,7 +212,6 @@ interface Followed {
 export const READONLY_EXCLUDED = ["edit", "write", "codemode"];
 
 const ZERO = ZERO_USAGE;
-const isChildRole = (m: PlanMember) => m.role === "worker" || m.role === "verifier";
 
 export const runIdFor = (plan: SwarmPlan, now: number): string => {
 	const d = new Date(now);
@@ -727,7 +727,7 @@ export class SwarmController implements SwarmSource {
 	private collectOutputs(): NonNullable<RunResults["output"]> {
 		const dir = join(this.opts.cwd, "swarm-output", this.runId);
 		const all: Collected = { copied: [], skipped: [], failed: [] };
-		for (const m of this.plan.members.filter(isChildRole)) {
+		for (const m of this.plan.members.filter((entry) => entry.role === "worker" || entry.role === "verifier")) {
 			let got: Collected;
 			try {
 				got = collectFolder(this.folderOf(m.id), join(dir, m.id), this.opts.cwd, !!this.verification);
@@ -841,7 +841,7 @@ export class SwarmController implements SwarmSource {
 		const socket = await this.server.listen();
 
 		const spawned: Member[] = [];
-		for (const pm of plan.members.filter(isChildRole)) {
+		for (const pm of plan.members.filter(isSpawnedRole)) {
 			if (this.closing) throw new Error("Swarm stopped during startup");
 			let cwd = this.root;
 			let worktree: Worktree | undefined;
@@ -899,7 +899,7 @@ export class SwarmController implements SwarmSource {
 		if (this.closing) throw new Error("Swarm stopped during startup");
 		this.phase = "running";
 		this.writeMembers();
-		for (const pm of plan.members.filter(isChildRole)) {
+		for (const pm of plan.members.filter(isSpawnedRole)) {
 			this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
 		}
 		const trees = spawned.filter((m) => m.worktree).map((m) => m.worktree!.branch);

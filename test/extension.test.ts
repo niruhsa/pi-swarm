@@ -339,6 +339,29 @@ describe("extension wiring", () => {
 		expect(f.userMessages[0]).toContain("swarm_plan");
 	});
 
+	it("round trips the reviewer roster without restoring a saved decision or enabling premature Start", async () => {
+		const f = fakePi();
+		const args = f.planArgs();
+		const input = savedPlanInput({
+			...args,
+			members: [...args.members, { id: "Inspect", role: "reviewer", brief: "Check sums" }],
+			checks: [{ id: "sum", argv: ["node", "sum.mjs"], required: true, result: "exit-code" }],
+			criteria: [
+				{
+					owner: "worker-1",
+					mandatory: true,
+					expected: "sum is five",
+					verification: { procedure: "observe", checkIds: ["sum"] },
+				},
+			],
+		});
+		const plan = buildPlan(input, fixturePlan().model);
+		expect(buildPlan(savedPlanInput({ ...plan, findings: ["fake"] }), plan.model)).toEqual(plan);
+		expect(plan.members.find((m) => m.id === "inspect")?.role).toBe("reviewer");
+		await expect(f.tool("swarm_plan", input)).rejects.toThrow(/not enabled yet/);
+		expect(f.seen.opts).toBeUndefined();
+	});
+
 	it("normalizes immutable definitions, not saved authority, and rejects malformed or unsupported plans", async () => {
 		const f = fakePi();
 		const check = { id: "sum-tests", argv: ["node", "--test"], required: true, result: "node-test-tap" as const };

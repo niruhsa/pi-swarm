@@ -20,6 +20,7 @@ export const SECTIONS = [
 	"role: coordinator",
 	"role: worker",
 	"role: verifier",
+	"role: reviewer",
 	"evidence: verifier",
 	"evidence: coordinator",
 	"acceptance: verifier",
@@ -189,6 +190,9 @@ export function section(p: SwarmPrompts, name: Section, vars: Vars): string | un
 /** A member's appended system prompt: team, board and its role's section. */
 export function memberSystemPrompt(p: SwarmPrompts, role: MemberRole, vars: Vars): string {
 	const roleSection = `role: ${role}` as Section;
+	// The generic team/board sections instruct authors to land changes and read discussion first.
+	if (role === "reviewer")
+		return `You are @${vars.id}, the independent reviewer.\n\n${section(p, roleSection, vars) ?? ""}`;
 	return [section(p, "team", vars), section(p, "board", vars), section(p, roleSection, vars)]
 		.filter(Boolean)
 		.join("\n\n");

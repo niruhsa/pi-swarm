@@ -32,6 +32,7 @@ import {
 	addUsage,
 	type BoardEntry,
 	fromPiUsage,
+	isSpawnedRole,
 	type MemberId,
 	type PiUsage,
 	type StallReport,
@@ -624,7 +625,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					continue;
 				}
 				if (choice === "Edit a brief") {
-					const editable = plan.members.filter((m) => m.role === "worker" || m.role === "verifier");
+					const editable = plan.members.filter(isSpawnedRole);
 					const who = await ctx.ui.select(
 						"Edit whose brief?",
 						editable.map((m) => `@${m.id}`),
@@ -833,14 +834,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				members: Type.Array(
 					Type.Object({
 						id: Type.String({ description: "e.g. worker-1, verifier" }),
-						role: Type.Union([Type.Literal("worker"), Type.Literal("verifier")]),
+						role: Type.Union([Type.Literal("worker"), Type.Literal("verifier"), Type.Literal("reviewer")]),
 						brief: Type.String({
 							description:
 								"Owner, files (by path relative to the repository root, never absolute), success criteria, who to @mention when done",
 						}),
 						workspace: Type.Optional(
 							Type.Union([Type.Literal("worktree"), Type.Literal("shared"), Type.Literal("readonly")], {
-								description: "worktree (default for workers) or readonly (default for the verifier)",
+								description:
+									"worktree (default for workers) or readonly (default for verifier and optional independent reviewer)",
 							}),
 						),
 					}),

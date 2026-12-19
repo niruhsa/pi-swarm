@@ -2,7 +2,7 @@
 
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { SwarmPolicy } from "../policy.ts";
-import { type AcceptanceCriterion, fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
+import { type AcceptanceCriterion, fullModelId, isSpawnedRole, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
 import { routeLabel } from "./model.ts";
 
@@ -30,7 +30,7 @@ export function workspaceLabel(m: PlanMember): string {
 }
 
 export function memberCount(plan: SwarmPlan): string {
-	const spawned = plan.members.filter((m) => m.role === "worker" || m.role === "verifier").length;
+	const spawned = plan.members.filter(isSpawnedRole).length;
 	const monitor = plan.members.some((m) => m.role === "monitor") ? " + monitor" : "";
 	return `coordinator + ${spawned} members${monitor}`;
 }
@@ -157,11 +157,18 @@ export function planLines(
 			);
 		});
 	}
-	return [...lines.map((l) => clip(l, width)), ...criterionLines(plan, width), ...checkLines(plan, width)];
+	const reviewer = plan.members.find((pm) => pm.role === "reviewer");
+	const review = reviewer
+		? wrapTextWithAnsi(
+				`Independent reviewer @${reviewer.id} · approval required on the nominated delivery in addition to verification. Blocking findings require recheck; suggestions do not block.`,
+				Math.max(1, width),
+			)
+		: [];
+	return [...lines.map((l) => clip(l, width)), ...review, ...criterionLines(plan, width), ...checkLines(plan, width)];
 }
 
 export function startChoices(plan: SwarmPlan): string[] {
-	const spawned = plan.members.filter((m) => m.role === "worker" || m.role === "verifier").length;
+	const spawned = plan.members.filter(isSpawnedRole).length;
 	const worktrees = plan.members.filter((m) => m.workspace.kind === "worktree").length;
 	const shared = plan.members.some((m) => m.workspace.kind === "shared");
 	return [

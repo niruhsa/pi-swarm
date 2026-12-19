@@ -134,6 +134,16 @@ describe("screen text", () => {
 		expect(planLines(plainKit, plan, policy, { expanded: false, started: true }, 40)).toHaveLength(1);
 	});
 
+	it("counts the reviewer and shows the extra approval gate before start", () => {
+		const p = fixturePlan();
+		p.members.push({ id: "inspect", role: "reviewer", brief: "Check overflow", workspace: { kind: "readonly" } });
+		const card = planLines(plainKit, p, policy, { expanded: true, started: false }, 95).join("\n");
+		expect(card).toContain("Independent reviewer @inspect");
+		expect(card).toContain("Check overflow");
+		expect(card).toContain("approval required");
+		expect(startChoices(p)[0]).toContain("spawns 4 Pi members");
+	});
+
 	it("plan collapses to one line after start", () => {
 		const lines = planLines(plainKit, fixturePlan(), policy, { expanded: false, started: true }, 148);
 		expect(lines).toHaveLength(1);

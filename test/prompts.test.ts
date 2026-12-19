@@ -232,6 +232,32 @@ describe("structured criteria", () => {
 		expect(() => buildPlan({ ...input, checks: [] }, MODEL)).toThrow(/criteria/);
 		expect(() => buildPlan({ ...input, members: input.members.slice(0, 1) }, MODEL)).toThrow(/one verifier/);
 	});
+	it("binds one opt-in non-author reviewer and verifier in every checked layout", () => {
+		const r = { id: "Code Inspector", role: "reviewer" as const, brief: "Check boundary cases" };
+		const members = [...input.members, r];
+		for (const opts of [{ git: false }, { snapshot: true }, {}]) {
+			const p = buildPlan({ ...input, members }, MODEL, opts);
+			const reviewer = p.members.find((m) => m.role === "reviewer")!;
+			expect(reviewer.id).toBe("code-inspector");
+			expect(reviewer.workspace.kind).toBe(p.noGit ? "folder" : "readonly");
+			expect(p.estimatedCostUsd).toBeCloseTo((buildPlan(input, MODEL).estimatedCostUsd! * 4) / 3);
+			const prompt = memberPrompt(p, reviewer, "/scratch", loadPrompts(dir(), {}), "branch", p.noGit);
+			expect(prompt).toContain("read_review_candidate");
+			expect(prompt).not.toMatch(/git push|read the board first|cp -r/);
+		}
+		for (const bad of [
+			members.slice(1),
+			[input.members[0]!, r],
+			[...members, { ...r, id: "second" }],
+			[...members, { ...input.members[1]!, id: "second" }],
+			[...input.members, { ...r, id: "Worker-a" }],
+			[...input.members, { ...r, id: "V" }],
+			...["worktree", "shared"].map((workspace) => [...input.members, { ...r, workspace }]),
+		])
+			expect(() => buildPlan({ ...input, members: bad } as PlanInput, MODEL, { snapshot: true })).toThrow();
+		expect(() => buildPlan({ ...input, members, criteria: undefined }, MODEL)).toThrow(/review/i);
+		expect(() => buildPlan({ ...input, members, checks: [] }, MODEL)).toThrow(/checks/);
+	});
 	it("rejects malformed rows, unknown links, non-workers and duplicate IDs without fallback", () => {
 		for (const criteria of [
 			null,

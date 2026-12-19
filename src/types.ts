@@ -3,7 +3,10 @@
 
 export type MemberId = string;
 
-export type MemberRole = "coordinator" | "worker" | "verifier" | "monitor";
+export type SpawnedRole = "worker" | "verifier" | "reviewer";
+export type MemberRole = "coordinator" | SpawnedRole | "monitor";
+export const isSpawnedRole = (m: { role: string }): m is { role: SpawnedRole } =>
+	m.role === "worker" || m.role === "verifier" || m.role === "reviewer";
 
 /**
  * Member lifecycle: working during inference or tools, waiting once settled and

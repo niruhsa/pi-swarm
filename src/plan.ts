@@ -1,5 +1,13 @@
 // Turning the coordinator's swarm_plan call into a SwarmPlan bound to the session's model.
-import type { AcceptanceCriterion, CheckDefinition, HostedModel, PlanMember, SwarmPlan } from "./types.ts";
+import {
+	type AcceptanceCriterion,
+	type CheckDefinition,
+	type HostedModel,
+	isSpawnedRole,
+	type PlanMember,
+	type SpawnedRole,
+	type SwarmPlan,
+} from "./types.ts";
 
 /** The parts of Pi's model object the swarm needs. */
 export interface SessionModel {
@@ -20,7 +28,7 @@ export interface PlanInput {
 	checks?: readonly CheckInput[];
 	id: string;
 	goal: string;
-	members: { id: string; role: "worker" | "verifier"; brief: string; workspace?: "worktree" | "shared" | "readonly" }[];
+	members: { id: string; role: SpawnedRole; brief: string; workspace?: "worktree" | "shared" | "readonly" }[];
 }
 
 const checkFields = new Set(["id", "required", "argv", "setupArgv", "cwd", "result", "timeoutMs"]);
@@ -175,17 +183,24 @@ export function savedPlanInput(value: unknown): PlanInput {
 
 export const EVIDENCE_ENABLED = true;
 export const CRITERIA_ENABLED = true;
+export const REVIEW_ENABLED = false;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	rejectInactive(input);
 	const plan = structuredClone(input);
-	if (plan.members.some((m) => !["worker", "verifier", "coordinator", "monitor"].includes(m.role)))
+	if (plan.members.some((m) => !isSpawnedRole(m) && m.role !== "coordinator" && m.role !== "monitor"))
 		throw new Error("Unsupported member role");
 	const checks = normalizeChecks(plan.checks);
 	if (plan.criteria !== undefined) {
 		plan.criteria = normalizeCriteria(plan.criteria, plan.members, checks);
 		if (starting && !CRITERIA_ENABLED) throw new Error("Structured criteria not enabled yet");
+	}
+	const reviewers = plan.members.filter((m) => m.role === "reviewer");
+	if (reviewers.length) {
+		if (reviewers.length !== 1 || !checks.length || !plan.criteria?.length)
+			throw new Error("Review requires exactly one reviewer, approved checks and criteria");
+		if (starting && !REVIEW_ENABLED) throw new Error("Independent review not enabled yet");
 	}
 	if (!checks.length) return plan;
 	if (starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
@@ -281,11 +296,11 @@ export function buildPlan(
 		},
 	];
 	for (const m of input.members) {
-		if (m.role !== "worker" && m.role !== "verifier") throw new Error(`Unsupported member role: ${m.role}`);
+		if (!isSpawnedRole(m)) throw new Error("Unsupported member role");
 		const mid = slug(m.id);
 		if (seen.has(mid)) throw new Error(`Duplicate or reserved member id @${mid}`);
 		seen.add(mid);
-		const asked = m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree");
+		const asked = m.workspace ?? (m.role === "worker" ? "worktree" : "readonly");
 		if (git && checks.length && asked === "shared")
 			throw new Error("Checks require separate worktrees, not shared checkouts");
 		const kind = !git ? "folder" : opts.snapshot && asked === "shared" ? "worktree" : asked;
@@ -303,7 +318,7 @@ export function buildPlan(
 		workspace: { kind: "none" },
 		brief: "Rule-based checks for stalls and missed wakes; no model calls.",
 	});
-	const children = members.filter((m) => m.role === "worker" || m.role === "verifier").length;
+	const children = members.filter(isSpawnedRole).length;
 	return preflight(
 		{
 			id,
