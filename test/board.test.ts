@@ -123,7 +123,10 @@ describe("board socket", () => {
 
 	it("rejects malformed and oversized frames before dispatch", async () => {
 		let calls = 0;
-		const server = new BoardServer(() => {
+		const seen: unknown[] = [];
+		const contract = { op: "publish_contract" as const, taskIds: ["T-1"], text: "parser", sourcePost: 1 };
+		const server = new BoardServer((_member, req) => {
+			seen.push(req);
 			calls++;
 			return { data: true };
 		});
@@ -131,6 +134,18 @@ describe("board socket", () => {
 		try {
 			for (const req of [
 				{ op: "oops" },
+				...[
+					{ author: "worker-2" },
+					{ taskIds: [] },
+					{ taskIds: ["T-1", "T-1"] },
+					{ sourcePost: 0 },
+					{ text: "x\ny" },
+					{ supersede: { id: "K-1", expectedRevision: 0 } },
+					{ supersede: { id: "K-1", expectedRevision: 1, extra: true } },
+				].map((extra) => ({ ...contract, ...extra })),
+				{ op: "read_decisions", kind: "contract" },
+				{ op: "search_knowledge", query: " " },
+				{ op: "search_knowledge", limit: 21 },
 				{ op: "list_tasks", actor: "coordinator" },
 				{ op: "claim_task", id: "T-1", expectedVersion: 1, owner: "worker-1" },
 				{ op: "handoff_task", id: "T-1", expectedVersion: 0, to: "worker-1", note: "transfer" },
@@ -188,6 +203,15 @@ describe("board socket", () => {
 			])
 				await expect(client.request(req as never)).rejects.toThrow();
 			expect(calls).toBe(0);
+			const valid = [
+				contract,
+				{ ...contract, op: "share_discovery", kind: "open_question" },
+				{ ...contract, op: "record_decision", kind: "decision" },
+				{ op: "read_decisions", before: 2 },
+				{ op: "search_knowledge", query: ".*" },
+			];
+			for (const req of valid) await client.request(req as never);
+			expect(seen).toEqual(valid);
 		} finally {
 			client.close();
 			await server.close();
