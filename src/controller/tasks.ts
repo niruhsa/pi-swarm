@@ -158,7 +158,11 @@ function reconcile(row: Row, facts: TaskFacts, preview = false): Row {
 			) {
 				patch.verdict = { revision, assessments };
 				patch.staleProof = false;
-				patch.state = "verified";
+				// A clarified verifier note gets a new assessment ID without changing the proof.
+				const sameAttempts = row.verdict?.assessments.every(
+					(a, i) => a.attemptIds.join() === assessments[i]?.attemptIds.join(),
+				);
+				if (row.state !== "done" || !sameAttempts) patch.state = "verified";
 			}
 		} else if (row.verdict) {
 			patch.state = "review";

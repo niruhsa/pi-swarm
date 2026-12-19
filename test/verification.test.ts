@@ -82,6 +82,15 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 				.map((s) => JSON.parse(s).event),
 		).toEqual(["start", "terminal"]);
 	});
+	it.each([
+		["0700", "passed"],
+		["0600", "infra_error"],
+	])("compares Git's executable flag under mode %s", async (mode, status) => {
+		const { g, run } = setup({ argv: ["chmod", mode, "a"] }, true);
+		g("update-index", "--chmod=+x", "a");
+		g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "executable");
+		expect(await run()).toMatchObject({ exitCode: 0, status });
+	});
 	it("records a successful setup separately, rejects a moved detached HEAD and invalidates a passing check mid-run", async () => {
 		const { v, run, worker, g } = setup(
 			{ setupArgv: node("console.log('setup')"), argv: node("setTimeout(()=>{},500)") },

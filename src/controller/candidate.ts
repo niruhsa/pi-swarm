@@ -81,7 +81,8 @@ async function fingerprint(
 		}
 		if (size !== st.size) throw new Error(`Changed during read: ${rel}`);
 		if (out) await scope.wait(out.chmod(st.mode & 0o777));
-		const x = st.mode & 0o111;
+		// Git tracks the owner execute bit. A restrictive umask may clear the other two at checkout.
+		const x = st.mode & (gitHash ? 0o100 : 0o111);
 		return hash.digest("hex") + (x ? `+x${x.toString(8).padStart(3, "0")}` : "");
 	} finally {
 		await bounded(Promise.all([out?.close(), file.close()]), 1000);
@@ -349,7 +350,7 @@ export class CandidateProvider {
 				if (!item) continue;
 				const match = /^100(644|755) blob ([a-f0-9]+)\t(.+)$/s.exec(item);
 				if (!match) throw new Error(`Unsupported Git input (links/submodules): ${item.slice(0, 200)}`);
-				inputs.push({ path: match[3]!, fingerprint: match[2] + (match[1] === "755" ? "+x111" : "") });
+				inputs.push({ path: match[3]!, fingerprint: match[2] + (match[1] === "755" ? "+x100" : "") });
 			}
 			const conflict = conflicts(inputs);
 			if (conflict) throw new Error(conflict);

@@ -1898,7 +1898,12 @@ export class SwarmController implements SwarmSource {
 		const text = section(this.prompts, "final", this.runVars());
 		if (!text) return undefined;
 		const to = this.board.roster.filter((id) => id !== "monitor");
-		return this.board.postSync("system", { kind: "system", to, text });
+		try {
+			return this.board.postSync("system", { kind: "system", to, text });
+		} catch {
+			this.opts.onNotice?.("Could not post the final round to the board. The time limit still applies.");
+			return undefined;
+		}
 	}
 
 	/** True when no member is mid-turn or queued and the coordinator is idle. */
@@ -2087,7 +2092,7 @@ export class SwarmController implements SwarmSource {
 			]
 				.filter(Boolean)
 				.join("\n\n");
-			this.board.postSync("system", { kind: "system", to: [], text });
+			this.notice(text);
 			this.stuckDetails = {
 				reason: why,
 				missing,
@@ -2939,20 +2944,18 @@ export class SwarmController implements SwarmSource {
 				...(unmet.length ? { unmet } : {}),
 				blocker: reason,
 			};
-			this.board.postSync("system", {
-				kind: "system",
-				to: [],
-				text: early
+			this.notice(
+				early
 					? `@coordinator finished early, with about ${minutesOf(left)} minutes left, for a blocker: ${reason}`
 					: `@coordinator finished early, before the work was done (${unmet.join(" ")}), for a blocker: ${reason}`,
-			});
+			);
 		}
 		this.accepted = assessment;
 		if (assessment) this.closing = true;
 		try {
 			this.board.postSync("coordinator", { kind: "result", text: summary });
 		} catch (err) {
-			if (!assessment) throw err;
+			if (!assessment && !this.tasks) throw err;
 			this.opts.onNotice?.("Could not post finish summary; see results.json");
 		}
 		return this.shutdown("done", summary);
@@ -2987,11 +2990,9 @@ export class SwarmController implements SwarmSource {
 		const grace = outcome === "done" ? (this.opts.finishGraceMs ?? 10_000) : 0;
 		const working = ms.filter((m) => m.turnActive);
 		if (grace > 0 && working.length) {
-			this.board.postSync("system", {
-				kind: "system",
-				to: [],
-				text: `Finishing: waiting up to ${Math.round(grace / 1000)}s for ${working.map((m) => `@${m.plan.id}`).join(", ")} to end ${working.length === 1 ? "its turn" : "their turns"}.`,
-			});
+			this.notice(
+				`Finishing: waiting up to ${Math.round(grace / 1000)}s for ${working.map((m) => `@${m.plan.id}`).join(", ")} to end ${working.length === 1 ? "its turn" : "their turns"}.`,
+			);
 			const end = Date.now() + grace;
 			while (Date.now() < end && ms.some((m) => m.turnActive)) await new Promise((r) => setTimeout(r, 100));
 		}

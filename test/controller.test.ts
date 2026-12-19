@@ -1653,6 +1653,22 @@ describe("SwarmController with real Pi children", () => {
 			});
 		}, 60000);
 
+		it("saves tracking-only results despite board failure during a blocked finish", async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "swarm-task-"));
+			const c = controller(cwd, {}, [], undefined, undefined, { plan: { ...folderPlan(), tasks } });
+			hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			renameSync(c.board.file, `${c.board.file}.old`);
+			mkdirSync(c.board.file);
+			await c.finish("blocked", "cannot complete");
+			expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"))).toMatchObject({
+				outcome: "done",
+				earlyFinish: { blocker: "cannot complete" },
+				tasks: { counts: { unfinished: 2 } },
+			});
+		}, 60000);
+
 		it("delivers a late handoff in park, deduplicates help and never rolls back a failed projection", async () => {
 			const notices: string[] = [];
 			const c = controller(repo(), { maxActiveTurns: 3 }, [], undefined, undefined, {
@@ -2461,6 +2477,20 @@ describe("SwarmController with real Pi children", () => {
 			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).tasks)).toBe(frozen);
 		}, 90000);
 
+		it("keeps a task closed when the verifier clarifies a note for the same passing attempt", async () => {
+			const { c, wake } = await checked("folder", "console.log(5)", { criteria: [criterion], tasks: tracked });
+			await beginTask(c);
+			await submitTask(c, 3);
+			await wake(runCheck, verified());
+			expect(await submitTask(c, 5)).toMatchObject({ data: { row: { state: "done" } } });
+			const report = verified();
+			await wake({ ...report, args: { ...report.args, note: "observed five on stdout" } });
+			expect(((await c.finish("ready")) as RunResults).tasks).toMatchObject({
+				counts: { unfinished: 0 },
+				rows: [{ state: "done", verdict: { assessments: [{ assessmentId: "A-2", attemptIds: ["E-1"] }] } }],
+			});
+		}, 60000);
+
 		it("fails closed on task projection I/O errors without reverting the accepted assessment or subsequent gap", async () => {
 			const { c, wake } = await checked("git", "console.log(5)", { criteria: [criterion], tasks: tracked });
 			await beginTask(c);
@@ -2775,6 +2805,41 @@ describe("SwarmController with real Pi children", () => {
 			});
 			expect(await pending).toHaveProperty("refused");
 		}, 90000);
+
+		it.each(["deadline", "final announcement", "blocker", "stuck"])(
+			"finishes cleanup and saves incomplete results despite board failure during %s shutdown",
+			async (reason) => {
+				const { c } = await checked("folder");
+				if (reason === "deadline") {
+					let active = false;
+					hook = () => {
+						active = true;
+						return { tool: "swarm_wait", delayMs: 2000 };
+					};
+					c.finalRound();
+					await until(() => active);
+				}
+				renameSync(c.board.file, `${c.board.file}.old`);
+				mkdirSync(c.board.file);
+				if (reason === "final announcement") c.finalRound();
+				if (reason === "stuck") {
+					for (let i = 0; i < 3; i++) {
+						c.setCoordinatorBusy(true);
+						await c.finish("missing evidence");
+					}
+				} else {
+					await c.finish("incomplete", reason === "blocker" ? "cannot run checks" : undefined);
+				}
+				const saved = JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"));
+				expect(saved).toMatchObject({
+					outcome: reason === "stuck" ? "stopped" : "done",
+					completion: { status: "incomplete" },
+					output: { copied: ["worker-1/probe.cjs"] },
+				});
+				expect(await c.stop()).toMatchObject({ outcome: saved.outcome });
+			},
+			60000,
+		);
 
 		it("refuses failed approved command despite git status, result post and confident verdict", async () => {
 			const { c, wake, head } = await checked("git", "process.exit(4)");
