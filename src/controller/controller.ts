@@ -808,20 +808,25 @@ export class SwarmController implements SwarmSource {
 		}
 		if (approved.tasks) {
 			Object.defineProperty(plan, "tasks", { value: approved.tasks, writable: false, configurable: false });
-			this.tasks = new TaskRegistry(this.runDir, plan, (id) => {
-				const m = this.members.get(id);
-				return (
-					id === "coordinator" ||
-					!!(
-						m?.child &&
-						!m.stopping &&
-						!m.child.exited &&
-						m.state !== "starting" &&
-						m.state !== "killed" &&
-						m.state !== "stopped"
-					)
-				);
-			});
+			this.tasks = new TaskRegistry(
+				this.runDir,
+				plan,
+				(id) => {
+					const m = this.members.get(id);
+					return (
+						id === "coordinator" ||
+						!!(
+							m?.child &&
+							!m.stopping &&
+							!m.child.exited &&
+							m.state !== "starting" &&
+							m.state !== "killed" &&
+							m.state !== "stopped"
+						)
+					);
+				},
+				this.clock,
+			);
 		}
 		const reviewer = plan.members.find((m) => m.role === "reviewer");
 		if (reviewer) this.review = new Review(reviewer.id, this.verifierId, this.runDir);
@@ -1514,8 +1519,12 @@ export class SwarmController implements SwarmSource {
 		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
 		tasks.sync(facts);
 		const row = tasks.mutate(actor, req, facts, delivery?.contributions);
+		const current = row.access ? tasks.holdings().filter((h) => row.access!.some((a) => a.path === h.path)) : undefined;
+		const conflicts = current
+			?.filter((h) => h.taskId === row.id && h.status === "conflict")
+			.map((h) => JSON.stringify(h.path));
 		const warning = this.notice(
-			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
+			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${conflicts?.length ? ` · file conflicts: ${conflicts.join(", ").slice(0, 500)} (list_tasks)` : ""}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
 			req.op === "handoff_task" ? [req.to] : [],
 			`${row.id} v${row.version}`,
 		);
@@ -1523,6 +1532,7 @@ export class SwarmController implements SwarmSource {
 		return {
 			data: {
 				row,
+				...(current ? { holdings: current } : {}),
 				warning,
 				...(delivery?.unavailable ? { unavailable: delivery.unavailable } : {}),
 			},

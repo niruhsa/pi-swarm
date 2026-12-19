@@ -207,7 +207,14 @@ describe("task transitions", () => {
 		const p = buildPlan(
 			{
 				...input,
-				tasks: [{ ...task, owner: "dev", criteria: criteria.map((c) => c.id) }],
+				tasks: [
+					{
+						...task,
+						owner: "dev",
+						fileAccess: [{ path: "src/p.ts", mode: "exclusive" }],
+						criteria: criteria.map((c) => c.id),
+					},
+				],
 				criteria,
 				checks: [{ id: "parse", required: true, argv: ["node", "test"], result: "exit-code" }],
 			},
@@ -247,6 +254,9 @@ describe("task transitions", () => {
 				}
 				const before = r.list("dev", { op: "list_tasks" }).rows[0]!;
 				expect(before.state).toBe(state);
+				expect(r.holdings()).toHaveLength(
+					["claimed", "in_progress", "blocked", "changes_requested"].includes(state) ? 1 : 0,
+				);
 				const base = { id, expectedVersion: before.version };
 				const note = "partial in parser; check blanks";
 				const req: Mutation =
@@ -264,6 +274,14 @@ describe("task transitions", () => {
 				else {
 					expect(mutate, `${state} ${action}`).toThrow();
 					expect(r.list("dev", { op: "list_tasks" }).rows[0]).toEqual(before);
+					if (state === "done" && action === "close") {
+						r.sync({});
+						expect(r.holdings()).toEqual([]);
+						const gap = structuredClone(facts);
+						gap.acceptance!.rows[0]!.assessment!.kind = "gap";
+						r.sync(gap);
+						expect(r.holdings()[0]).toMatchObject({ status: "held", owner: "dev" });
+					}
 				}
 			}
 		}

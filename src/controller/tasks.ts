@@ -2,10 +2,11 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { printable } from "../plan.ts";
+import { hasFileAccess, printable } from "../plan.ts";
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
+import { type Access, type Holding, holdings, liveAccess } from "./ownership.ts";
 import type { Finding } from "./review.ts";
 
 type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
@@ -46,6 +47,7 @@ interface Change {
 	gapIds?: string[];
 }
 interface Row extends TaskDefinition {
+	access?: Access[];
 	owner?: string;
 	version: number;
 	state: TaskState;
@@ -191,10 +193,12 @@ export class TaskRegistry {
 		private dir: string,
 		private plan: SwarmPlan,
 		private available: (id: string) => boolean,
+		private clock: () => number = Date.now,
 	) {
 		const rows = plan.tasks!.map(
 			(t): Row => ({
 				...t,
+				...(t.fileAccess ? { access: t.fileAccess.map((a) => ({ ...a })) } : {}),
 				state: "todo",
 				version: 1,
 				history: [],
@@ -218,7 +222,31 @@ export class TaskRegistry {
 			throw err;
 		}
 	}
-	private publish(next: State) {
+	holdings(): Holding[] {
+		return holdings(this.state.rows, this.clock());
+	}
+	private active(row: Row) {
+		return (
+			row.state !== "todo" &&
+			!submitted(row.state) &&
+			this.plan.members.some((m) => m.id === row.owner && m.role === "worker")
+		);
+	}
+	// Derive ranks once, from the final rows of a real publication. Never during projection.
+	private stage(rows: Row[], serial: number, now: number) {
+		return rows.map((row, i) => {
+			if (!row.access) return row;
+			const active = this.active(row);
+			const sameOwner = row.owner === this.state.rows[i]!.owner;
+			const access = liveAccess(row.access, now).flatMap((a) => {
+				if (a.expiresAt !== undefined && (!active || !sameOwner)) return [];
+				return active ? [{ ...a, rank: a.rank ?? serial }] : [{ path: a.path, mode: a.mode }];
+			});
+			return { ...row, access };
+		});
+	}
+	private publish(next: State, now = this.clock()) {
+		if (hasFileAccess(this.plan)) next = { ...next, rows: this.stage(next.rows, next.serial, now) };
 		const file = join(this.dir, "tasks.json");
 		const tmp = `${file}.${randomUUID()}.tmp`;
 		try {
@@ -273,7 +301,12 @@ export class TaskRegistry {
 				{ assessmentId: id, criterionId, criterionRevision, kind, revision, attemptIds, current: a.assessmentCurrent },
 			];
 		});
-		return { ...row, ...(results?.length ? { results } : {}), ...this.status(row, delivery, rows) };
+		return {
+			...row,
+			...(row.access ? { access: liveAccess(row.access, this.clock()) } : {}),
+			...(results?.length ? { results } : {}),
+			...this.status(row, delivery, rows),
+		};
 	}
 	private status(row: Row, delivery: Delivery, rows: Row[]) {
 		return {
@@ -335,6 +368,9 @@ export class TaskRegistry {
 			serial: this.serial,
 			...delivery,
 			gap: this.failure,
+			...(hasFileAccess(this.plan)
+				? { holdings: this.holdings().filter((h) => rows.some((r) => r.id === h.taskId)) }
+				: {}),
 			rows: rows.map((row) => this.view(row, facts ?? {}, all)),
 		});
 	}
@@ -461,6 +497,6 @@ export class TaskRegistry {
 		const staged = changed(row, patch, actor, note);
 		const next = patch.submission ? reconcile(staged, delivery) : staged;
 		this.publish({ ...this.state, serial: this.serial + 1, rows: this.state.rows.map((r) => (r === row ? next : r)) });
-		return structuredClone(this.view(next, delivery));
+		return structuredClone(this.view(this.get(row.id), delivery));
 	}
 }
