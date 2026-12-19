@@ -91,6 +91,7 @@ interface PlanDetails {
 
 /** How a run ended. `checkout` says whether the user's checkout changed while it ran. */
 interface Ended {
+	costIncomplete?: boolean;
 	completion?: Completion;
 	totals: Usage;
 	outcome: string;
@@ -132,6 +133,7 @@ export interface LiveSwarm extends SwarmSource {
 	deliver(id: MemberId): Promise<string>;
 	nudge(id: MemberId): string;
 	compact(id: MemberId): Promise<string>;
+	requestWorkerEscalation: SwarmController["requestWorkerEscalation"];
 	replace(id: MemberId): Promise<string>;
 	recent(id: MemberId): string[];
 	setCoordinatorBusy(busy: boolean): void;
@@ -549,7 +551,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			gate?.reconcile();
 			if (planning) {
 				const p = planning;
-				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
+				if (p.called || ctx?.signal?.aborted || (event as { aborted?: boolean }).aborted) planning = undefined;
 				else if (!p.nudged && gate?.current(ctx) && gate.budget.canReserve(gate.binding("coordinator").view)) {
 					p.nudged = true;
 					pi.sendUserMessage(
@@ -633,6 +635,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		): Promise<{ plan: SwarmPlan; cardId: string } | undefined> => {
 			const stale = () =>
 				signal?.aborted ||
+				ctx.signal?.aborted ||
 				epoch !== approvalEpoch ||
 				(initial.models && !gate?.current(ctx)) ||
 				running() ||
@@ -1207,7 +1210,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				if (moved) uiCtx?.ui.notify(moved, "warning");
 				return {
 					content: text(
-						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. ${r.completion ? completionText(r.completion) : "Branches are kept for the merge."}${moved ? ` ${moved}` : ""}`,
+						`Swarm finished (${r.outcome}). Cost ${r.costIncomplete ? "incomplete" : `$${r.totals.costUsd.toFixed(3)}`}. ${r.completion ? completionText(r.completion) : "Branches are kept for the merge."}${moved ? ` ${moved}` : ""}`,
 					),
 					details: {},
 				};
@@ -1303,6 +1306,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}
 			try {
 				const key = result.action.key;
+				if (key === "e") {
+					if (swarm.snapshot().stall?.alertSeq !== snap.stall.alertSeq) return;
+					const outcome = await swarm.requestWorkerEscalation(member, `stall-${snap.stall.alertSeq}-${member}`);
+					ctx.ui.notify(`@${member} escalation: ${outcome}`, outcome === "escalated" ? "info" : "warning");
+					return;
+				}
 				if (key === "o") return openMember(member);
 				const msg =
 					key === "d"
@@ -1389,7 +1398,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			refresh();
 			ctx.ui.notify(
-				`Stopped ${snap.plan.id} · $${r.totals.costUsd.toFixed(3)}. The board, branches and any dirty worktrees are kept.${r.completion ? ` ${completionText(r.completion)}` : ""}`,
+				`Stopped ${snap.plan.id} · ${r.costIncomplete ? "incomplete" : `$${r.totals.costUsd.toFixed(3)}`}. The board, branches and any dirty worktrees are kept.${r.completion ? ` ${completionText(r.completion)}` : ""}`,
 				"info",
 			);
 			const moved = checkoutWarning(r);
@@ -1434,8 +1443,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		/**
-		 * Start a saved plan ({id, goal, members}, e.g. an earlier run's plan.json) on the session's
-		 * model, after the usual approval. The coordinator then gets its prompt and the start notice.
+		 * Rebind a saved plan to today's policy and catalogue. Keep preview out of session history
+		 * until approval. The coordinator then gets its prompt and the start notice.
 		 */
 		const planFromFile = async (file: string, ctx: ExtensionContext) => {
 			if (running()) {
@@ -1483,7 +1492,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!approved || epoch !== approvalEpoch) return;
 			try {
 				const started = await startLive(approved.plan, approved.cardId, ctx);
-				if (gate?.current() && running()) pi.sendUserMessage(started);
+				if (!ctx.signal?.aborted && gate?.current() && running()) pi.sendUserMessage(started);
 			} catch (err) {
 				live = undefined;
 				usageTarget = undefined;

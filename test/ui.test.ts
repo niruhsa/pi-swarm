@@ -389,3 +389,15 @@ it("narrow approval shows full destinations and unknown estimates", () => {
 	expect(rows.join("")).toContain("unknown");
 	expect(rows.every((r) => visibleWidth(r) <= 35)).toBe(true);
 });
+it("uses the member window and labels unknown costs in a mixed roster", () => {
+	const snap = fixtureSnapshot("stall");
+	const worker = snap.members.find((m) => m.role === "worker")!;
+	worker.model = { ...HOSTED, model: "review-v2", priceKnown: false, exposure: "unknown", contextWindow: 16384 };
+	worker.contextTokens = 8192;
+	expect(
+		new TriageView(snap).render(plainKit, 150).find((line) => line.includes(worker.id) && line.includes("/16")),
+	).toContain("50%");
+	const tray = trayLines(plainKit, snap, policy, 120).join(" ");
+	expect(tray).toContain("mixed");
+	expect(tray).toContain("incomplete");
+});

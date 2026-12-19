@@ -70,7 +70,9 @@ export function resolveRoute(ref: ModelRef, registry: Registry): BoundRoute {
 	const fingerprint = createHash("sha256")
 		.update(JSON.stringify([physicalFingerprint(m), source, oauth, custom, exposure]))
 		.digest("hex");
-	return { view, physical: m, fingerprint };
+	// The same public projection is shared by the plan, snapshots and budget.
+	Object.freeze(view.price);
+	return { view: Object.freeze(view), physical: m, fingerprint };
 }
 export function bindRoutes(
 	members: readonly PlanMember[],

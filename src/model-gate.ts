@@ -50,6 +50,7 @@ export class ModelGate {
 	private ctx?: ExtensionContext;
 	private session?: string;
 	private closed = false;
+	private claimed = false;
 	private installed = false;
 	private base = ZERO_USAGE;
 	private seq = 0;
@@ -114,6 +115,7 @@ export class ModelGate {
 		return b;
 	}
 	preview(plan: SwarmPlan, ctx: ExtensionContext) {
+		if (this.approved || this.claimed || this.closed) throw new Error("Model selection is already finalized");
 		this.coordinator(ctx);
 		const bindings = bindRoutes(plan.members, this.ref, this.policy, ctx.modelRegistry);
 		const models = routeViews(bindings);
@@ -159,6 +161,7 @@ export class ModelGate {
 		return this.install(ctx);
 	}
 	async approveRun(plan: SwarmPlan, ctx: ExtensionContext) {
+		if (this.claimed) throw new Error("Swarm approval already used");
 		if (!this.ctx) this.preview(plan, ctx);
 		if (!isDeepStrictEqual(plan.models, routeViews(this.bindings)) || plan.budgetUsd !== this.policy.budgetUsd)
 			throw new Error("Model preview changed");
@@ -174,6 +177,12 @@ export class ModelGate {
 		if (!this.current() || !this.approved || !isDeepStrictEqual(this.approved, definition(plan)))
 			throw new Error("Missing or stale swarm model approval");
 		for (const role of Object.keys(this.bindings)) this.verify(role as RouteKey, this.ctx!);
+	}
+	/** Only one controller may start work against this approval. */
+	claim(plan: SwarmPlan) {
+		if (this.claimed) throw new Error("Swarm approval already used");
+		this.assertApproved(plan);
+		this.claimed = true;
 	}
 	private async install(ctx: ExtensionContext) {
 		if (!this.current(ctx) || ctx.signal?.aborted) return false;

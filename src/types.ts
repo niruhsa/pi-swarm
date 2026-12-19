@@ -80,7 +80,18 @@ export function sessionUsage(
 	return total;
 }
 
+export interface ModelGeneration {
+	generation: number;
+	reason: "initial" | "replacement" | "escalation";
+	model: RouteView;
+	attempts: number;
+	usage: Usage;
+	outstandingUsd: number;
+}
 export interface MemberView {
+	model?: RouteView;
+	costIncomplete?: boolean;
+	outstandingUsd?: number;
 	id: MemberId;
 	role: MemberRole;
 	state: MemberState;

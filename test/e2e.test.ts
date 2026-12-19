@@ -220,6 +220,10 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			expect(final.members["worker-1"].costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.members.verifier.costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.totals.costUsd).toBeCloseTo(12 * PER, 9);
+			expect(final).toMatchObject({ costIncomplete: false, outstandingUsd: 0 });
+			for (const id of ["coordinator", "worker-1", "verifier"]) {
+				expect(final.members[id].generations).toMatchObject([{ attempts: stub.count(id), outstandingUsd: 0 }]);
+			}
 			// Every token category, for the coordinator (from its session) and the members (from their stats).
 			expect(final.members.coordinator).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
 			expect(final.members["worker-1"]).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });

@@ -297,10 +297,8 @@ describe("SwarmController with real Pi children", () => {
 			budgetUsd: 0.001,
 			roleModels: { worker: alternate, verifier: { provider: "secondary", id: "free" } },
 		});
-		c.setCoordinatorBusy(true);
 		const n = second.requests.length;
 		await c.start();
-		c.setCoordinatorBusy(false);
 		await until(() => second.requests.length > n, 10000, "free verifier");
 		expect(second.requests[n]).toMatchObject({ member: "verifier", model: "free" });
 		expect(c.board.unreadFor("worker-1").length).toBeGreaterThan(0);
@@ -1858,7 +1856,10 @@ describe("SwarmController with real Pi children", () => {
 			await c.reviewCandidate();
 			await until(() => parked(c, "inspect"));
 			await c.replace("inspect");
-			await until(() => second.requests.length >= n + 2);
+			await until(() => second.requests.length >= n + 2 && parked(c, "inspect"));
+			const history = (await c.stop()).members.inspect!.generations;
+			expect(history.map((g) => g.model.model)).toEqual(["review-v2", "review-v2"]);
+			expect(history.reduce((sum, g) => sum + g.attempts, 0)).toBe(second.requests.length - n);
 			expect(new Set(second.requests.slice(n).map((r) => r.member))).toEqual(new Set(["inspect"]));
 			expect(second.requests.slice(n).every((r) => r.model === "review-v2")).toBe(true);
 			expect(stub.count("monitor") + second.count("monitor")).toBe(0);
@@ -3997,6 +3998,7 @@ it("binds internal admissions to a live capability, rejects replay, and preserve
 	try {
 		await c.start();
 		const m = state.members.get("worker-1")!;
+		expect(() => state.opts.gate.claim(c.plan)).toThrow(/already used/);
 		await until(() => m.account.nonces.size > 0);
 		const frame = {
 			op: "model_request" as const,
@@ -4026,3 +4028,119 @@ it("binds internal admissions to a live capability, rejects replay, and preserve
 		hook = undefined;
 	}
 }, 30000);
+
+it("recovers a missed last message from final stats after interrupted turn stats", async () => {
+	let replies = 0;
+	let release!: () => void;
+	const waitFor = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board", waitFor });
+	const c = controller(repo(), {}, [], undefined, undefined, {
+		onMemberEvent: (id, event) => {
+			if (id === "worker-1" && event.type === "message_end") {
+				const msg = event.message as { role: string; usage?: unknown };
+				if (msg.role === "assistant" && ++replies === 2) delete msg.usage;
+			}
+		},
+	});
+	try {
+		await c.start();
+		const { members } = c as unknown as { members: Map<string, { child: { stats: () => Promise<unknown> } }> };
+		const stats = vi.spyOn(members.get("worker-1")!.child, "stats").mockRejectedValueOnce(new Error("interrupted"));
+		release();
+		await until(() => stats.mock.calls.length === 1 && parked(c, "worker-1") && parked(c, "verifier"));
+		const result = await c.stop();
+		expect(replies).toBe(2);
+		expect(result.members["worker-1"]!.costUsd).toBeCloseTo(0.0005, 9);
+		expect(result.outstandingUsd).toBe(0);
+	} finally {
+		release();
+		hook = undefined;
+	}
+}, 30000);
+
+describe("approved worker escalation", () => {
+	afterEach(() => {
+		hook = undefined;
+	});
+	const idle = () => {
+		hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+	};
+	it("deduplicates one escalation, renews the capability and preserves original spend through replacement", async () => {
+		idle();
+		const c = controller(repo(), { roleModels: { workerEscalation: alternate } });
+		const n = second.count("worker-1");
+		await c.start();
+		await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+		const state = c as unknown as { members: Map<string, { capability: string }> };
+		const m = state.members.get("worker-1")!;
+		const old = m.capability;
+		const escalate = () => c.requestWorkerEscalation("worker-1", "stall-12-worker-1");
+		expect(await Promise.all([escalate(), escalate()])).toEqual(["escalated", "escalated"]);
+		expect(m.capability).not.toBe(old);
+		await until(() => parked(c, "worker-1"));
+		expect(second.count("worker-1") - n).toBe(2);
+		expect(await c.requestWorkerEscalation("verifier", "stall-12-worker-1")).toBe("unavailable");
+		expect(await c.requestWorkerEscalation("worker-1", "next")).toBe("unavailable");
+		await c.replace("worker-1");
+		await until(() => parked(c, "worker-1"));
+		expect(second.count("worker-1") - n).toBe(4);
+		expect(c.snapshot().members.find((x) => x.id === "worker-1")?.model?.model).toBe("review-v2");
+		c.setCoordinatorBusy(true);
+		const result = await c.stop();
+		c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 0.25 });
+		expect(result.members["worker-1"]!.costUsd).toBeCloseTo(0.0005 + 4 * 0.0007, 9);
+		const history = result.members["worker-1"]!.generations;
+		expect(history).toMatchObject([
+			{ generation: 1, reason: "initial", attempts: 2 },
+			{ generation: 2, reason: "escalation", attempts: 2 },
+			{ generation: 3, reason: "replacement", attempts: 2 },
+		]);
+		const members = readFileSync(join(c.runDir, "members.json"), "utf8");
+		expect(JSON.parse(members).find((x: { id: string }) => x.id === "worker-1").generations).toEqual(history);
+		expect(JSON.stringify(result) + members).not.toMatch(
+			/stub-token|capability|fingerprint|apiKey|PI_SWARM_MODEL_GUARD/,
+		);
+		expect(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).members["worker-1"].generations).toEqual(
+			history,
+		);
+	}, 60000);
+	it("leaves the worker alone on missing, identical or unaffordable targets", async () => {
+		idle();
+		for (const ref of [undefined, { provider: "huggingface", id: "Qwen/Qwen3.8-27B:wafer" }, alternate]) {
+			const c = controller(repo(), { budgetUsd: 0.02, roleModels: { workerEscalation: ref } });
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			expect(await c.requestWorkerEscalation("worker-1", "repair")).toBe(ref === alternate ? "budget" : "unavailable");
+			expect(await c.requestWorkerEscalation("verifier", "v")).toBe("unavailable");
+			expect(await c.requestWorkerEscalation("inspect", "r")).toBe("unavailable");
+			expect((await c.stop()).members["worker-1"]?.wakes).toBe(1);
+		}
+	}, 60000);
+	it("refuses busy workers and a racing replacement, and releases a failed spawn without a fallback wake", async () => {
+		let release!: () => void;
+		const waitFor = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board", waitFor });
+		const c = controller(repo(), { roleModels: { workerEscalation: alternate } });
+		await c.start();
+		try {
+			await until(() => c.snapshot().members.some((m) => m.id === "worker-1" && m.state === "working"));
+			expect(await c.requestWorkerEscalation("worker-1", "busy")).toBe("unavailable");
+		} finally {
+			release();
+		}
+		await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+		const replacing = c.replace("worker-1");
+		expect(await c.requestWorkerEscalation("worker-1", "race")).toBe("unavailable");
+		await replacing;
+		await until(() => parked(c, "worker-1"));
+		const state = c as unknown as { opts: { pi: { command: string }; gate: ModelGate } };
+		state.opts.pi.command = join(c.runDir, "no-such-pi");
+		expect(await c.requestWorkerEscalation("worker-1", "fail")).toBe("failed");
+		expect(state.opts.gate.budget.outstanding).toBe(0);
+		expect((await c.stop()).members["worker-1"]?.wakes).toBe(2);
+	}, 60000);
+});

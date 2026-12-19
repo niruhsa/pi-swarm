@@ -44,6 +44,7 @@ function fakeFactory(
 	seen: {
 		opts?: Parameters<SwarmFactory>[0];
 		endOnItsOwn?: () => void;
+		stall?: boolean;
 		leftMs?: number;
 		refusal?: { refused: string; endTurn?: boolean };
 		/** SWARM.md's wake: coordinator, as the controller renders it; unset, the fake has none. */
@@ -64,7 +65,7 @@ function fakeFactory(
 			subscribe: (l) => f.subscribe(l),
 			start: async () => {
 				log.push(`start ${opts.plan.id}`);
-				f.setScene("running", { plan: opts.plan });
+				f.setScene(seen.stall ? "stall" : "running", { plan: opts.plan });
 			},
 			stop: async () => {
 				log.push("stop");
@@ -108,6 +109,10 @@ function fakeFactory(
 			deliver: async (id) => `Delivered to @${id}`,
 			nudge: (id) => `Nudged @${id}`,
 			compact: async (id) => `Compacted @${id}`,
+			requestWorkerEscalation: async (id, key) => {
+				log.push(`escalate ${id} ${key}`);
+				return "escalated";
+			},
 			replace: async (id) => `Replaced @${id}`,
 			recent: () => [],
 			setCoordinatorBusy: (b) => {
@@ -1500,4 +1505,49 @@ it("rebinds saved models before consent and declines without appending history",
 	expect(f.messages).toEqual([]);
 	expect(f.userMessages).toEqual([]);
 	expect(f.seen.opts).toBeUndefined();
+});
+it("forwards a user triage escalation once with a stall-specific key", async () => {
+	const f = fakePi();
+	f.seen.stall = true;
+	await f.swarmPlan();
+	f.ctx.ui.custom = async () => ({ type: "action", action: { key: "e" } });
+	await f.commands.get("swarm")!.handler("triage", f.ctx);
+	expect(f.log.filter((s) => s.startsWith("escalate "))).toEqual([
+		expect.stringMatching(/^escalate (\S+) stall-\d+-\1$/),
+	]);
+	expect(f.active()).not.toContain("requestWorkerEscalation");
+});
+
+it("inherits the original across a coordinator override and a second run with a new guard", async () => {
+	const f = fakePi();
+	const alternate = { ...f.original, provider: "local", id: "planner", baseUrl: "http://127.0.0.1:8080/v1" };
+	const { find } = f.ctx.modelRegistry;
+	f.ctx.modelRegistry.find = (p, id) => (p === "local" && id === "planner" ? alternate : find(p, id));
+	mkdirSync(join(f.ctx.cwd, ".pi"), { recursive: true });
+	const file = join(f.ctx.cwd, ".pi", "swarm.json");
+	writeFileSync(file, JSON.stringify({ roleModels: { coordinator: { provider: "local", id: "planner" } } }));
+	await f.swarmPlan();
+	const first = f.ctx.model.id;
+	expect(f.seen.opts!.plan.models).toMatchObject({
+		coordinator: { provider: "local", model: "planner" },
+		worker: { provider: f.original.provider, pin: "wafer" },
+	});
+	expect(f.confirms).toHaveLength(1);
+	f.seen.endOnItsOwn!();
+	await f.handlers.get("agent_settled")?.({}, f.ctx);
+	writeFileSync(file, "{}");
+	await f.commands.get("swarm")!.handler("Second goal", f.ctx);
+	expect(f.virtual.has(first)).toBe(false);
+	expect(f.virtual.size).toBe(1);
+	expect(f.ctx.model.id).not.toBe(first);
+	await f.swarmPlan();
+	expect(f.seen.opts!.plan.models!.coordinator).toMatchObject({ provider: f.original.provider, pin: "wafer" });
+});
+it("disarms instead of sending the reminder after cancellation", async () => {
+	const f = fakePi();
+	await f.arm();
+	Object.assign(f.ctx, { signal: AbortSignal.abort() });
+	await f.handlers.get("agent_settled")?.({}, f.ctx);
+	expect(f.userMessages).toHaveLength(1);
+	expect(f.active()).not.toContain("swarm_plan");
 });

@@ -70,7 +70,7 @@ export class TriageView {
 		const rule = t.fg("warning", "─".repeat(width));
 		if (!stall) return [rule, ` ${t.fg("success", "No stall")} ${t.fg("muted", "· esc to close")}`, rule];
 		const clock = kit.clock ?? defaultClock;
-		const window = snap.plan.model.contextWindow;
+
 		const waiting = waitersOn(stall.waitingOn, stall.member).length;
 		const narrow = width < 110;
 		const out = [rule, ""];
@@ -101,7 +101,8 @@ export class TriageView {
 			),
 		);
 		for (const m of snap.members) {
-			const frac = m.contextTokens / window;
+			const window = m.model?.contextWindow ?? snap.plan.model.contextWindow;
+			const frac = window ? m.contextTokens / window : 0;
 			const ctx =
 				m.role === "monitor"
 					? t.fg("dim", cell("–", ctxW))
