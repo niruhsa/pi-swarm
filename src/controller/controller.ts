@@ -65,7 +65,7 @@ import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
-import { taskContributions } from "./task-delivery.ts";
+import { type InputRef, submissionInputs, taskContributions } from "./task-delivery.ts";
 import {
 	type Contribution,
 	type Delivery,
@@ -1428,7 +1428,8 @@ export class SwarmController implements SwarmSource {
 		guard: () => void,
 		submit: boolean,
 		refs?: string[],
-	): Promise<Delivery & { contributions?: Contribution[] }> {
+		taskId?: string,
+	): Promise<Delivery & { contributions?: Contribution[]; inputs?: readonly InputRef[] }> {
 		const provider = this.provider;
 		if (!provider) {
 			if (refs?.length) throw new Error("No delivery for contribution references; use an unversioned note");
@@ -1445,6 +1446,10 @@ export class SwarmController implements SwarmSource {
 		guard();
 		let contributions: Contribution[] | undefined;
 		if (refs?.length) contributions = await taskContributions(provider, candidate, actor, refs, this.runDir, guard);
+		const inputs =
+			taskId && this.tasks?.isPrerequisite(taskId) && contributions
+				? await submissionInputs(provider, candidate, actor, contributions, this.runDir, guard)
+				: undefined;
 		if (submit) {
 			guard();
 			const latest = await provider.observe();
@@ -1456,6 +1461,7 @@ export class SwarmController implements SwarmSource {
 			revision: candidate.revision,
 			unavailable: candidate.gaps.map((g) => g.reason).join("; ") || undefined,
 			contributions,
+			inputs,
 		};
 	}
 
@@ -1507,14 +1513,14 @@ export class SwarmController implements SwarmSource {
 			return { data: failed ? { failed } : { post }, error: !!failed, endTurn: after?.note };
 		}
 		const delivery =
-			req.op === "complete_task" ? await this.observeTasks(actor, guard, true, req.contributions) : undefined;
+			req.op === "complete_task" ? await this.observeTasks(actor, guard, true, req.contributions, req.id) : undefined;
 		guard();
 		if (delivery?.revision && !this.provider?.current(delivery.revision))
 			throw new Error("Stale delivery; list_tasks again");
 		// No yields from the final live check through version check, durable commit and notification.
 		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
 		tasks.sync(facts);
-		const row = tasks.mutate(actor, req, facts, delivery?.contributions);
+		const row = tasks.mutate(actor, req, facts, delivery?.contributions, delivery?.inputs);
 		const warning = this.notice(
 			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
 			req.op === "handoff_task" ? [req.to] : [],

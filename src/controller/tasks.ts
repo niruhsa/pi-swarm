@@ -2,11 +2,13 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { printable } from "../plan.ts";
+import { printable, validateTaskOwner } from "../plan.ts";
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
 import type { Finding } from "./review.ts";
+import type { ScheduleRow } from "./scheduling.ts";
+import type { InputRef } from "./task-delivery.ts";
 
 type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
 type Filter = Extract<TaskOperation, { op: "list_tasks" }>;
@@ -15,6 +17,8 @@ export interface Contribution {
 	status: "delivered" | "draft";
 }
 interface Submission {
+	version?: number;
+	inputs?: readonly InputRef[];
 	actor: string;
 	at: string;
 	note: string;
@@ -81,12 +85,22 @@ const reason = (text?: string) => {
 	return text.trim();
 };
 
-function waitingOn(row: Row, rows: Row[]) {
+function waitingOn(row: Row, rows: Row[], scheduled = false) {
+	const memo = new Map<string, boolean>();
+	function usable(dep: Row): boolean {
+		const cached = memo.get(dep.id);
+		if (cached !== undefined) return cached;
+		const ready =
+			submitted(dep.state) &&
+			!Object.keys(dep.openFindings).length &&
+			!dep.gapIds.length &&
+			(!scheduled || (dep.dependsOn ?? []).every((id) => usable(rows.find((r) => r.id === id)!)));
+		memo.set(dep.id, ready);
+		return ready;
+	}
 	return (row.dependsOn ?? []).flatMap((id) => {
 		const dep = rows.find((r) => r.id === id)!;
-		return submitted(dep.state) && !Object.keys(dep.openFindings).length && !dep.gapIds.length
-			? []
-			: [{ id, state: dep.state }];
+		return usable(dep) ? [] : [{ id, state: dep.state }];
 	});
 }
 
@@ -239,6 +253,26 @@ export class TaskRegistry {
 		if (!row) throw new Error(`Unknown task ${id}`);
 		return row;
 	}
+	isPrerequisite(id: string) {
+		return (
+			!!this.plan.scheduling &&
+			this.state.rows.some((r) => r.dependsOn?.includes(id) || r.softDependsOn?.some((e) => e.id === id))
+		);
+	}
+	inputs(id: string): readonly InputRef[] {
+		return structuredClone(this.get(id).submission?.inputs ?? []);
+	}
+	scheduleRows(): readonly ScheduleRow[] {
+		return this.state.rows.map((row) => ({
+			id: row.id,
+			owner: row.owner,
+			state: row.state,
+			waitingOn: waitingOn(row, this.state.rows, this.plan.scheduling).map((d) => d.id),
+			ownerAvailable: !!row.owner && this.available(row.owner),
+			submissionVersion: row.submission?.version,
+			realInput: submitted(row.state) && !!row.submission?.inputs?.length,
+		}));
+	}
 	resolve(id: string) {
 		const row = this.state.rows.find((t) => t.id === id);
 		if (!row) return undefined;
@@ -278,7 +312,7 @@ export class TaskRegistry {
 	private status(row: Row, delivery: Delivery, rows: Row[]) {
 		return {
 			ownerAvailable: row.owner ? this.available(row.owner) : undefined,
-			waitingOn: waitingOn(row, rows),
+			waitingOn: waitingOn(row, rows, this.plan.scheduling),
 			stale:
 				!!row.staleProof || (!!row.submission?.revision && row.submission.revision.token !== delivery.revision?.token),
 			trackingOnly: !row.criteria?.length || (!!row.submission && !row.submission.revision),
@@ -386,7 +420,13 @@ export class TaskRegistry {
 			text: `${row.id} v${row.version} help: ${reason(req.reason)}`,
 		};
 	}
-	mutate(actor: string, req: Mutation, delivery: TaskFacts = {}, contributions?: Contribution[]) {
+	mutate(
+		actor: string,
+		req: Mutation,
+		delivery: TaskFacts = {},
+		contributions?: Contribution[],
+		inputs?: readonly InputRef[],
+	) {
 		this.eligible(actor);
 		const row = this.get(req.id);
 		if (row.version !== req.expectedVersion)
@@ -397,17 +437,19 @@ export class TaskRegistry {
 		const coordinator = actor === "coordinator";
 		const { state } = row;
 		const ready = () => {
-			const deps = waitingOn(row, this.state.rows);
+			const deps = waitingOn(row, this.state.rows, this.plan.scheduling);
 			if (deps.length) throw new Error(`Blocked by ${deps.map((d) => d.id).join(", ")}`);
 		};
 		let patch: Partial<Row> | undefined;
 		const note = "note" in req && req.note !== undefined ? reason(req.note) : undefined;
 		switch (req.op) {
 			case "claim_task":
+				validateTaskOwner(this.plan, row.id, actor);
 				if (state === "todo" && (!row.owner || owner)) patch = { state: "claimed", owner: actor };
 				break;
 			case "handoff_task":
 				this.eligible(req.to);
+				validateTaskOwner(this.plan, row.id, req.to);
 				if ((owner || coordinator) && state !== "verified" && state !== "done" && row.owner !== req.to && note)
 					patch = { owner: req.to, state: state === "todo" ? "claimed" : state };
 				break;
@@ -441,11 +483,17 @@ export class TaskRegistry {
 					revision &&
 					revision.token !== (row.submission?.revision ?? row.submission?.draftAt)?.token;
 				const draft = contributions?.some((c) => c.status === "draft");
-				if (owner && (state === "in_progress" || refresh) && note)
+				if (owner && (state === "in_progress" || refresh) && note) {
+					if (this.isPrerequisite(row.id)) {
+						const soft = this.state.rows.some((t) => t.softDependsOn?.some((e) => e.id === row.id));
+						if ((soft || contributions?.length) && (!contributions?.length || inputs?.length !== contributions.length))
+							throw new Error("Submit landed worker contributions for this prerequisite");
+					}
 					patch = {
 						state: "review",
 						staleProof: false,
 						submission: {
+							...(this.plan.scheduling ? { version: row.version + 1, inputs: structuredClone(inputs) } : {}),
 							actor,
 							note,
 							at: new Date().toISOString(),
@@ -453,6 +501,7 @@ export class TaskRegistry {
 							contributions,
 						},
 					};
+				}
 				break;
 			}
 		}

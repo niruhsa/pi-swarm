@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { readyTasks } from "../src/controller/scheduling.ts";
 import { type TaskFacts, TaskRegistry } from "../src/controller/tasks.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan, type PlanInput, preflight, savedPlanInput } from "../src/plan.ts";
@@ -295,6 +296,7 @@ describe("task transitions", () => {
 		const { r, dir, read, list } = registry();
 		const claim = { op: "claim_task", id: task.id, expectedVersion: 1 } as const;
 		const first = read();
+		const before = r.scheduleRows();
 		renameSync(dir, `${dir}.old`);
 		try {
 			expect(() => r.mutate("dev", claim)).toThrow();
@@ -302,6 +304,7 @@ describe("task transitions", () => {
 			renameSync(`${dir}.old`, dir);
 		}
 		expect(read()).toEqual(first);
+		expect(r.scheduleRows()).toEqual(before);
 		expect(list()[0]?.state).toBe("todo");
 		r.mutate("dev", claim);
 		for (let i = 2; i <= 20; i++)
@@ -315,4 +318,86 @@ describe("task transitions", () => {
 		expect(read().rows[0].history).toHaveLength(16);
 		expect(list()[0]?.truncated).toBe(4);
 	});
+});
+
+it("only a usable handoff releases a hard edge", () => {
+	const { dir } = registry();
+	const p = buildPlan(
+		{
+			...input,
+			scheduling: true,
+			tasks: [
+				task,
+				{ ...task, id: "T-2" },
+				{ ...task, id: "T-3", dependsOn: ["T-1", "T-2"] },
+				{ ...dependent, dependsOn: ["T-3"] },
+			],
+		},
+		fixturePlan().model,
+	);
+	const r = new TaskRegistry(dir, p, () => true);
+	r.initialize();
+	const claim = (id: string) => r.mutate("dev", { op: "claim_task", id, expectedVersion: 1 });
+	const start = (id: string) => r.mutate("dev", { op: "update_task", id, expectedVersion: 2, action: "start" });
+	const submit = (id: string) => r.mutate("dev", { op: "complete_task", id, expectedVersion: 3, note: "design" });
+	expect(r.scheduleRows()[0]?.ownerAvailable).toBe(false);
+	claim("T-3");
+	expect(() => start("T-3")).toThrow(/T-1, T-2/);
+	for (const id of ["T-1", "T-2"]) {
+		claim(id);
+		start(id);
+		submit(id);
+	}
+	start("T-3");
+	submit("T-3");
+	const before = r.scheduleRows();
+	expect(before[3]?.waitingOn).toEqual([]);
+	const facts: TaskFacts = {
+		open: [
+			{
+				severity: "blocking",
+				reasoning: "broken",
+				scenario: "blank",
+				taskId: "T-1",
+				findingId: "F-1",
+				candidateId: "C-1",
+				rechecks: [],
+				status: "open",
+			},
+		],
+	};
+	expect(r.list("qa", { op: "list_tasks" }, facts).rows[3]?.waitingOn).toHaveLength(1);
+	r.snapshot(facts).rows[0]!.state = "blocked";
+	expect(r.scheduleRows()).toEqual(before);
+	r.mutate("qa", { op: "claim_task", expectedVersion: 1, id: "T-10" });
+	r.mutate("qa", { op: "update_task", action: "block", note: "need doc", expectedVersion: 2, id: "T-10" });
+	r.sync(facts);
+	expect(r.scheduleRows()[3]?.waitingOn).toEqual(["T-3"]);
+	expect(r.snapshot(facts).rows[3]?.blocker).toBe("need doc");
+	r.mutate("coordinator", { op: "update_task", action: "reopen", id: "T-2", expectedVersion: 4, note: "revise" });
+	expect(r.scheduleRows()[1]?.submissionVersion).toBeUndefined();
+	expect(r.scheduleRows()[2]?.waitingOn).toEqual(["T-1", "T-2"]);
+});
+it("reserves producer roles and keeps detached submission refs across transfers", () => {
+	const { dir } = registry();
+	const p = buildPlan(
+		{ ...reviewed, members: [...reviewed.members, { id: "other", role: "worker", brief: "help" }] },
+		fixturePlan().model,
+	);
+	const r = new TaskRegistry(dir, p, () => true);
+	r.initialize();
+	const id = "T-1";
+	const transfer = { op: "handoff_task", id, expectedVersion: 1, to: "qa", note: "help" } as const;
+	expect(() => r.mutate("dev", transfer)).toThrow(/worker/);
+	r.mutate("dev", { ...transfer, to: "other" });
+	expect(readyTasks(p.tasks!, r.scheduleRows()).map((t) => t.owner)).not.toContain("dev");
+	r.mutate("other", { ...transfer, to: "dev", expectedVersion: 2 });
+	r.mutate("dev", { op: "update_task", id, expectedVersion: 3, action: "start" });
+	const req = { op: "complete_task", id, expectedVersion: 4, note: "ready" } as const;
+	expect(() => r.mutate("dev", req)).toThrow(/contribution/);
+	r.mutate("dev", req, {}, [{ value: "abc", status: "delivered" }], [{ commit: "abc" }]);
+	r.mutate("dev", { ...transfer, to: "other", expectedVersion: 5 });
+	Object.assign(r.inputs(id)[0]!, { commit: "changed" });
+	expect(r.inputs(id)).toEqual([{ commit: "abc" }]);
+	expect(r.scheduleRows()[0]).toMatchObject({ realInput: true, submissionVersion: 5, owner: "other" });
 });
