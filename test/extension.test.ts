@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } from "@earendil-works/pi-tui";
@@ -1439,4 +1439,65 @@ it("stops a run on unexpected model selection without restoring over it", async 
 	await f.handlers.get("model_select")?.({ model: f.ctx.model }, f.ctx);
 	expect(f.log).toContain("stop");
 	expect(f.ctx.model.id).toBe("new");
+});
+it("accounts for planning, a failed attempt, a retry and nested compaction without spending the same reserve twice", async () => {
+	const f = fakePi();
+	await f.swarmPlan();
+	const gate = f.seen.opts!.gate;
+	const guard = f.virtual.get(f.ctx.model.id)!;
+	const route = (reason: string) => guard.route({ model: f.ctx.model, reason, thinkingLevel: "off" }, f.ctx);
+	await route("user");
+	await route("direct");
+	f.handlers.get("session_compact")?.({ compactionEntry: { usage: { cost: { total: 0.001 } } } }, f.ctx);
+	expect(gate.budget.outstanding).toBeCloseTo(0.00512, 9);
+	f.handlers.get("message_end")?.(
+		{ message: { role: "assistant", stopReason: "error", usage: { cost: { total: 0.002 } } } },
+		f.ctx,
+	);
+	await route("retry");
+	f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.003 } } } }, f.ctx);
+	expect(gate.budget.outstanding).toBe(0);
+	expect(gate.budget.spent).toBeCloseTo(0.006, 9);
+	expect(JSON.stringify(f.seen.opts)).not.toContain("secret");
+});
+it("refuses the planning reminder after the first request leaves too little budget", async () => {
+	const f = fakePi();
+	mkdirSync(join(f.ctx.cwd, ".pi"), { recursive: true });
+	writeFileSync(join(f.ctx.cwd, ".pi", "swarm.json"), JSON.stringify({ budgetUsd: 0.0052 }));
+	f.handlers.get("session_start")?.({}, f.ctx);
+	await f.arm();
+	const guard = f.virtual.get(f.ctx.model.id)!;
+	await guard.route({ model: f.ctx.model, reason: "user" }, f.ctx);
+	f.handlers.get("message_end")?.({ message: { role: "assistant", usage: { cost: { total: 0.00025 } } } }, f.ctx);
+	await f.handlers.get("agent_settled")?.({}, f.ctx);
+	expect(f.userMessages).toHaveLength(1);
+	expect(f.virtual.size).toBe(0);
+});
+it("keeps an estimate on a failed zero-usage reply and rejects cross-session calls", async () => {
+	const f = fakePi();
+	await f.swarmPlan();
+	const guard = f.virtual.get(f.ctx.model.id)!;
+	const route = () => guard.route({ model: f.ctx.model, reason: "user" }, f.ctx);
+	await route();
+	f.handlers.get("message_end")?.(
+		{ message: { role: "assistant", stopReason: "error", usage: { input: 0, output: 0, cost: { total: 0 } } } },
+		f.ctx,
+	);
+	expect(f.seen.opts!.gate.budget.outstanding).toBeCloseTo(0.00512, 9);
+	f.ctx.sessionManager.getSessionId = () => "another";
+	await expect(async () => route()).rejects.toThrow();
+});
+it("rebinds saved models before consent and declines without appending history", async () => {
+	const f = fakePi();
+	writeFileSync(
+		join(f.ctx.cwd, "saved.json"),
+		JSON.stringify({ ...f.planArgs(), models: { worker: { provider: "forged" } }, approved: true }),
+	);
+	f.ctx.ui.confirm = async () => false;
+	await f.commands.get("swarm")!.handler("plan saved.json", f.ctx);
+	expect(f.titles[0]).toContain("Qwen/Qwen3.8-27B:wafer");
+	expect(f.titles[0]).not.toContain("forged");
+	expect(f.messages).toEqual([]);
+	expect(f.userMessages).toEqual([]);
+	expect(f.seen.opts).toBeUndefined();
 });

@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { type ExtensionAPI, type ExtensionContext, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { BoardClient } from "../src/board/socket.ts";
 import type { CandidateProvider } from "../src/controller/candidate.ts";
@@ -25,10 +26,11 @@ import {
 	SwarmController,
 } from "../src/controller/controller.ts";
 import * as folders from "../src/controller/folders.ts";
+import { ModelGate } from "../src/model-gate.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
-import { type Call, type Script, StubModel } from "./helpers/stub-model.ts";
+import { type Call, type Script, StubModel, stubAgentEnv } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
 const MEMBER_EXT = resolve("src/member.ts");
@@ -78,6 +80,38 @@ const script: Script = (r) => {
 
 let stub: StubModel;
 let home: string;
+let second: StubModel;
+let registry: ModelRegistry;
+const alternate = { provider: "secondary", id: "review-v2" };
+function approvedController(opts: Omit<ConstructorParameters<typeof SwarmController>[0], "gate">) {
+	const original = registry.find("huggingface", "Qwen/Qwen3.8-27B:wafer")!;
+	const ctx = {
+		model: original,
+		modelRegistry: registry,
+		hasUI: true,
+		sessionManager: { getSessionId: () => "fixture", getEntries: () => [] },
+		ui: { confirm: async () => true },
+	} as unknown as ExtensionContext;
+	const pi = {
+		getThinkingLevel: () => "off",
+		setThinkingLevel: () => {},
+		registerVirtualModel: registry.registerVirtualModel.bind(registry),
+		unregisterVirtualModel: registry.unregisterVirtualModel.bind(registry),
+		setModel: async (model: typeof original) => {
+			Object.assign(ctx, { model });
+			return true;
+		},
+	} as unknown as ExtensionAPI;
+	const gate = new ModelGate(pi, original, opts.policy);
+	const preview = gate.preview(opts.plan, ctx);
+	const c = new SwarmController({ ...opts, gate, plan: preview });
+	const start = c.start.bind(c);
+	c.start = async () => {
+		expect(await gate.approveRun(preview, ctx)).toBe(true);
+		await start();
+	};
+	return c;
+}
 
 function repo(): string {
 	const dir = mkdtempSync(join(tmpdir(), "swarm-repo-"));
@@ -166,7 +200,7 @@ function controller(
 	extra: Partial<ConstructorParameters<typeof SwarmController>[0]> = {},
 ) {
 	const c: SwarmController = track(
-		new SwarmController({
+		approvedController({
 			...extra,
 			cwd,
 			plan: extra.plan ?? plan(),
@@ -201,35 +235,85 @@ beforeAll(async () => {
 	stub = new StubModel(script);
 	const url = await stub.start();
 	home = mkdtempSync(join(tmpdir(), "swarm-home-"));
-	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
-	writeFileSync(
-		join(home, ".pi", "agent", "models.json"),
-		JSON.stringify({
-			providers: {
-				huggingface: {
-					baseUrl: url,
-					models: [
-						{
-							id: "Qwen/Qwen3.8-27B:wafer",
-							name: "Qwen/Qwen3.8-27B:wafer",
-							reasoning: false,
-							input: ["text"],
-							contextWindow: 262144,
-							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0.03, cacheWrite: 0.12 },
-						},
-					],
-				},
-			},
+	second = new StubModel(script);
+	const env = stubAgentEnv(home, url, await second.start());
+	registry = new ModelRegistry(
+		await ModelRuntime.create({
+			modelsPath: join(env.PI_CODING_AGENT_DIR!, "models.json"),
+			authPath: join(home, "auth.json"),
+			modelsStorePath: join(home, "models-store.json"),
+			allowModelNetwork: false,
 		}),
 	);
 });
-
 afterAll(async () => {
 	await stub?.stop();
+	await second?.stop();
 });
 
 describe("SwarmController with real Pi children", () => {
+	it("refuses changed member, check and task definitions before workspaces", async () => {
+		for (const edit of ["member", "check", "files", "dependsOn"]) {
+			const c = controller(repo(), {}, [], undefined, undefined, {
+				plan: {
+					...plan(),
+					tasks: [
+						{ id: "T-1", description: "one" },
+						{ id: "T-2", description: "two", files: ["a"], dependsOn: ["T-1"] },
+					],
+				},
+			});
+			if (edit === "member") c.plan.members[1]!.brief = "different";
+			else if (edit === "check")
+				c.plan.checks = [
+					{ id: "extra", required: true, argv: ["true"], timeoutMs: 500, cwd: ".", result: "exit-code" },
+				];
+			else c.plan.tasks = [c.plan.tasks![0]!, { ...c.plan.tasks![1]!, [edit]: [] }];
+			await expect(c.start()).rejects.toThrow(/approval/);
+			expect(existsSync(join(c.runDir, "worktrees"))).toBe(false);
+		}
+	}, 30000);
+	it("refuses a drifted physical destination and a missing member guard before HTTP", async () => {
+		const before = stub.requests.length + second.requests.length;
+		for (const missing of [false, true]) {
+			const cwd = repo();
+			const c = track(
+				approvedController({
+					cwd,
+					plan: plan(),
+					policy: DEFAULT_POLICY,
+					pi: { command: process.execPath, args: [CLI] },
+					memberExtension: missing ? join(cwd, "absent.ts") : MEMBER_EXT,
+					env: stubAgentEnv(mkdtempSync(join(tmpdir(), "swarm-drift-")), missing ? stub.url : second.url),
+				}),
+			);
+			await expect(c.start()).rejects.toThrow(/Could not start/);
+		}
+		expect(stub.requests.length + second.requests.length).toBe(before);
+	}, 60000);
+	it("admits a free wake behind a held worker and leaves the expensive post unread", async () => {
+		const c = controller(repo(), {
+			maxActiveTurns: 1,
+			budgetUsd: 0.001,
+			roleModels: { worker: alternate, verifier: { provider: "secondary", id: "free" } },
+		});
+		c.setCoordinatorBusy(true);
+		const n = second.requests.length;
+		await c.start();
+		c.setCoordinatorBusy(false);
+		await until(() => second.requests.length > n, 10000, "free verifier");
+		expect(second.requests[n]).toMatchObject({ member: "verifier", model: "free" });
+		expect(c.board.unreadFor("worker-1").length).toBeGreaterThan(0);
+		expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(0);
+	}, 30000);
+	it("denies continuations once a physical request uses the remaining headroom", async () => {
+		const before = stub.requests.length;
+		const c = controller(repo(), { maxActiveTurns: 1, budgetUsd: 0.0052 });
+		await c.start();
+		await until(() => !!c.results, 15000, "budget stop");
+		expect(stub.requests.length - before).toBe(1);
+		expect(c.results?.totals.costUsd).toBeCloseTo(0.00025, 9);
+	}, 30000);
 	it("briefs, hands off on mentions, parks with no requests, and cleans up", async () => {
 		const cwd = repo();
 		const mentions: BoardEntry[] = [];
@@ -1032,7 +1116,7 @@ describe("SwarmController with real Pi children", () => {
 	it("an invalid executable fails start promptly instead of hanging", async () => {
 		const cwd = repo();
 		const c = track(
-			new SwarmController({
+			approvedController({
 				cwd,
 				plan: plan(),
 				policy: { ...DEFAULT_POLICY },
@@ -1051,7 +1135,7 @@ describe("SwarmController with real Pi children", () => {
 	it("a partial start failure stops the healthy sibling and cleans up", async () => {
 		const cwd = repo();
 		const c = track(
-			new SwarmController({
+			approvedController({
 				cwd,
 				plan: plan(),
 				policy: { ...DEFAULT_POLICY },
@@ -1073,7 +1157,7 @@ describe("SwarmController with real Pi children", () => {
 	it("tears down on a failed spawn and records the failure", async () => {
 		const cwd = repo();
 		const c = track(
-			new SwarmController({
+			approvedController({
 				cwd,
 				plan: plan(),
 				policy: { ...DEFAULT_POLICY },
@@ -1148,7 +1232,7 @@ describe("SwarmController with real Pi children", () => {
 		prompts.sections["keep-going"] = "There is still time left, so do not stop yet. {{finish}}";
 		const make = () =>
 			track(
-				new SwarmController({
+				approvedController({
 					cwd,
 					plan: plan(),
 					policy: { ...DEFAULT_POLICY, timeLimitMinutes: 20, warnMinutes: 5 },
@@ -1246,7 +1330,7 @@ describe("SwarmController with real Pi children", () => {
 		const cwd = repo();
 		hook = () => ({ tool: "swarm_wait" });
 		const c: SwarmController = track(
-			new SwarmController({
+			approvedController({
 				cwd,
 				plan: plan(),
 				policy: { ...DEFAULT_POLICY },
@@ -1285,7 +1369,7 @@ describe("SwarmController with real Pi children", () => {
 		const mentions: BoardEntry[] = [];
 		const events: string[] = [];
 		const c: SwarmController = track(
-			new SwarmController({
+			approvedController({
 				cwd,
 				plan: plan(),
 				policy: { ...DEFAULT_POLICY, timeLimitMinutes: 0.08, warnMinutes: 0.03, keepGoing: true },
@@ -1553,7 +1637,7 @@ describe("SwarmController with real Pi children", () => {
 		it("failed respawn and stop racing replacement leave ownership intact and unavailable until explicit transfer", async () => {
 			let fail = false;
 			const c = track(
-				new SwarmController({
+				approvedController({
 					cwd: repo(),
 					plan: { ...plan(), tasks },
 					policy: DEFAULT_POLICY,
@@ -1761,6 +1845,24 @@ describe("SwarmController with real Pi children", () => {
 			return p;
 		}
 
+		it("only the independent reviewer uses the second physical model across replacement", async () => {
+			const cwd = repo();
+			const c = controller(cwd, { roleModels: { reviewer: alternate } }, [], undefined, undefined, {
+				plan: reviewed(),
+			});
+			const n = second.requests.length;
+			hook = (r) => ({ tool: r.member === "inspect" || r.step ? "swarm_wait" : "read_board" });
+			await c.start();
+			await until(() => parked(c, "worker-1"));
+			landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
+			await c.reviewCandidate();
+			await until(() => parked(c, "inspect"));
+			await c.replace("inspect");
+			await until(() => second.requests.length >= n + 2);
+			expect(new Set(second.requests.slice(n).map((r) => r.member))).toEqual(new Set(["inspect"]));
+			expect(second.requests.slice(n).every((r) => r.model === "review-v2")).toBe(true);
+			expect(stub.count("monitor") + second.count("monitor")).toBe(0);
+		}, 45000);
 		it.each([1, 2])(
 			"binds both lanes before first RPC, honoring %i available turns and repeated nomination",
 			async (maxActiveTurns) => {
@@ -2266,7 +2368,7 @@ describe("SwarmController with real Pi children", () => {
 			});
 			expect(held.results?.cannotGoOn?.missing.join()).toContain("review/nomination");
 			const failed = track(
-				new SwarmController({
+				approvedController({
 					cwd: repo(),
 					plan: { ...reviewed(), tasks: tracked },
 					policy: DEFAULT_POLICY,
@@ -3012,7 +3114,7 @@ describe("SwarmController with real Pi children", () => {
 			}
 			const approved = { ...plan(), criteria: [criterion], checks: [check] };
 			const failed = track(
-				new SwarmController({
+				approvedController({
 					cwd: repo(),
 					plan: approved,
 					policy: DEFAULT_POLICY,
@@ -3046,7 +3148,7 @@ describe("SwarmController with real Pi children", () => {
 			expect(execFileSync("git", ["branch", "--list", blocked.branch], { cwd, encoding: "utf8" })).toBe("");
 			const checkedPlan = { ...plan(), checks: [check] };
 			const failed = track(
-				new SwarmController({
+				approvedController({
 					cwd,
 					plan: checkedPlan,
 					policy: DEFAULT_POLICY,
@@ -3875,3 +3977,52 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 });
+
+it("binds internal admissions to a live capability, rejects replay, and preserves usage if stats fail", async () => {
+	const c = controller(repo(), { maxActiveTurns: 1 });
+	const from = stub.requests.length;
+	let release!: () => void;
+	const waitFor = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	hook = (r) => ({ tool: "swarm_wait", waitFor: r.member === "worker-1" ? waitFor : undefined });
+	const state = c as unknown as {
+		opts: { gate: ModelGate };
+		server: { path: string };
+		members: Map<
+			string,
+			{ capability: string; account: { nonces: Set<string> }; child: { stats: () => Promise<unknown> } }
+		>;
+	};
+	try {
+		await c.start();
+		const m = state.members.get("worker-1")!;
+		await until(() => m.account.nonces.size > 0);
+		const frame = {
+			op: "model_request" as const,
+			reason: "retry" as const,
+			nonce: [...m.account.nonces][0]!,
+			fingerprint: state.opts.gate.binding("worker").fingerprint,
+		};
+		const client = new BoardClient(state.server.path, "worker-1", m.capability);
+		const spoof = new BoardClient(state.server.path, "worker-1");
+		try {
+			await expect(client.request(frame)).rejects.toThrow();
+			await expect(spoof.request({ ...frame, nonce: "a".repeat(32) })).rejects.toThrow();
+			await expect(client.request({ ...frame, nonce: "b".repeat(32), fingerprint: "c".repeat(64) })).rejects.toThrow();
+			vi.spyOn(m.child, "stats").mockRejectedValue(new Error("interrupted"));
+			release();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			await expect(client.request({ ...frame, nonce: "e".repeat(32), reason: "direct" })).rejects.toThrow();
+			expect(stub.requests.slice(from).map((r) => r.step)).toEqual([0, 1, 0, 1]);
+			expect(c.spent()).toBeCloseTo(0.001, 9);
+			expect(state.opts.gate.budget.spent).toBeCloseTo(0.001, 9);
+		} finally {
+			client.close();
+			spoof.close();
+		}
+	} finally {
+		release();
+		hook = undefined;
+	}
+}, 30000);

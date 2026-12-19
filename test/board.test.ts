@@ -131,6 +131,8 @@ describe("board socket", () => {
 		try {
 			for (const req of [
 				{ op: "oops" },
+				{ op: "model_request", reason: "retry", nonce: "a".repeat(32), fingerprint: "b".repeat(64), approved: true },
+				{ op: "model_request", reason: "other", nonce: "a".repeat(32), fingerprint: "b".repeat(64) },
 				{ op: "list_tasks", actor: "coordinator" },
 				{ op: "claim_task", id: "T-1", expectedVersion: 1, owner: "worker-1" },
 				{ op: "handoff_task", id: "T-1", expectedVersion: 0, to: "worker-1", note: "transfer" },

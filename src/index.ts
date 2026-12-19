@@ -145,7 +145,7 @@ export interface LiveSwarm extends SwarmSource {
 export type SwarmFactory = (
 	opts: Pick<
 		ControllerOptions,
-		"cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice" | "coordinatorUsage"
+		"gate" | "cwd" | "plan" | "policy" | "onCoordinatorMention" | "onAlert" | "onNotice" | "coordinatorUsage"
 	>,
 ) => LiveSwarm;
 
@@ -546,6 +546,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			coordinatorActive = false;
 			turnEnd = undefined;
 			repliesSinceTurnEnd = 0;
+			gate?.reconcile();
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
@@ -562,7 +563,6 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					);
 				}
 			}
-			gate?.reconcile();
 			gate?.release();
 			if (!planning && !running() && gate && !restoring) void cleanup();
 			// The turn's entries are all in the session now: refresh a finished run's results.
@@ -797,10 +797,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			owner.assertApproved(plan);
 
 			const swarm = factory({
+				gate: owner,
 				cwd: ctx.cwd,
 				plan,
 				policy,
-				onCoordinatorMention: onMention,
+				onCoordinatorMention: (entries, opts) => {
+					if (gate === owner && owner.current()) onMention(entries, opts);
+				},
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
 				coordinatorUsage: () => owner.usage(),
@@ -1405,6 +1408,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!ctx.hasUI) return;
 			if (restoring) await restoring;
 			if (gate) return;
+			policy = loadPolicy(ctx.cwd, (m) => ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 			const epoch = ++approvalEpoch;
 			try {
 				const owner = new ModelGate(pi, ctx.model, policy);
@@ -1445,6 +1449,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!ctx.hasUI) return;
 			if (restoring) await restoring;
 			if (gate) return;
+			policy = loadPolicy(ctx.cwd, (m) => ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 			const epoch = ++approvalEpoch;
 			let approved: Awaited<ReturnType<typeof confirmPlan>>;
 			try {

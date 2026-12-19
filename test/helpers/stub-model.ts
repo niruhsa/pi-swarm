@@ -20,6 +20,7 @@ interface ChatMessage {
 }
 
 export interface StubRequest {
+	model: string;
 	/** The system prompt, and the tools offered with their descriptions. */
 	system: string;
 	tools: { name: string; description: string }[];
@@ -69,6 +70,7 @@ export class StubModel {
 				const step = messages.slice(lastUserIdx).filter((m) => m.role === "tool").length;
 				const round = messages.slice(lastUserIdx).filter((m) => m.role === "assistant").length;
 				const r: StubRequest = {
+					model: json.model ?? "",
 					system,
 					tools: (json.tools ?? []).map((t) => ({
 						name: t.function?.name ?? "",
@@ -135,14 +137,33 @@ export class StubModel {
 }
 
 /** Write a Pi agent dir whose `huggingface` provider points at the stub. Returns env for Pi. */
-export function stubAgentEnv(home: string, url: string): Record<string, string> {
+export function stubAgentEnv(home: string, url: string, second?: string): Record<string, string> {
 	const dir = `${home}/.pi/agent`;
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
 		`${dir}/models.json`,
 		JSON.stringify({
 			providers: {
+				...(second
+					? {
+							secondary: {
+								api: "openai-completions",
+								apiKey: "none",
+								baseUrl: second,
+								models: ["review-v2", "free"].map((id) => ({
+									id,
+									name: id,
+									input: ["text"],
+									reasoning: false,
+									contextWindow: 16384,
+									maxTokens: 2048,
+									cost: { input: id === "free" ? 0 : 1, output: id === "free" ? 0 : 2, cacheRead: 0, cacheWrite: 0 },
+								})),
+							},
+						}
+					: {}),
 				huggingface: {
+					apiKey: "stub-token",
 					baseUrl: url,
 					models: [
 						{

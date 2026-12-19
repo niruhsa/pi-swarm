@@ -2,6 +2,8 @@
 // Commands carry ids and resolve on their `response`; everything else is an event.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ModelRef } from "../types.ts";
 export interface RpcEvent {
 	type: string;
 	[key: string]: unknown;
@@ -119,6 +121,12 @@ export class RpcChild {
 		});
 	}
 
+	state(): Promise<{ model?: ExtensionContext["model"] }> {
+		return this.send({ type: "get_state" });
+	}
+	select(ref: ModelRef): Promise<void> {
+		return this.send({ type: "set_model", provider: ref.provider, modelId: ref.id });
+	}
 	prompt(message: string, busy = false): Promise<{ disposition: string }> {
 		return this.send({ type: "prompt", message, ...(busy ? { streamingBehavior: "followUp" } : {}) });
 	}

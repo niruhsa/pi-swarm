@@ -237,7 +237,7 @@ export class ModelGate {
 		const key = direct ? this.direct : this.normal;
 		if (direct) this.direct = undefined;
 		else this.normal = undefined;
-		if (!delta) return;
+		if (!delta || !(delta.input || delta.output || delta.cacheRead || delta.cacheWrite || delta.costUsd)) return;
 		this.reported = addUsage(this.reported, delta);
 		if (key) {
 			const costUsd = Math.max(0, this.reported.costUsd - this.charged);
@@ -246,8 +246,7 @@ export class ModelGate {
 		}
 		this.reconcile();
 	}
-	reconcile() {
-		const usage = this.usage();
+	reconcile(usage = this.usage()) {
 		if (usage.costUsd > this.charged && this.bindings.coordinator) {
 			this.budget.charge(this.bindings.coordinator.view, { ...usage, costUsd: usage.costUsd - this.charged });
 			this.charged = usage.costUsd;

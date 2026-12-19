@@ -10,6 +10,8 @@ import { BoardClient, candidateSchema, reportSchema, reviewSchema } from "./boar
 import type { BoardPage } from "./board/store.ts";
 import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
+import { virtualModel } from "./model-gate.ts";
+import { resolveRoute } from "./models.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
 import { registerTaskTools, type TaskReply } from "./task-tools.ts";
@@ -106,6 +108,44 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	if (!socket || !member) return;
 	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
 	delete process.env.PI_SWARM_CAPABILITY;
+	const id = process.env.PI_SWARM_MODEL_GUARD;
+	delete process.env.PI_SWARM_MODEL_GUARD;
+	const expected = process.env.PI_SWARM_MODEL_FINGERPRINT;
+	delete process.env.PI_SWARM_MODEL_FINGERPRINT;
+	if (id) {
+		pi.on("cache_warming_decision", () => ({ action: "stop" }));
+		pi.on("session_start", (_e, ctx) => {
+			if (!ctx.model) return;
+			const ref = { provider: ctx.model.provider, id: ctx.model.id };
+			const bound = resolveRoute(ref, ctx.modelRegistry);
+			if (bound.fingerprint !== expected) return;
+			pi.registerVirtualModel({
+				...virtualModel(bound.physical, id, pi.getThinkingLevel()),
+				async route(request, fresh) {
+					const check = () => {
+						request.signal?.throwIfAborted();
+						const now = resolveRoute(ref, fresh.modelRegistry);
+						if (
+							now.fingerprint !== bound.fingerprint ||
+							fresh.model?.id !== id ||
+							fresh.model.provider !== ref.provider
+						)
+							throw new Error("Swarm model changed");
+						return now.physical;
+					};
+					check();
+					const { data } = await board.request<{ data: { allowed: boolean } }>({
+						op: "model_request",
+						nonce: randomUUID(),
+						fingerprint: bound.fingerprint,
+						reason: request.reason,
+					});
+					if (data?.allowed !== true) throw new Error("Swarm model request denied");
+					return { model: check(), thinkingLevel: request.thinkingLevel };
+				},
+			});
+		});
+	}
 	pi.on("session_shutdown", () => board.close());
 	if (process.env.PI_SWARM_TASKS === "1") registerTaskTools(pi, false, (req) => board.request<TaskReply>(req));
 	const reviewer = process.env.PI_SWARM_REVIEWER === "1";
