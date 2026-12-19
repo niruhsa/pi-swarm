@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { isKnowledgeOperation, knowledgeTools } from "../src/knowledge-tools.ts";
 import { buildPlan, hostedModelFrom, type PlanInput } from "../src/plan.ts";
 
 const root = join(import.meta.dirname, "..");
@@ -64,6 +65,20 @@ const slug = (heading: string) =>
 		.replace(/[^\p{L}\p{N}\s-]/gu, "")
 		.replace(/\s/g, "-");
 const anchors = (md: string) => [...md.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1] ?? ""));
+
+it("documents shared knowledge with a valid contract revision", () => {
+	const section = read("docs/swarm-md.md").split("### Shared knowledge")[1]?.split("\n## ")[0] ?? "";
+	const example = /```json\n([\s\S]*?)```/.exec(section)?.[1];
+	expect(example).toBeDefined();
+	const request = JSON.parse(example!);
+	expect(request).toMatchObject({
+		op: "publish_contract",
+		taskIds: ["T-1", "T-2"],
+		supersede: { id: "K-1", expectedRevision: 1 },
+	});
+	expect(isKnowledgeOperation(request)).toBe(true);
+	for (const term of [...knowledgeTools, "knowledge.json"]) expect(section).toContain(term);
+});
 
 describe("llama.cpp docs", () => {
 	it("models.json passes Pi's own schema and defines every documented llamacpp model", async () => {

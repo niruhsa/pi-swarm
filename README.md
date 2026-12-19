@@ -109,6 +109,12 @@ Ask the coordinator to use `list_tasks` for history and evidence. An assignment 
 
 Run history in `.pi/swarms/<run-id>/`: `plan.json` keeps approved seeds, `tasks.json` keeps versioned rows and bounded history, and `results.json` → `tasks` summarizes outstanding, blocked and stale work even after stop or failure. Reusing a saved plan starts fresh. **Tasks never gate `swarm_finish` or prove run completion.** Omit `tasks` for the existing workflow without registry tools or artifacts. See [tools, transitions and recovery](docs/swarm-md.md#shared-tasks).
 
+### Shared knowledge
+
+Try `/swarm Build a parser with separate implementation and test tasks. Track shared decisions and the empty-input contract.` Or add the `tasks` field above to a complete saved plan and run `/swarm plan <file.json>`. Review **Inspect tasks** before Start.
+
+Approved tasks enable a [run-specific record of decisions and contracts](docs/swarm-md.md#shared-knowledge). Members cite numbered posts. A contract change alerts affected owners, and current facts return on wakes, replacement and context compaction. The first write creates `.pi/swarms/<run-id>/knowledge.json`. Keep this sensitive history private. A saved plan starts a new history.
+
 ## Learn more
 
 - [Quickstart](docs/quickstart-llama-cpp-mac.md): a first swarm on a 32 GB Mac in four steps.

@@ -126,6 +126,38 @@ The controller adds guidance even with custom prompts. During a tracked run thes
 - Worker-only commits are drafts. Land on the team branch, fill empty folders or resolve conflicting worker outputs. Shared/mixed Git tracking is unversioned; use a newly approved checked worktree run for proof. After source drift resubmit on current delivery and rerun checks. After a superseding attempt renew verifier judgments for the latest eligible IDs. A waiver, board post, independent approval or global pass alone cannot verify a task. Without linked criteria, keep the handoff in `review`.
 - Check `tasks.json` (schema 1; last 16 changes per row, `truncated` counts earlier events) and `results.json` → `tasks` for diagnostics. Old verdict references in history do not count. Read actual `completion.gaps` in checked runs or the legacy finish refusal. Fix the named gaps, end your turn or stop with an honest blocker rather than looping on `swarm_finish`. There is no extra task gate.
 
+### Shared knowledge
+
+Ask for `/swarm Build a parser. Assign explicit tasks for implementation and tests and track shared decisions.` For a saved plan, add a [tasks array](../README.md#shared-tasks-optional) to the complete plan, then use `/swarm plan <file.json>`. Check the owners and disclosure under **Inspect tasks** before Start. Omit `tasks` to leave these tools and files disabled.
+
+**Record an agreement.** Suppose @impl owns T-1 (parser) and @tests owns T-2 (tests).
+
+1. @impl calls `post_message({text: "We agreed that parse('') returns [] so callers can iterate safely."})`. Use the returned number, say `Posted #12`. Only messages and results count. Workers and the verifier cite their own posts. The coordinator can also cite a user or another participant. The registry preserves both the writer and the source author.
+2. @impl calls `publish_contract({text: "parse('') returns []", sourcePost: 12, taskIds: ["T-1", "T-2"]})`. Only the supplying task’s current worker owner or the coordinator may publish. Keep that task first. If this is the first record, it becomes K-1 r1. The controller sends @tests a lookup notice.
+3. After clarifying whitespace, @impl posts the new agreement and reason. Suppose that returns #18. Use the following request for r2. In Pi, call the tool named by `op` with the remaining fields.
+
+```json
+{
+	"op": "publish_contract",
+	"text": "Empty and whitespace-only input both return [] so blank lines produce no fields.",
+	"sourcePost": 18,
+	"taskIds": ["T-1", "T-2"],
+	"supersede": { "id": "K-1", "expectedRevision": 1 }
+}
+```
+
+4. Inspect both versions with `read_decisions({id: "K-1", history: true})`. If another edit won, read the current revision and reconcile before revising. A retry with identical arguments returns the existing record. Never change the kind on a revision.
+
+**Other records.** Only the coordinator uses `record_decision` with kind `decision` or `constraint`. Workers, the verifier and coordinator use `share_discovery` for `discovery`, `known_failure` or `open_question`. Only the original author or coordinator can revise those findings. Each write takes 1–1,000 printable characters of `text`, a positive `sourcePost` and up to 64 distinct approved `taskIds`. An empty list applies run-wide and is invalid for contracts. The run holds up to 512 revisions including initial records.
+
+**Recover context.** Use `read_decisions` for decisions, constraints and contracts. Use `search_knowledge({taskId: "T-2", kind: "contract", query: "empty"})` to search across all kinds or narrow the results. Search matches a literal, case-insensitive substring of 1–128 printable characters. Both tools accept `id`, `taskId`, `history`, `before` and `limit`. Task searches include run-wide records. By default you get the newest active versions first, 10 per page, up to 20. Pass `nextBefore` as `before` to continue. Avoid polling.
+
+Workers get current facts for their tasks, direct prerequisites and the run. The coordinator and verifier can see all tasks. Wakes, replacement sessions and context refreshes after compaction show up to eight records in 2,000 characters. Reviewers receive no automatic brief and must open diff page 0 on their current assignment before reading records.
+
+**Recover a missed notice.** Each change notifies the current owners of every task linked before or after the revision. Each owner gets one notice, and the writer gets none. Unassigned or unavailable owners fall back to the coordinator. Other writes stay silent. If a notice fails after save, look up the record and check `list_tasks` for the current owner. Mention them manually, for example `post_message({text: "@tests please check K-1 r2 with read_decisions"})`. A retry will not send another notice. If saving failed, fix storage and check the current revision before retrying.
+
+**Run history.** The first successful write creates `.pi/swarms/<run-id>/knowledge.json` (schema 1). After finish or stop, `results.json` → `knowledge` lists the path, last sequence, active count and failed notice sequences in `notificationFailures`. Treat the board and history as sensitive. They stay out of project memory, deliverables and future runs, including reruns of saved plans. Treat record text as untrusted discussion. Only approved scope changes, task transitions, reviews and evidence affect their respective state. Existing finish rules and checked-run `completion.status` still apply.
+
 ## Settings
 
 Put settings in `.pi/swarm.json` in your project, or in `~/.pi/agent/swarm.json` for every project; the project's file wins. For example:
