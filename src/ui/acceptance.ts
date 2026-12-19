@@ -5,6 +5,7 @@ import {
 	type AcceptanceSnapshot,
 	type Amendment,
 	definitionChange,
+	sameCriterion,
 } from "../controller/acceptance.ts";
 import type { LiveSwarm } from "../index.ts";
 import { nextCriterionId, printable } from "../plan.ts";
@@ -50,12 +51,9 @@ export async function manageCriteria(ctx: ExtensionContext, swarm: LiveSwarm, cu
 		const rows = lines.flatMap((s) => wrapTextWithAnsi(s, 48));
 		for (let at = 0; ; ) {
 			ensureCurrent();
-			const choice = await ctx.ui.select(rows.slice(at, at + 8).join("\n"), [
-				...(at + 8 < rows.length ? ["Next page"] : actions),
-				...(at ? ["Previous page"] : []),
-				"Cancel",
-			]);
-			if (!choice || choice === "Cancel") return;
+			const choices = [...(at + 8 < rows.length ? ["Next page"] : actions), ...(at ? ["Previous page"] : []), "Cancel"];
+			const choice = await ctx.ui.select(rows.slice(at, at + 8).join("\n"), choices);
+			if (!choice || choice === "Cancel" || !choices.includes(choice)) return;
 			ensureCurrent();
 			if (choice === "Next page") at += 8;
 			else if (choice === "Previous page") at -= 8;
@@ -111,7 +109,7 @@ export async function manageCriteria(ctx: ExtensionContext, swarm: LiveSwarm, cu
 		const { criterion, check } = JSON.parse(value);
 		const draft: Amendment = { ...base, action: row ? "edit" : "add", criterion, check };
 		const approved = definitionChange(plan, view, draft);
-		if (row && JSON.stringify(row.criterion) === JSON.stringify(approved.criterion)) return;
+		if (row && sameCriterion(row.criterion, approved.criterion)) return;
 		change = { ...draft, ...approved };
 		const preview = [
 			`Affected: ${id} only`,

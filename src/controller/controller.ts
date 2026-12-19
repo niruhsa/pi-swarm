@@ -4,7 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { type BoardHandler, BoardServer, type Operation } from "../board/socket.ts";
+import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
 import { preflight } from "../plan.ts";
@@ -27,7 +27,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "../types.ts";
-import { Acceptance, type AcceptanceSnapshot, type Amendment } from "./acceptance.ts";
+import { Acceptance, type AcceptanceSnapshot, type Amendment, type ScopeChange } from "./acceptance.ts";
 import { type Candidate, CandidateProvider } from "./candidate.ts";
 import {
 	type Assessment,
@@ -99,6 +99,8 @@ export interface ControllerOptions {
 	 * mid-turn wait for it to end.
 	 */
 	onCoordinatorMention?: (entries: BoardEntry[], opts: { triggerTurn: boolean }) => void;
+	/** Committed requirement changes only. Downstream consumers can extend the single targeted notice. */
+	onScopeChange?: (change: ScopeChange) => readonly MemberId[];
 	/** A new stall alert was posted. */
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
@@ -1124,17 +1126,22 @@ export class SwarmController implements SwarmSource {
 			throw new Error("Swarm changed or ending");
 		const event = this.acceptance.amend(this.verification, change);
 		if (!event) return "Criteria unchanged";
-		// Scope consumers extend this one committed event and recipient set, never replay the board.
-		const warning = this.notice(event.text, event.recipients);
+		const recipients = new Set(event.recipients);
+		let warning: string | undefined;
+		if (event.scope) {
+			try {
+				for (const id of this.opts.onScopeChange?.(event.scope) ?? []) recipients.add(id);
+			} catch {
+				warning = "Saved; scope notification failed";
+				this.opts.onNotice?.(warning);
+			}
+		}
+		const boardWarning = this.notice(event.text, [...recipients]);
 		this.emit();
-		return warning ?? event.text;
+		return boardWarning ?? warning ?? event.text;
 	}
 
-	private async operation(
-		m: Member,
-		req: Operation,
-		guard: () => void,
-	): Promise<import("../board/socket.ts").BoardReply> {
+	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
 		const v = this.verification;
 		const actor = { actor: m.plan.id, generation: m.generation };
@@ -1169,7 +1176,7 @@ export class SwarmController implements SwarmSource {
 					)
 				: undefined;
 			if (changed) this.emit();
-			return { data: { row, changed, warning } };
+			return { report: { row, changed, warning } };
 		}
 		if (!v || m.plan.role !== "verifier" || m.plan.id !== this.verifierId) throw new Error("Verifier only");
 		if (req.op === "cancel_check")
@@ -1703,7 +1710,7 @@ export class SwarmController implements SwarmSource {
 		if (failed) streak.refused++;
 		if (failed && this.board.postsLeft("coordinator") === 0)
 			return {
-				note: "You have used all of your posts for this run, so posting again cannot help. Your turn ends here. Members' posts still wake you: call swarm_finish once the verifier has signed off on the latest work.",
+				note: `You have used all of your posts for this run, so posting again cannot help. Your turn ends here. Members' posts still wake you: ${this.acceptance ? this.finishRule() : "call swarm_finish once the verifier has signed off on the latest work."}`,
 				endTurn: true,
 			};
 		if (n < COORDINATOR_POSTS_PER_TURN) return undefined;
@@ -2413,7 +2420,7 @@ export class SwarmController implements SwarmSource {
 			if (why) return { refused: stuckNote(await this.endStuck(why)), endTurn: true };
 			if (this.lastRefusal?.turn === this.coordinatorTurn && this.lastRefusal.unmet === key) {
 				return {
-					refused: `swarm_finish refused again, and nothing has changed: ${key} Your turn ends here. Members' posts to you will wake you; finish once they have landed and the verifier has reported. ${blockerHint}`,
+					refused: `swarm_finish refused again, and nothing has changed: ${key} Your turn ends here. Members' posts to you will wake you; ${this.acceptance ? this.finishRule() : "finish once they have landed and the verifier has reported."} ${blockerHint}`,
 					endTurn: true,
 				};
 			}

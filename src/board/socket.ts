@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import type { AcceptanceRow, AcceptanceSnapshot } from "../controller/acceptance.ts";
 import type { BoardEntry, MemberId } from "../types.ts";
 import type { BoardDraft, BoardPage } from "./store.ts";
 
@@ -107,7 +108,8 @@ export type BoardRequest =
 
 /** A reply; `note` is a line from the controller for the member (where its checkout is, say). */
 export type BoardReply = (
-	| { acceptance: import("../controller/acceptance.ts").AcceptanceSnapshot }
+	| { acceptance: AcceptanceSnapshot }
+	| { report: { row: AcceptanceRow; changed: boolean; warning?: string } }
 	| { data: unknown }
 	| { entry: BoardEntry }
 	| { page: BoardPage }

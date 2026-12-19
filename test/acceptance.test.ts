@@ -186,6 +186,31 @@ describe.skipIf(process.platform === "win32")("acceptance state", () => {
 		expect(view().rows[2]?.attempts[0]?.attemptId).toBeUndefined();
 		expect(a.criteriaVersion).toBe(3);
 	});
+	it("requires all exact binding receipts, ignores link order, and retires an unbound non-global check", async () => {
+		const { a, v, version, change, run, report, view } = await setup();
+		const both = { ...criterion, verification: { ...criterion.verification, checkIds: ["sum", "more"] } };
+		change({ action: "edit", criterion: both, check: { ...check, id: "more" } });
+		await run();
+		await run("more");
+		const verify = (attemptIds: string[]) => report("v", "verified", { attemptIds, expectedCriterionRevision: 2 });
+		for (const ids of [["E-1"], ["E-2"], ["E-1", "E-1"], ["E-1", "E-2", "E-3"]])
+			expect(() => verify(ids)).toThrow(/eligible/);
+		expect(verify(["E-2", "E-1"])).toBe(true);
+		expect(verify(["E-1", "E-2"])).toBe(false);
+		expect(
+			a.amend(v, {
+				...version(),
+				action: "edit",
+				criterionRevision: 2,
+				criterion: { ...both, verification: { ...both.verification, checkIds: ["more", "sum"] } },
+			}),
+		).toBeUndefined();
+		expect(view().counts.verified).toBe(1);
+		a.amend(v, { ...version(), action: "edit", criterionRevision: 2, criterion });
+		await expect(run("more")).rejects.toThrow(/Unbound/);
+		expect(v.latest("more")?.attemptId).toBe("E-2");
+		expect(view().rows[0]?.attempts[0]?.attemptId).toBeUndefined();
+	});
 	it("refuses failed persistence before publishing a report or appending a check", async () => {
 		const { a, v, view, change, report, path } = await setup();
 		const before = view();

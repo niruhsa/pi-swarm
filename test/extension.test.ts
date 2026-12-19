@@ -56,9 +56,11 @@ function fakeFactory(
 		// The run ending without the coordinator (its time limit or budget).
 		seen.endOnItsOwn = () => f.stop();
 		const posts: BoardEntry[] = [];
+		const acceptance = opts.plan.criteria ? new Acceptance(opts.cwd, opts.plan) : undefined;
 		const swarm: LiveSwarm = {
 			runId: `${opts.plan.id}-run`,
-			snapshot: () => f.snapshot()!,
+			snapshot: () => ({ ...f.snapshot()!, acceptance: acceptance?.snapshot() }),
+			listAcceptance: async () => acceptance!.snapshot(),
 			subscribe: (l) => f.subscribe(l),
 			start: async () => {
 				log.push(`start ${opts.plan.id}`);
@@ -455,18 +457,27 @@ describe("extension wiring", () => {
 						return "Edit a criterion";
 					}
 					if (action === "abort") abort.abort();
-					return action === "start" || action === "abort" ? choices[0] : "Cancel";
+					return action === "cancel" ? "Cancel" : choices[0];
 				});
 				if (action === "saved") {
 					writeFileSync(join(f.ctx.cwd, "criteria.json"), JSON.stringify(input));
 					await f.commands.get("swarm")!.handler("plan criteria.json", f.ctx);
 				} else {
 					const result = f.tools.get("swarm_plan")!.execute("1", input, abort.signal, (r) => f.updates.push(r), f.ctx);
-					if (action === "start") await expect(result).rejects.toThrow(/criteria not enabled/);
-					else await result;
+					await result;
 				}
 				expect(f.selects).toHaveLength(3);
-				expect(f.seen.opts).toBeUndefined();
+				if (action === "start" || action === "saved") {
+					expect(f.seen.opts?.plan.criteria).toEqual([{ ...row, expected: "five returned" }]);
+					expect(f.seen.opts?.plan).not.toHaveProperty("acceptance");
+					expect(f.active()).toContain("list_acceptance");
+					expect(f.active()).not.toContain("report_acceptance");
+					for (let i = 0; i < 3; i++)
+						expect((await f.tool("list_acceptance", {})).content[0]?.text).not.toContain("Your turn ends here");
+					expect(await f.tool("list_acceptance", {})).toMatchObject({ terminate: true });
+					f.seen.endOnItsOwn?.();
+					expect(f.active()).not.toContain("list_acceptance");
+				} else expect(f.seen.opts).toBeUndefined();
 			}
 		},
 	);
@@ -1134,7 +1145,7 @@ describe("finishing and planning", () => {
 		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
 		expect(f.userMessages).toHaveLength(2);
-		expect(f.userMessages[1]).toMatch(/call the swarm_plan tool now/);
+		expect(f.userMessages[1]).toMatch(/call the swarm_plan tool now.*checks and criteria/);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
 		expect(f.userMessages).toHaveLength(2);
 		expect(f.notes.at(-1)).toMatch(/did not propose a plan \(no swarm_plan call\).*\/swarm Build gguf-peek again/);

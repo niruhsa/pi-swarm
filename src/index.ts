@@ -346,11 +346,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		// Keep the tray and footer status in step with whichever source is showing.
 		const refresh = () => {
-			if (live && !running() && pi.getActiveTools().includes("list_acceptance"))
+			const snap = active();
+			if (
+				live &&
+				(snap?.phase === "done" || snap?.phase === "stopped") &&
+				pi.getActiveTools().includes("list_acceptance")
+			)
 				pi.setActiveTools(pi.getActiveTools().filter((tool) => tool !== "list_acceptance"));
 			const ctx = uiCtx;
 			if (!ctx?.hasUI) return;
-			const snap = active();
 			if (!snap || snap.phase === "stopped" || snap.phase === "done") {
 				ctx.ui.setWidget(WIDGET, undefined);
 				ctx.ui.setStatus(STATUS, snap ? statusText(ctx.ui.theme, snap) : undefined);
@@ -499,7 +503,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				else if (!p.nudged) {
 					p.nudged = true;
 					pi.sendUserMessage(
-						"You have not called swarm_plan, so no swarm exists yet and nothing is running. Do not describe a plan in text: call the swarm_plan tool now, once, with the id, the goal and every member.",
+						"You have not called swarm_plan, so no swarm exists yet and nothing is running. Do not describe a plan in text: call the swarm_plan tool now, once, with the id, goal, every member, checks and criteria. Cover explicit requirements and regressions with one observable expected result, worker owner, mandatory flag and specific linked check procedure per criterion.",
 					);
 				} else {
 					planning = undefined;
@@ -579,7 +583,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			let plan = initial;
 			for (;;) {
 				if (stale()) return;
-				plan = preflight(plan, false);
+				plan = preflight(plan);
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
 				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
@@ -777,7 +781,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			description:
 				"Propose a swarm for the goal the user gave with /swarm. The user reviews the plan and starts it; members then work in parallel and hand off on a shared board.",
 			promptSnippet: "Propose a swarm plan for the user to approve",
-			promptGuidelines: ["Use swarm_plan only after the user runs /swarm <goal>; call it once with every member."],
+			promptGuidelines: [
+				"Use swarm_plan only after the user runs /swarm <goal>; call it once with every member. Propose checks and criteria by default.",
+			],
 			defaultActive: false,
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),

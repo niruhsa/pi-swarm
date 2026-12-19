@@ -36,11 +36,11 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 
 ## How /swarm works
 
-- `/swarm <goal>` asks your session's model for a plan: the members and their briefs. Nothing runs until you press `Enter` to start it.
+- `/swarm <goal>` asks your session's model for members, briefs, checks and acceptance criteria. Review the proposed requirements and commands before Start. Nothing runs until you approve.
 - Each member is a Pi process on your session's model, and your session is the coordinator. Members post to a shared board, and an `@mention` wakes the member it names. A member waiting for a mention makes no model calls.
-- In a git repository, each member works in its own worktree and lands commits on the branch `swarm/<run-id>/main`, and your own checkout is left as it is: the verifier tests in a detached checkout of its own, which follows the team branch's latest commit, and members' git is pinned to their own worktrees. Anywhere else, each member works in its own subfolder, and the subfolders are copied into `swarm-output/<run-id>/` at the end.
+- In a git repository, each member works in its own worktree and lands commits on the branch `swarm/<run-id>/main`, and your own checkout is left as it is: the verifier examines a private copy of the landed commit (a following detached checkout for legacy runs), and members' git is pinned to their own worktrees. Anywhere else, each member works in its own subfolder, and the subfolders are copied into `swarm-output/<run-id>/` at the end.
 - Keeping members to their own folder is a guardrail, not a sandbox. File edits, `cd` and writes outside it, and git commands that would switch a checkout, move a teammate's branch or one outside the run, or change git's config or remotes are refused when Pi can see them in the command; a script or program run by bash is not confined. If your checkout changed during a run anyway, the board and the end-of-run message say what changed.
-- The verifier checks the work, and the coordinator ends the run with `swarm_finish` once the verifier has signed off.
+- The coordinator requests `swarm_finish` after verification. A worker handoff is not a pass. With structured criteria, every mandatory behavior needs current verifier evidence or your explicit waiver.
 - A monitor flags members that stall. Each run's board and files stay in `.pi/swarms/<run-id>/`.
 
 | Command                    | Does                                                            |
@@ -48,7 +48,8 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 | `/swarm <goal>`            | Plans a team and asks before starting it                        |
 | `/swarm board` or `alt+s`  | Opens the board: the members, their posts and the selected post |
 | `/swarm triage` or `alt+t` | Opens stall triage when the tray shows ⚠                        |
-| `/swarm status`            | Prints members, tokens and cost                                 |
+| `/swarm status`            | Prints members, usage, cost and current criterion states        |
+| `/swarm criteria`          | Inspect, edit, add, waive or revoke a waiver during a run       |
 | `/swarm stop [@member]`    | Stops the run, or one member; the board and branches are kept   |
 | `alt+w`                    | Hides or shows the tray                                         |
 
@@ -63,6 +64,12 @@ On macOS and Linux, add `checks` to a plan before approval to require controller
 Review every argument, including any setup command. **Checks execute project code, including workers’ changes, with your OS privileges.** Private copies are not sandboxes. Commands and logs in `.pi/swarms/<run-id>/` can contain sensitive information. Checked Git plans require worker worktrees, not shared checkouts. Outside Git, only regular worker inputs are checked; conflicting paths or missed exports prevent completion.
 
 The verifier must also assess coverage on that revision. A passing test alone, a Bash call or a confident post cannot finish a checked run. Read `results.json` → `completion` for disposition and gaps, not `outcome: "done"` or a merge suggestion. Plans without checks keep the legacy sign-off behavior. See [check contracts and limits](docs/swarm-md.md#approved-checks).
+
+## Structured acceptance criteria
+
+Try `/swarm plan <file.json>` with the [structured sum example](docs/structured-smoke-plan.json). Check each numbered row's owner, expected behavior, verification procedure, linked checks and required/optional flag. Edit a criterion before Start if the plan missed the intended behavior. The controller validates references, not whether the proposal covers your entire goal.
+
+During a run, `/swarm criteria` lets you confirm one amendment or waiver at a time. A waiver needs a reason and excuses only that requirement, never a run-wide required check. Read `results.json` → `acceptance` for verified, waived and outstanding rows, including optional misses. A mandatory waiver yields `complete-with-waivers` only if all other gates pass. Checks without criteria use one standalone coverage judgment; the [legacy smoke plan](docs/smoke-plan.json) uses neither. See [criteria and revisions](docs/swarm-md.md#structured-acceptance-criteria).
 
 ## Learn more
 

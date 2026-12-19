@@ -424,7 +424,10 @@ describe("SWARM.md: starting and finishing reliably", () => {
 			// The example is a valid swarm_plan argument object.
 			const example = JSON.parse(/^Example arguments: (.+)$/m.exec(text)![1]!) as PlanInput;
 			expect(example.members.map((m) => m.role)).toEqual(["worker", "verifier"]);
-			expect(() => buildPlan(example, MODEL, { git })).not.toThrow();
+			expect(text).toContain("By default propose criteria and checks");
+			const approved = buildPlan(example, MODEL, { git });
+			expect(approved.criteria?.map((c) => c.id)).toEqual(["AC-1", "AC-2"]);
+			expect(approved.criteria?.[0]?.verification.checkIds).toEqual([approved.checks?.[0]?.id]);
 			if (!git) expect(JSON.stringify(example)).not.toMatch(/SHA|commit/);
 		}
 	});

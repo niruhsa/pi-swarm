@@ -174,7 +174,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 }
 
 export const EVIDENCE_ENABLED = true;
-export const CRITERIA_ENABLED = false;
+export const CRITERIA_ENABLED = true;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
@@ -347,21 +347,41 @@ export function relativeBriefs(plan: SwarmPlan, root: string): { plan: SwarmPlan
 const planExample = (git: boolean): string =>
 	JSON.stringify({
 		id: "fix-parser",
-		goal: "…",
+		goal: "Return an empty array for empty input without breaking valid records.",
+		checks: [
+			{ id: "parser-tests", required: true, argv: ["node", "--test", "--test-reporter=tap"], result: "node-test-tap" },
+		],
+		criteria: [
+			{
+				owner: "worker-1",
+				expected: "parse('') returns []",
+				mandatory: true,
+				verification: { procedure: "Inspect the empty-input assertion and its TAP result", checkIds: ["parser-tests"] },
+			},
+			{
+				owner: "worker-1",
+				expected: "parse('a,b') still returns ['a','b']",
+				mandatory: true,
+				verification: {
+					procedure: "Compare the two-field regression case with its TAP output",
+					checkIds: ["parser-tests"],
+				},
+			},
+		],
 		members: [
 			{
 				id: "worker-1",
 				role: "worker",
 				brief: git
-					? "Owns src/parser.py; done when tests/test_parser.py passes; then @mention @verifier with the SHA."
-					: "Owns parser.py in its folder; done when test_parser.py passes; then @mention @verifier with the files.",
+					? "Owns src/parser.mjs and parser.test.mjs; cover both cases, land changes and @mention @verifier with the SHA."
+					: "Owns parser.mjs and parser.test.mjs in its folder; cover both cases and @mention @verifier with the files.",
 			},
 			{
 				id: "verifier",
 				role: "verifier",
 				brief: git
-					? "Runs the committed tests as they are on each handed-off commit, then runs the program on a real input for each requirement of the goal; signs off to @coordinator naming the SHA only if all pass."
-					: "Runs the workers' tests as they are on each handoff, then runs the program on a real input for each requirement of the goal; signs off to @coordinator naming the files only if all pass.",
+					? "Runs the committed tests as they are on each handed-off commit, then runs the program on a real input for each requirement of the goal; compare against criteria and report evidence and gaps to @coordinator."
+					: "Runs the workers' tests as they are on each handoff, then runs the program on a real input for each requirement of the goal; report evidence and gaps to @coordinator.",
 			},
 		],
 	});
@@ -385,6 +405,7 @@ export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): stri
 					"Name files by their path relative to the repository root (src/app.py), never by absolute path:",
 					"each member works in its own checkout, so an absolute path would point outside it.",
 				]),
-		"Optionally propose checks for explicit approval: {id,required,argv,result} with node-test-tap for node --test --test-reporter=tap, or exit-code for non-test checks. Include a required check and a verifier. Approved checks run on isolated landed inputs, not the user's checkout.",
+		"By default propose criteria and checks for approval. Cover every explicit requirement and relevant regression, one observable outcome per criterion. Name its worker owner ID, concrete expected result, mandatory true or false, and specific verification procedure with approved checkIds. IDs are assigned automatically.",
+		"Use checks {id,required,argv,result}: node-test-tap for node --test --test-reporter=tap, exit-code for non-test probes or builds. required means independently run-wide, even after a waiver. Checks run on isolated delivery, not the user's checkout. Without criteria, include at least one required check if checks are proposed.",
 		"Do not start editing yourself.",
 	].join("\n");

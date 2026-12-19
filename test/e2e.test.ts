@@ -230,9 +230,10 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 	}, 120_000);
 });
 
-it.skipIf(process.platform === "win32")(
-	"approves a saved sum plan, runs real Node TAP and finishes from controller evidence",
-	async () => {
+it.skipIf(process.platform === "win32").each(["saved standalone", "generated criteria"])(
+	"approves %s sum plan, runs real Node TAP and finishes from controller evidence",
+	async (mode) => {
+		const structured = mode === "generated criteria";
 		const cwd = mkdtempSync(join(tmpdir(), "swarm-sum-"));
 		const git = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
 		git("init", "-q", "-b", "main");
@@ -241,22 +242,51 @@ it.skipIf(process.platform === "win32")(
 		git("commit", "--allow-empty", "-qm", "init");
 		mkdirSync(join(cwd, ".pi"));
 		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
-		const plan = JSON.parse(readFileSync(resolve("docs/smoke-plan.json"), "utf8"));
-		plan.checks = [
-			{ id: "sum-tests", required: true, result: "node-test-tap", argv: ["node", "--test", "--test-reporter=tap"] },
-		];
-		plan.members[2].brief = "Check sum on normal and negative inputs.";
-		plan.verification = { passed: true };
-		plan.policy = { maxActiveTurns: 99 };
-		writeFileSync(join(cwd, "saved.json"), JSON.stringify(plan));
+		const plan = JSON.parse(
+			readFileSync(resolve(structured ? "docs/structured-smoke-plan.json" : "docs/smoke-plan.json"), "utf8"),
+		);
+		if (!structured) {
+			plan.checks = [
+				{ id: "sum-tests", required: true, result: "node-test-tap", argv: ["node", "--test", "--test-reporter=tap"] },
+			];
+			plan.members[2].brief = "Check sum on normal and negative inputs.";
+			plan.verification = { passed: true };
+			plan.policy = { maxActiveTurns: 99 };
+			writeFileSync(join(cwd, "saved.json"), JSON.stringify(plan));
+		}
 		const stub = new StubModel((r) => {
-			if (r.member === "coordinator")
-				return r.lastUser.includes("Verification sufficient") && !r.step
-					? { tool: "swarm_finish", args: { summary: "Sum tested" } }
-					: { text: "Standing by." };
+			if (r.member === "coordinator") {
+				if (structured && r.lastUser.includes("Plan a swarm") && !r.step) return { tool: "swarm_plan", args: plan };
+				if (structured && r.lastUser.includes("reported verified") && !r.step) return { tool: "list_acceptance" };
+				if (
+					structured
+						? r.lastUser.includes("reported verified") && r.step === 1
+						: r.lastUser.includes("Verification sufficient") && !r.step
+				)
+					return { tool: "swarm_finish", args: { summary: "Sum tested" } };
+				return { text: "Standing by." };
+			}
 			if (!r.step) return { tool: "read_board" };
 			if (r.member === "verifier") {
 				if (r.step === 1) return { tool: "run_verification_check", args: { checkId: "sum-tests" } };
+				if (structured && (r.step === 2 || r.step === 3)) {
+					// Both rows cite the same check. A prior report may also contain an older owner handoff.
+					const output = r.messages.findLast(
+						(m) => m.role === "tool" && String(m.content).startsWith('{"schemaVersion":'),
+					);
+					const receipt = JSON.parse(String(output?.content ?? "{}"));
+					return {
+						tool: "report_acceptance",
+						args: {
+							criterionId: r.step === 2 ? "AC-1" : "AC-2",
+							expectedCriterionRevision: 1,
+							revision: receipt.revision?.token ?? "missing",
+							kind: "verified",
+							attemptIds: [receipt.attemptId],
+							note: r.step === 2 ? "Observed sum(2, 3) = 5" : "Observed sum(-1, 1) = 0",
+						},
+					};
+				}
 				if (r.step === 2)
 					return {
 						tool: "submit_verification",
@@ -267,7 +297,19 @@ it.skipIf(process.platform === "win32")(
 							note: "2 + 3 and -1 + 1 covered",
 						},
 					};
-			} else if (!r.turn && r.step === 1) {
+			} else if (structured && r.member === "impl" && !r.turn && r.step === 2) return { tool: "list_acceptance" };
+			else if (structured && r.member === "impl" && !r.turn && r.step === 3)
+				return {
+					tool: "report_acceptance",
+					args: {
+						criterionId: "AC-1",
+						expectedCriterionRevision: 1,
+						revision: /\d+:[a-f0-9]{40}/.exec(JSON.stringify(r.messages.at(-1)))?.[0] ?? "missing",
+						kind: "implemented",
+						note: "landed sum.mjs",
+					},
+				};
+			else if (!r.turn && r.step === 1) {
 				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
 				const impl = r.member === "impl";
 				const file = impl ? "sum.mjs" : "sum.test.mjs";
@@ -302,6 +344,7 @@ it.skipIf(process.platform === "win32")(
 			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(mkdtempSync(join(tmpdir(), "swarm-home-")), url) } },
 		);
 		const send = (o: unknown) => child.stdin.write(`${JSON.stringify(o)}\n`);
+		let prompt: { id: string; options: string[] } | undefined;
 		let card = "",
 			approved = false,
 			stderr = "";
@@ -311,30 +354,63 @@ it.skipIf(process.platform === "win32")(
 		createInterface({ input: child.stdout }).on("line", (line) => {
 			const rec = JSON.parse(line);
 			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
-			if (rec.type === "extension_ui_request" && rec.method === "select") {
+			if (rec.type === "tool_execution_update" && rec.toolName === "swarm_plan")
+				card = rec.partialResult?.content?.[0]?.text ?? "";
+			if (rec.type === "extension_ui_request" && rec.method === "select") prompt = rec;
+			// Pi can flush the partial result just after opening the dialog. Never approve without reading it.
+			if (prompt && card) {
 				approved =
-					card.includes("sum-tests") && card.includes("--test-reporter=tap") && !existsSync(join(cwd, ".pi", "swarms"));
-				send({ type: "extension_ui_response", id: rec.id, value: rec.options[0] });
+					(!structured ||
+						(card.includes("AC-1 · @impl") &&
+							card.includes("AC-2 · @impl") &&
+							card.includes("sum(-1, 1) returns 0"))) &&
+					card.includes("sum-tests") &&
+					card.includes("--test-reporter=tap") &&
+					!existsSync(join(cwd, ".pi", "swarms"));
+				send({ type: "extension_ui_response", id: prompt.id, value: prompt.options[0] });
+				prompt = undefined;
 			}
 		});
 		try {
-			send({ id: "1", type: "prompt", message: "/swarm plan saved.json" });
+			send({ id: "1", type: "prompt", message: structured ? `/swarm ${plan.goal}` : "/swarm plan saved.json" });
 			const dir = join(cwd, ".pi", "swarms");
 			const end = Date.now() + 35000;
 			for (;;) {
 				const run = existsSync(dir) ? readdirSync(dir).find((n) => n.startsWith("smoke-")) : undefined;
 				if (run && existsSync(join(dir, run, "results.json"))) {
 					const read = (name: string) => JSON.parse(readFileSync(join(dir, run, name), "utf8"));
-					expect(approved).toBe(true);
+					expect(approved, card).toBe(true);
 					expect(read("plan.json")).not.toHaveProperty("verification");
 					expect(read("results.json")).toMatchObject({
 						policy: { maxActiveTurns: 1 },
 						completion: { status: "complete" },
 						verification: {
 							checks: [{ latest: { attemptId: "E-1", counts: { pass: 1 } }, eligible: true }],
-							judgment: { current: true },
+							...(structured ? {} : { judgment: { current: true } }),
 						},
 					});
+					if (structured) {
+						const result = read("results.json");
+						expect(result.verification).not.toHaveProperty("judgment");
+						expect(result.verification.checks[0].latest.bindings).toEqual(
+							["AC-1", "AC-2"].map((criterionId) => ({ criterionId, criterionRevision: 1 })),
+						);
+						expect(result.acceptance).toMatchObject({
+							schemaVersion: 1,
+							criteriaVersion: 1,
+							counts: { verified: 2, waived: 0, outstanding: 0 },
+							rows: [
+								{
+									status: "verified",
+									handoff: { actor: "impl" },
+									assessment: { actor: "verifier", attemptIds: ["E-1"] },
+								},
+								{ status: "verified", assessment: { actor: "verifier", attemptIds: ["E-1"] } },
+							],
+						});
+						expect(read("acceptance.json").history).toHaveLength(3);
+						expect(stub.requests[0]?.lastUser).toContain("By default propose criteria and checks");
+					} else expect(read("results.json")).not.toHaveProperty("acceptance");
 					break;
 				}
 				if (Date.now() > end || child.exitCode !== null)

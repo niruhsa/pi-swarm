@@ -23,7 +23,6 @@ import {
 	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
-import * as planning from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -1469,15 +1468,13 @@ describe("SwarmController with real Pi children", () => {
 			mandatory: true,
 			verification: { procedure: "check output", checkIds: ["probe"] },
 		};
-		// Until A4, exercise the controller below the public activation gate only.
-		const validate = planning.preflight;
 		async function checked(
 			kind: "git" | "folder" | "unborn" = "git",
 			code = "console.log('ok')",
 			overrides: Partial<SwarmPlan> = {},
 			policy: Partial<SwarmPolicy> = {},
+			onScopeChange?: ConstructorParameters<typeof SwarmController>[0]["onScopeChange"],
 		) {
-			if (overrides.criteria) vi.spyOn(planning, "preflight").mockImplementation((p) => validate(p, false));
 			const cwd = kind === "git" ? repo() : mkdtempSync(join(tmpdir(), "swarm-checked-"));
 			if (kind === "unborn") {
 				for (const args of [
@@ -1489,7 +1486,11 @@ describe("SwarmController with real Pi children", () => {
 				writeFileSync(join(cwd, "seed"), "seed");
 			}
 			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check], ...overrides };
-			const c = controller(cwd, policy, [], undefined, undefined, { plan: planChecked, finishGraceMs: 500 });
+			const c = controller(cwd, policy, [], undefined, undefined, {
+				plan: planChecked,
+				finishGraceMs: 500,
+				onScopeChange,
+			});
 			let calls: Call[] = [];
 			const replies: string[] = [];
 			hook = (r) => {
@@ -1523,11 +1524,13 @@ describe("SwarmController with real Pi children", () => {
 		}
 		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
 			const extra = { ...plan().members[1]!, id: "other" };
+			const scopeChanged = vi.fn(() => ["worker-1"]);
 			const { c } = await checked(
 				"git",
 				undefined,
 				{ criteria: [criterion], members: [...plan().members, extra] },
 				{ board: { wake: ["channel", "thread"] } },
+				scopeChanged,
 			);
 			await until(() => parked(c, "other"));
 			const view = await c.listAcceptance();
@@ -1544,6 +1547,10 @@ describe("SwarmController with real Pi children", () => {
 				criterionRevision: 1,
 				action: "edit",
 				criterion: { ...criterion, expected: "five not six @other" },
+			});
+			expect(scopeChanged).toHaveBeenCalledExactlyOnceWith({
+				criteriaVersion: 2,
+				affected: [{ criterionId: "AC-1", criterionRevision: 2, oldOwner: "worker-1", owner: "worker-1" }],
 			});
 			expect(c.board.entries.at(-1)?.to).toEqual(["worker-1", "verifier"]);
 			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
@@ -1885,7 +1892,6 @@ describe("SwarmController with real Pi children", () => {
 			60000,
 		);
 		it("preserves criteria on budget or failed startup and rejects checked shared/mixed layouts before branch creation", async () => {
-			vi.spyOn(planning, "preflight").mockImplementation((p) => validate(p, false));
 			for (const mixed of [false, true]) {
 				const cwd = repo();
 				const invalid = { ...plan(), criteria: [criterion], checks: [check] };

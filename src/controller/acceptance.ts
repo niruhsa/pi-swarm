@@ -116,6 +116,20 @@ function project(row: Row, v?: Verification, revision?: DeliveryRevision): Accep
 	};
 }
 
+/** Bindings form a set: merely reordering them must not discard valid judgments. */
+export function sameCriterion(a: AcceptanceCriterion, b: AcceptanceCriterion) {
+	const ids = a.verification.checkIds;
+	return (
+		a.id === b.id &&
+		a.owner === b.owner &&
+		a.expected === b.expected &&
+		a.mandatory === b.mandatory &&
+		a.verification.procedure === b.verification.procedure &&
+		ids.length === b.verification.checkIds.length &&
+		ids.every((id) => b.verification.checkIds.includes(id))
+	);
+}
+
 /** One validation path for the parent's before/after preview and controller commit. */
 export function definitionChange(plan: SwarmPlan, state: Pick<State, "rows" | "addedChecks">, change: Amendment) {
 	if (change.action !== "edit" && change.action !== "add") throw new Error("Expected a definition change");
@@ -219,6 +233,7 @@ export class Acceptance {
 		if (!row || req.expectedCriterionRevision !== row.criterionRevision)
 			throw new Error("Unknown or stale criterion revision; list_acceptance again");
 		if (req.revision !== revision.token || !v.provider.current(revision)) throw new Error("Stale delivery revision");
+		if (!["implemented", "gap", "verified"].includes(req.kind)) throw new Error("Unknown report kind");
 		const handoff = req.kind === "implemented";
 		const who = handoff ? row.criterion.owner : this.plan.members.find((m) => m.role === "verifier")?.id;
 		if (actor.actor !== who) throw new Error(`Only @${who} may report ${req.kind} for ${req.criterionId}`);
@@ -287,7 +302,7 @@ export class Acceptance {
 			};
 		}
 		const { criterion, check } = definitionChange(this.plan, this.state, change);
-		if (row && JSON.stringify(row.criterion) === JSON.stringify(criterion)) return;
+		if (row && sameCriterion(row.criterion, criterion)) return;
 		const added = check && v.stageAddition(check);
 		if (check) next.addedChecks = [...next.addedChecks, check];
 		const replacement = { criterion, criterionRevision: criterionRevision + 1 };

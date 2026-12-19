@@ -1,0 +1,49 @@
+{
+	"id": "smoke-criteria",
+	"goal": "Implement sum(a, b) in sum.mjs and exercise positive and cancelling inputs with Node tests in sum.test.mjs.",
+	"members": [
+		{
+			"id": "impl",
+			"role": "worker",
+			"brief": "Own sum.mjs. Export sum(a, b), land the change and hand off to @tests and @verifier."
+		},
+		{
+			"id": "tests",
+			"role": "worker",
+			"brief": "Own sum.test.mjs only. Use node:test and node:assert/strict for the two approved examples. Land the tests and notify @verifier."
+		},
+		{
+			"id": "verifier",
+			"role": "verifier",
+			"brief": "Run the approved sum-tests check. Compare actual results with each criterion and report evidence or gaps to @coordinator."
+		}
+	],
+	"checks": [
+		{
+			"id": "sum-tests",
+			"required": true,
+			"result": "node-test-tap",
+			"argv": ["node", "--test", "--test-reporter=tap"]
+		}
+	],
+	"criteria": [
+		{
+			"owner": "impl",
+			"expected": "sum(2, 3) returns 5",
+			"mandatory": true,
+			"verification": {
+				"procedure": "Check the positive-input assertion and its TAP result.",
+				"checkIds": ["sum-tests"]
+			}
+		},
+		{
+			"owner": "impl",
+			"expected": "sum(-1, 1) returns 0",
+			"mandatory": true,
+			"verification": {
+				"procedure": "Confirm cancelling inputs yield zero and compare with TAP output.",
+				"checkIds": ["sum-tests"]
+			}
+		}
+	]
+}

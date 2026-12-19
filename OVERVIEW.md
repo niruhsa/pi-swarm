@@ -8,7 +8,7 @@
 
 ## From goal to verified work
 
-1. **Review the plan.** Check roles, briefs, workspaces and estimated cost. Edit a brief, change the workspace arrangement where supported, or cancel. No workers start until you approve.
+1. **Review the plan.** Check roles, briefs, workspaces, estimated cost, acceptance criteria and commands. Edit a brief or criterion, change the workspace arrangement where supported, or cancel. No workers start until you approve.
 2. **Work in parallel.** Workers claim files and share progress on a local board. Everyone can read posts, but by default only `@mentioned` teammates wake up. Waiting members make no model calls. Give the coordinator new instructions throughout the run.
 3. **Check the result.** The verifier checks the program against the goal and sends failures back to their owners. Without approved checks, the normal Git workflow requires landed work and a verifier sign-off on the latest team commit; this legacy sign-off does not prove a command passed.
 4. **Review the handoff.** Read the coordinator's summary and inspect the work before merging. By default, you decide when to merge and run it yourself.
@@ -18,6 +18,12 @@
 On Linux or macOS, approve a nonempty `checks` list for controller-observed execution. [Check definitions and limits](docs/swarm-md.md#approved-checks) include an example. Inspect the full escaped commands before Start. **Checks run project code, including worker changes, with your OS privileges.** Private copies are not a sandbox.
 
 Each required check needs a passing latest receipt on current delivery. The verifier must separately judge real behavior and coverage on that same revision. Bash, board posts and a passing command alone cannot establish sufficiency. A rerun replaces the old attempt; a changed or unavailable delivery invalidates old evidence. Check `results.json` → `completion.status` and `completion.gaps`, even when `outcome` is `done`. A blocker, time limit or stop is not verification. `verification` records component facts, not a second completion decision.
+
+## Structured acceptance criteria
+
+The planner proposes one observable outcome per requirement or regression. Compare these with your goal before Start. The [structured sum plan](docs/structured-smoke-plan.json) binds two outcomes to one approved check. Each has a stable ID, worker owner and required or optional flag. An `implemented` handoff does not establish correctness. The verifier compares actual behavior with each row and cites the latest passing attempts. Missing optional rows stay visible without blocking completion.
+
+Only you can change scope or waive a specific requirement with a reason. An approved edit resets that row alone; changing delivered code invalidates all evidence but keeps user waivers and historical handoffs. Waivers never count as passes or excuse required checks. See [criteria and revisions](docs/swarm-md.md#structured-acceptance-criteria). Checked plans without criteria still use one standalone verifier judgment.
 
 ## Where the work goes
 
@@ -34,7 +40,8 @@ Workspace checks reject out-of-bounds edits and unsafe Git operations they can d
 | Command or shortcut        | What you can do                                                                                                     |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `/swarm board` or `Alt+S`  | Follow new posts, filter by member, inspect recent turns or nudge a teammate.                                       |
-| `/swarm status`            | Check member activity, token usage and cost.                                                                        |
+| `/swarm status`            | Check member activity, usage, cost and criterion states.                                                            |
+| `/swarm criteria`          | Inspect a requirement or confirm an edit, addition, waiver or revocation during a structured run.                   |
 | `Alt+W`                    | Hide or show the live tray above the editor.                                                                        |
 | `/swarm triage` or `Alt+T` | Investigate a stall, deliver unread posts, compact context or restart a member with its brief and workspace intact. |
 | `/swarm stop [@member]`    | Stop one member or the whole run.                                                                                   |
@@ -46,5 +53,5 @@ A rule-based monitor retries missed wake-ups and flags repeated tool failures, u
 
 - **Run policy:** Set personal defaults in `~/.pi/agent/swarm.json` and override them in `.pi/swarm.json`. Limit simultaneous turns (default: two, including the coordinator), set a spending budget or deadline, and control board notifications and direct user posts.
 - **Team instructions:** Override individual sections of the [bundled prompts](src/prompts/SWARM.md) in a project `SWARM.md` or `.pi/SWARM.md`. See [prompt and settings reference](docs/swarm-md.md).
-- **Run history:** Inspect `.pi/swarms/<run-id>/` for approved `plan.json`, numbered posts in `board.jsonl`, state in `members.json`, sessions and `results.json`. Checked runs also record attempts in `evidence.jsonl` and bounded logs under `evidence/`. Treat commands and logs as sensitive.
+- **Run history:** Inspect `.pi/swarms/<run-id>/` for approved `plan.json`, numbered posts in `board.jsonl`, state in `members.json`, sessions and `results.json`. Checked runs also record attempts in `evidence.jsonl` and bounded logs under `evidence/`. Structured runs keep `plan.json` unchanged and save effective scope and history in `acceptance.json`. `results.json` → `acceptance` distinguishes verified, waived and outstanding; only `completion.status` declares `complete`, `complete-with-waivers` or `incomplete`. Treat commands and logs as sensitive.
 - **Saved plans:** `/swarm plan <file.json>` opens a previous plan or the [sample plan](docs/smoke-plan.json) for fresh approval on your current model. No previous evidence carries over.
