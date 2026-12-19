@@ -52,15 +52,21 @@ export type KnowledgeOperation = {
 }[KnowledgeTool];
 export type KnowledgeRead = Extract<KnowledgeOperation, { op: "read_decisions" | "search_knowledge" }>;
 export type KnowledgeWrite = Exclude<KnowledgeOperation, KnowledgeRead>;
-export const knowledgeOperation = Type.Unsafe<KnowledgeOperation>(
-	Type.Union(
-		knowledgeTools.map((op) => Type.Object({ op: Type.Literal(op), ...knowledgeParameters[op].properties }, strict)),
+// TypeBox counts Unicode code points for maxLength. Apply the plan's printable
+// limits at the IPC boundary too, before dispatching to a controller.
+export const knowledgeOperation = Type.Refine(
+	Type.Unsafe<KnowledgeOperation>(
+		Type.Union(
+			knowledgeTools.map((op) => Type.Object({ op: Type.Literal(op), ...knowledgeParameters[op].properties }, strict)),
+		),
 	),
+	(req) => {
+		if ("text" in req) return printable(req.text, 1000);
+		return req.op !== "search_knowledge" || req.query === undefined || printable(req.query, 128);
+	},
 );
 export function isKnowledgeOperation(req: unknown): req is KnowledgeOperation {
-	if (!Value.Check(knowledgeOperation, req)) return false;
-	if ("text" in req) return printable(req.text, 1000);
-	return req.op !== "search_knowledge" || req.query === undefined || printable(req.query, 128);
+	return Value.Check(knowledgeOperation, req);
 }
 
 const descriptions: Record<KnowledgeTool, string> = {
