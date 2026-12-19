@@ -19,8 +19,10 @@ import {
 	hostedModelFrom,
 	type PlanInput,
 	planningPrompt,
+	preflight,
 	relativeBriefs,
 	type SessionModel,
+	savedPlanInput,
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
@@ -40,7 +42,7 @@ import {
 import { BoardView } from "./ui/board.ts";
 import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
-import { planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
+import { checkLines, planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
 import { statusText, trayLines } from "./ui/tray.ts";
 import { TriageView } from "./ui/triage.ts";
 
@@ -280,6 +282,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let policy: SwarmPolicy = { ...DEFAULT_POLICY };
 		const fixture = new FixtureSource();
 		let live: LiveSwarm | undefined;
+		let approvalEpoch = 0;
 		const startedCards = new Set<string>();
 		let trayHidden = false;
 		let trayTui: TUI | undefined;
@@ -442,6 +445,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 		});
 		pi.on("session_shutdown", async () => {
+			approvalEpoch++;
 			trayTui = undefined;
 			uiCtx = undefined;
 			if (running()) await live?.stop();
@@ -556,15 +560,37 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			initial: SwarmPlan,
 			ctx: ExtensionContext,
 			show: (plan: SwarmPlan, cardId: string) => void = sendCard,
+			signal?: AbortSignal,
+			epoch = ++approvalEpoch,
 		): Promise<{ plan: SwarmPlan; cardId: string } | undefined> => {
+			const stale = () =>
+				signal?.aborted || epoch !== approvalEpoch || running() || live?.snapshot().phase === "planned";
 			let plan = initial;
 			for (;;) {
+				if (stale()) return;
+				plan = preflight(plan);
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
-				show(plan, cardId);
+				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
 				const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
-				if (choice === choices[0]) return { plan, cardId };
-				if (choice === choices[1]) {
+				if (stale() || !choice || !choices.includes(choice)) return;
+				if (choice.startsWith("Start  ·")) return { plan: preflight(plan), cardId };
+				if (choice === "Inspect approved commands") {
+					const rows = checkLines(plan, 32);
+					let at = 0;
+					while (!stale()) {
+						const action = await ctx.ui.select(rows.slice(at, at + 6).join("\n"), [
+							...(at + 6 < rows.length ? ["Next page"] : []),
+							...(at ? ["Previous page"] : []),
+							"Back to plan",
+						]);
+						if (action === "Next page") at += 6;
+						else if (action === "Previous page") at -= 6;
+						else break;
+					}
+					continue;
+				}
+				if (choice === "Edit a brief") {
 					const editable = plan.members.filter((m) => m.role === "worker" || m.role === "verifier");
 					const who = await ctx.ui.select(
 						"Edit whose brief?",
@@ -581,7 +607,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					continue;
 				}
-				if (!plan.noGit && !plan.snapshot && choice === choices[2]) {
+				if (
+					choice === "Use a git worktree per editing worker" ||
+					choice === "Use one shared checkout instead of worktrees"
+				) {
 					plan = toggleWorkspaces(plan);
 					continue;
 				}
@@ -662,6 +691,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
 		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
+			approvalEpoch++;
+			plan = preflight(plan);
 			const runBase = coordinatorActive ? turnBase : sessionUsage(ctx.sessionManager.getEntries());
 			const swarm = factory({
 				cwd: ctx.cwd,
@@ -714,6 +745,23 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
 				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				checks: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								id: Type.String(),
+								required: Type.Boolean(),
+								argv: Type.Array(Type.String()),
+								setupArgv: Type.Optional(Type.Array(Type.String())),
+								cwd: Type.Optional(Type.String()),
+								result: Type.Union([Type.Literal("exit-code"), Type.Literal("node-test-tap")]),
+								timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 600000 })),
+							},
+							{ additionalProperties: false },
+						),
+						{ maxItems: 16 },
+					),
+				),
 				members: Type.Array(
 					Type.Object({
 						id: Type.String({ description: "e.g. worker-1, verifier" }),
@@ -733,6 +781,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			async execute(_id, params, _signal, onUpdate, ctx) {
 				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
 				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
+				const epoch = ++approvalEpoch;
 				if (planning) planning.called = true;
 				if (!ctx.model) throw new Error("No model is selected");
 				const plan = await repoRelative(
@@ -746,11 +795,17 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				// The card goes out as a partial result, which Pi draws in this tool's row right away, while
 				// the Start prompt waits for the user.
 				let shown: PlanDetails | undefined;
-				const approved = await confirmPlan(plan, ctx, (p, cardId) => {
-					shown = { plan: p, cardId };
-					onUpdate?.({ content: text(cardText(p)), details: shown });
-				});
-				if (!approved) {
+				const approved = await confirmPlan(
+					plan,
+					ctx,
+					(p, cardId) => {
+						shown = { plan: p, cardId };
+						onUpdate?.({ content: text(cardText(p)), details: shown });
+					},
+					_signal,
+					epoch,
+				);
+				if (!approved || _signal?.aborted || epoch !== approvalEpoch) {
 					return {
 						content: text("The user cancelled the swarm plan. Ask what to change."),
 						details: shown && { ...shown, outcome: "cancelled" },
@@ -1102,37 +1157,17 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("Pick a model first (for example --provider llamacpp --model qwen3.5-9b).", "warning");
 				return;
 			}
-			let input: PlanInput;
+			const epoch = ++approvalEpoch;
+			let approved: Awaited<ReturnType<typeof confirmPlan>>;
 			try {
-				const raw = JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")) as PlanInput;
-				input = {
-					id: raw.id,
-					goal: raw.goal,
-					members: raw.members
-						.filter((m) => m.role === "worker" || m.role === "verifier")
-						.map((m) => {
-							const kind = (m.workspace as { kind?: string } | string | undefined) ?? undefined;
-							const ws = typeof kind === "string" ? kind : kind?.kind;
-							return {
-								id: m.id,
-								role: m.role,
-								brief: m.brief,
-								...(ws === "worktree" || ws === "shared" || ws === "readonly" ? { workspace: ws } : {}),
-							};
-						}),
-				};
+				const input = savedPlanInput(JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")));
+				const plan = buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), await gitState(ctx.cwd));
+				approved = await confirmPlan(await repoRelative(plan, ctx), ctx, sendCard, undefined, epoch);
 			} catch (err) {
 				ctx.ui.notify(`Could not read plan ${file}: ${(err as Error).message}`, "warning");
 				return;
 			}
-			const approved = await confirmPlan(
-				await repoRelative(
-					buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), await gitState(ctx.cwd)),
-					ctx,
-				),
-				ctx,
-			);
-			if (!approved) return;
+			if (!approved || epoch !== approvalEpoch) return;
 			try {
 				const started = await startLive(approved.plan, approved.cardId, ctx);
 				pi.sendUserMessage(started);

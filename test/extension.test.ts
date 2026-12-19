@@ -6,6 +6,7 @@ import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } fro
 import { describe, expect, it } from "vitest";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, isSleep, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
+import { buildPlan, normalizeChecks, savedPlanInput } from "../src/plan.ts";
 import { FixtureSource } from "../src/source.ts";
 import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
 import { plainTheme } from "../src/ui/plain.ts";
@@ -325,6 +326,50 @@ describe("extension wiring", () => {
 		expect(f.active()).toContain("swarm_plan");
 		expect(f.userMessages[0]).toContain("Build gguf-peek");
 		expect(f.userMessages[0]).toContain("swarm_plan");
+	});
+
+	it("normalizes immutable definitions, not saved authority, and rejects malformed or unsupported plans", async () => {
+		const f = fakePi();
+		const check = { id: "sum-tests", argv: ["node", "--test"], required: true, result: "node-test-tap" as const };
+		const raw = { ...f.planArgs(), checks: [check], policy: { maxActiveTurns: 100 }, verification: { passed: true } };
+		const plan = buildPlan(savedPlanInput(raw), fixturePlan().model);
+		check.argv.push("extra");
+		expect(plan.checks?.[0]).toMatchObject({ argv: ["node", "--test"], timeoutMs: 120000, cwd: "." });
+		expect(Object.isFrozen(plan.checks?.[0]?.argv)).toBe(true);
+		expect(plan).not.toHaveProperty("verification");
+		expect(plan).not.toHaveProperty("policy");
+		for (const bad of [
+			null,
+			{},
+			[check, check],
+			...[
+				{ argv: [] },
+				{ argv: ["a\n"] },
+				{ setupArgv: [] },
+				{ id: "Check" },
+				{ result: "guess" },
+				{ required: 1 },
+				{ timeoutMs: 600001 },
+				{ cwd: "../lib" },
+				{ cwd: "/lib" },
+				{ env: {} },
+			].map((p) => [{ ...check, ...p }]),
+		])
+			expect(() => normalizeChecks(bad)).toThrow();
+		for (const bad of [
+			{ checks: null },
+			{ criteria: [] },
+			{ tasks: [] },
+			{ checks: [{ ...check, required: false }] },
+			{ checks: [check], members: raw.members.map((m) => ({ ...m, workspace: "shared" })) },
+		]) {
+			const input = { ...raw, ...bad };
+			await expect(f.tool("swarm_plan", input)).rejects.toThrow();
+			writeFileSync(join(f.ctx.cwd, "bad.json"), JSON.stringify(input));
+			await f.commands.get("swarm")!.handler("plan bad.json", f.ctx);
+			expect(f.notes.at(-1)).toContain("Could not read plan");
+		}
+		expect(f.seen.opts).toBeUndefined();
 	});
 
 	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {

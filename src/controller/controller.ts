@@ -4,9 +4,10 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { type BoardHandler, BoardServer } from "../board/socket.ts";
+import { type BoardHandler, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
+import { preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
@@ -105,6 +106,9 @@ interface Member {
 	worktree?: Worktree;
 	sessionDir: string;
 	generation: number;
+	capability?: string;
+	admitted?: number;
+	changing?: Promise<string>;
 	queued: boolean;
 	turnActive: boolean;
 	stopping: boolean;
@@ -438,12 +442,13 @@ export class SwarmController implements SwarmSource {
 		this.clock = opts.clock ?? Date.now;
 		this.mono = opts.monotonic ?? (() => performance.now());
 		this.startedAt = this.clock();
+		if (!/^[a-z0-9_-]+$/i.test(opts.plan.id)) throw new Error("Invalid plan id");
 		this.runId = runIdFor(opts.plan, this.startedAt);
 		this.runDir = join(opts.cwd, ".pi", "swarms", this.runId);
 		this.prompts = opts.prompts ?? loadPrompts(opts.cwd);
 		this.branch = `swarm/${this.runId}/main`;
 		// Branches are unique to the run, so a new run never reuses an old base or a retained worktree.
-		this.plan = {
+		this.plan = structuredClone({
 			...opts.plan,
 			boardPath: `.pi/swarms/${this.runId}/`,
 			members: opts.plan.members.map((m) =>
@@ -451,7 +456,7 @@ export class SwarmController implements SwarmSource {
 					? { ...m, workspace: { ...m.workspace, branch: `swarm/${this.runId}/${m.id}` } }
 					: m,
 			),
-		};
+		});
 		const roster = opts.plan.members.filter((m) => m.role !== "monitor").map((m) => m.id);
 		if (!roster.includes("coordinator")) roster.unshift("coordinator");
 		if (opts.plan.members.some((m) => m.role === "monitor")) roster.push("monitor");
@@ -683,7 +688,12 @@ export class SwarmController implements SwarmSource {
 	/** Create worktrees, spawn every member, post the briefs. A partial failure tears everything down. */
 	async start(): Promise<void> {
 		const plan = this.plan;
+		const approved = preflight(plan);
+		if (approved.checks?.length)
+			Object.defineProperty(plan, "checks", { value: approved.checks, writable: false, configurable: false });
 		const root = await repoRoot(this.opts.cwd);
+		if (plan.checks?.length && !!root === !!plan.noGit)
+			throw new Error("Checked workspace changed; approve a fresh plan");
 		this.root = root ?? this.opts.cwd;
 		const folders = plan.members.some((m) => m.workspace.kind === "folder");
 		this.commit = root
@@ -876,6 +886,7 @@ export class SwarmController implements SwarmSource {
 			...(m.plan.workspace.kind === "readonly" ? ["--exclude-tools", READONLY_EXCLUDED.join(",")] : []),
 		];
 		const gen = m.generation;
+		m.capability = plan.checks?.length ? randomBytes(32).toString("hex") : undefined;
 		const scratch = join(this.runDir, "scratch", m.plan.id);
 		mkdirSync(scratch, { recursive: true });
 		const child = new RpcChild({
@@ -887,6 +898,7 @@ export class SwarmController implements SwarmSource {
 				...this.opts.env,
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
+				PI_SWARM_CAPABILITY: m.capability,
 				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
 				// A private temp folder: the member may write there and nowhere else outside its workspace.
 				PI_SWARM_SCRATCH: scratch,
@@ -900,11 +912,12 @@ export class SwarmController implements SwarmSource {
 				...(m.plan.role === "verifier" && this.noGit ? { PI_SWARM_REPORT_FOLDER: "1" } : {}),
 			},
 			onEvent: (e) => {
-				if (m.generation === gen) this.onEvent(m, e);
+				if (m.generation === gen && m.child === child && !child.exited) this.onEvent(m, e);
 			},
 			onExit: (code, stderr) => {
-				if (m.generation !== gen) return;
+				if (m.generation !== gen || m.child !== child) return;
 				const wasStopping = m.stopping;
+				this.revoke(m);
 				m.turnActive = false;
 				m.state = wasStopping ? "stopped" : "killed";
 				m.activity = wasStopping
@@ -920,16 +933,73 @@ export class SwarmController implements SwarmSource {
 		m.child = child;
 		child.start();
 		// A cheap command proves the child is up and its extension loaded.
-		await child.send({ type: "get_state" });
+		try {
+			await child.send({ type: "get_state" });
+			if (this.ended || m.stopping || child.exited || gen !== m.generation) throw new Error("Member start superseded");
+		} catch (err) {
+			this.revoke(m);
+			await child.stop(2000);
+			throw err;
+		}
 		m.state = "waiting";
 		m.activity = "ready";
 	}
 
 	// ── Board traffic ────────────────────────────────────────────────────────
 
-	private handle: BoardHandler = async (member, req) => {
+	/** Controller-authored projections only. Neither notes nor channel/thread rules can expand a wake. */
+	private notice(text: string, to: string[] = []): string | undefined {
+		try {
+			this.board.postSync("system", { kind: "system", text: text.slice(0, 2000), to }, { explicit: true });
+		} catch {
+			const warning = "Saved; board notification failed";
+			this.opts.onNotice?.(warning);
+			return warning;
+		}
+	}
+
+	private live(): boolean {
+		return !this.ended && !this.stuckEnd && (this.phase === "running" || this.phase === "stalled");
+	}
+
+	/** Capture at admission. Call again in the synchronous commit section after any observation. */
+	private fence(m: Member, capability?: string): () => void {
+		const generation = m.generation;
+		const turn = m.admitted;
+		const guard = () => {
+			if (
+				!this.live() ||
+				!capability ||
+				m.capability !== capability ||
+				generation !== m.generation ||
+				!turn ||
+				m.admitted !== turn ||
+				!m.turnActive ||
+				m.stopping ||
+				m.child?.exited
+			)
+				throw new Error("Unauthorized or expired member turn");
+		};
+		guard();
+		return guard;
+	}
+
+	private async operation(m: Member, req: Operation, guard: () => void): Promise<{ data: unknown }> {
+		guard();
+		if (!this.plan.checks?.length || m.plan.role !== "verifier") throw new Error("Verifier only");
+		if (req.op === "run_verification_check" && !this.plan.checks.some((c) => c.id === req.checkId))
+			throw new Error("Unknown check ID");
+		throw new Error("Evidence checks not enabled yet");
+	}
+
+	private handle: BoardHandler = async (member, req, capability) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
+		const guard = this.plan.checks?.length ? this.fence(m, capability) : undefined;
+		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
+			if (!guard) throw new Error("No structured operations enabled");
+			return this.operation(m, req, guard);
+		}
 		if (req.op === "post") {
 			this.board.checkRules(member, req.draft.text ?? "");
 			const entry = this.board.postSync(member, req.draft);
@@ -955,6 +1025,7 @@ export class SwarmController implements SwarmSource {
 			const note = page.entries.length
 				? await this.behindNote(m)
 				: "Nothing new. Do not poll the board: once your work is posted, call swarm_wait, and a mention wakes you.";
+			guard?.();
 			return note ? { page, note } : { page };
 		}
 		// park: if a mention landed after the member last read, hand it over instead of parking. It
@@ -962,8 +1033,9 @@ export class SwarmController implements SwarmSource {
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
-			this.board.markRead(member, unread.at(-1)!);
 			const note = this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
+			guard?.();
+			this.board.markRead(member, unread.at(-1)!);
 			return note ? { parked: false, unread: entries, note } : { parked: false, unread: entries };
 		}
 		m.activity = req.reason ? `parked · ${req.reason}` : "parked until an @mention";
@@ -974,7 +1046,11 @@ export class SwarmController implements SwarmSource {
 		const author = this.members.get(e.from);
 		// A sign-off in subfolder mode speaks for the folders as they are now (later edits undo it), and
 		// only if the verifier's folder holds the workers' files as they are.
-		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
+		const report =
+			!this.plan.checks?.length &&
+			author?.plan.role === "verifier" &&
+			e.kind === "result" &&
+			e.to.includes("coordinator");
 		if (report && this.noGit && author) {
 			const team = this.teamFiles();
 			const gap = this.coverage(author.plan.id, team);
@@ -1170,7 +1246,15 @@ export class SwarmController implements SwarmSource {
 	/** Queue one wake. Repeated mentions while queued or mid-turn collapse into this one. */
 	wake(id: MemberId): void {
 		const m = this.members.get(id);
-		if (!m?.child || m.child.exited || m.stopping || this.phase === "stopped" || this.phase === "done") return;
+		if (
+			!m?.child ||
+			m.child.exited ||
+			m.stopping ||
+			m.state === "starting" ||
+			this.phase === "stopped" ||
+			this.phase === "done"
+		)
+			return;
 		// A run ending because it cannot go on: its explanation names members, but wakes no one.
 		if (this.stuckEnd) return;
 		if (m.turnActive || m.queued) return;
@@ -1368,6 +1452,7 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private pump(): void {
+		if (!this.live()) return;
 		// The coordinator's wake waits while its session is mid-turn: it keeps its place in the queue.
 		const waiting = this.coordinatorBusy && this.queue.includes("coordinator");
 		if (waiting) this.queue = this.queue.filter((q) => q !== "coordinator");
@@ -1515,7 +1600,9 @@ export class SwarmController implements SwarmSource {
 	private async startTurn(m: Member): Promise<void> {
 		m.turnActive = true;
 		m.wakes++;
-		m.turns++;
+		const turn = ++m.turns;
+		const gen = m.generation;
+		const current = () => m.generation === gen && m.turns === turn && m.turnActive && !m.stopping && this.live();
 		m.state = "working";
 		m.activity = "woken";
 		m.lastProgressAt = this.clock();
@@ -1524,9 +1611,12 @@ export class SwarmController implements SwarmSource {
 		this.emit();
 		try {
 			const latest = await this.followTeam(m);
+			if (!current()) return;
+			m.admitted = turn;
 			const r = await m.child!.prompt(this.wakeMessage(m, latest), false);
-			if (r.disposition === "handled") m.turnActive = false;
+			if (current() && r.disposition === "handled") m.turnActive = false;
 		} catch (err) {
+			if (!current()) return;
 			m.turnActive = false;
 			m.state = "waiting";
 			m.activity = `wake failed: ${(err as Error).message}`;
@@ -1583,12 +1673,17 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private async onSettled(m: Member, aborted: boolean): Promise<void> {
+		const generation = m.generation;
+		const turn = m.turns;
+		const stale = () => m.generation !== generation || m.turns !== turn || m.child?.exited || m.stopping;
+		m.admitted = undefined;
 		m.turnActive = false;
 		m.state = m.stopping ? "stopped" : "waiting";
 		if (aborted && !m.stopping) m.activity = "aborted";
 		else if (!m.activity.startsWith("parked")) m.activity = "parked";
 		try {
 			const s = await m.child!.stats();
+			if (stale()) return;
 			const before = m.usage.costUsd;
 			m.usage = addUsage(m.baseUsage, { ...s.tokens, costUsd: s.cost });
 			this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - before);
@@ -1596,6 +1691,7 @@ export class SwarmController implements SwarmSource {
 		} catch {
 			// The child may be exiting; keep the last numbers.
 		}
+		if (stale()) return;
 		if (m.lastError) {
 			m.activity = `error: ${m.lastError.split("\n")[0]!.slice(0, 80)}`;
 			m.toolErrors++;
@@ -1740,26 +1836,52 @@ export class SwarmController implements SwarmSource {
 		return `Compacted @${id}'s context`;
 	}
 
-	/** Abort and replace a member with a fresh session from its brief and the board. Worktree kept. */
-	async replace(id: MemberId): Promise<string> {
+	private revoke(m: Member): void {
+		m.stopping = true;
+		m.capability = undefined;
+		m.admitted = undefined;
+		m.queued = false;
+		this.queue = this.queue.filter((q) => q !== m.plan.id);
+	}
+
+	private async changeMember(id: string, action: (m: Member) => Promise<string>): Promise<string> {
 		const m = this.members.get(id);
 		if (!m) return `@${id} is not a member`;
-		m.stopping = true;
-		await m.child?.stop(3000);
-		m.baseUsage = m.usage;
-		m.generation++;
-		m.stopping = false;
-		m.queued = false;
-		m.turnActive = false;
-		m.failedCalls = [];
-		m.sessionDir = join(this.runDir, "sessions", `${id}-${m.generation}`);
-		await this.spawnChild(m, this.server.path);
-		this.board.markRead(id, 0);
-		this.board.cursors.set(id, 0);
-		this.clearStall();
-		this.board.postSync("system", { kind: "system", text: `replaced @${id} with a fresh session` });
-		this.wake(id);
-		return `Replaced @${id}; it will re-read its brief and the board`;
+		while (m.changing) await m.changing.catch(() => {});
+		if (!this.live()) return "Swarm is not running";
+		this.revoke(m);
+		m.changing = action(m);
+		try {
+			return await m.changing;
+		} finally {
+			m.changing = undefined;
+		}
+	}
+
+	/** Abort and replace a member with a fresh session from its brief and the board. Worktree kept. */
+	async replace(id: MemberId): Promise<string> {
+		return this.changeMember(id, async (m) => {
+			await m.child?.stop(3000);
+			if (!this.live()) return "Swarm is ending";
+			m.baseUsage = m.usage;
+			m.generation++;
+			m.stopping = false;
+			m.queued = false;
+			m.turnActive = false;
+			m.failedCalls = [];
+			m.sessionDir = join(this.runDir, "sessions", `${id}-${m.generation}`);
+			m.state = "starting";
+			await this.spawnChild(m, this.server.path);
+			if (!this.live()) {
+				await m.child?.stop(2000);
+				return "Swarm is ending";
+			}
+			this.board.cursors.set(id, 0);
+			this.clearStall();
+			this.notice(`replaced @${id} with a fresh session`);
+			this.wake(id);
+			return `Replaced @${id}; it will re-read its brief and the board`;
+		});
 	}
 
 	recent(id: MemberId): string[] {
@@ -1768,17 +1890,17 @@ export class SwarmController implements SwarmSource {
 
 	/** Stop one member (abort, then end its process). The board and its worktree stay. */
 	async stopMember(id: MemberId): Promise<string> {
-		const m = this.members.get(id);
-		if (!m?.child) return `@${id} is not running`;
-		m.stopping = true;
-		this.queue = this.queue.filter((q) => q !== id);
-		if (m.turnActive) await m.child.abort().catch(() => {});
-		await m.child.stop(3000);
-		m.state = "stopped";
-		m.activity = "stopped by you";
-		this.board.postSync("system", { kind: "system", text: `stopped @${id}` });
-		this.emit();
-		return `Stopped @${id}`;
+		return this.changeMember(id, async (m) => {
+			if (!m.child) return `@${id} is not running`;
+			if (m.turnActive) await m.child.abort().catch(() => {});
+			await m.child.stop(3000);
+			m.state = "stopped";
+			m.activity = "stopped by you";
+			if (!this.live()) return "Swarm is ending";
+			this.notice(`stopped @${id}`);
+			this.emit();
+			return `Stopped @${id}`;
+		});
 	}
 
 	/**
@@ -1944,7 +2066,7 @@ export class SwarmController implements SwarmSource {
 		clearInterval(this.monitorTimer);
 		this.queue = [];
 		const ms = [...this.members.values()];
-		for (const m of ms) m.stopping = true;
+		for (const m of ms) this.revoke(m);
 		// A finish lets members' turns in progress end first (a commit half done is not cut off), for a
 		// short grace period; /swarm stop and the time limit stop them now.
 		const grace = outcome === "done" ? (this.opts.finishGraceMs ?? 10_000) : 0;

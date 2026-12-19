@@ -1,5 +1,5 @@
 // Turning the coordinator's swarm_plan call into a SwarmPlan bound to the session's model.
-import type { HostedModel, PlanMember, SwarmPlan } from "./types.ts";
+import type { CheckDefinition, HostedModel, PlanMember, SwarmPlan } from "./types.ts";
 
 /** The parts of Pi's model object the swarm needs. */
 export interface SessionModel {
@@ -10,10 +10,129 @@ export interface SessionModel {
 	cost?: { input?: number; output?: number };
 }
 
+export type CheckInput = Omit<CheckDefinition, "cwd" | "timeoutMs"> &
+	Partial<Pick<CheckDefinition, "cwd" | "timeoutMs">>;
+
 export interface PlanInput {
+	checks?: readonly CheckInput[];
 	id: string;
 	goal: string;
 	members: { id: string; role: "worker" | "verifier"; brief: string; workspace?: "worktree" | "shared" | "readonly" }[];
+}
+
+const checkFields = new Set(["id", "required", "argv", "setupArgv", "cwd", "result", "timeoutMs"]);
+const printable = (s: unknown, max: number): s is string =>
+	typeof s === "string" && s.length <= max && s.trim().length > 0 && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(s);
+
+/** All input paths, including future amendments, use this validator. Never coerce commands. */
+export function normalizeChecks(raw: unknown): readonly Readonly<CheckDefinition>[] {
+	if (raw === undefined) return [];
+	if (!Array.isArray(raw) || raw.length > 16) throw new Error("checks must be an array of at most 16 definitions");
+	const ids = new Set<string>();
+	return Object.freeze(
+		Array.from(raw, (c: CheckInput, i) => {
+			if (!c || typeof c !== "object" || Object.keys(c).some((k) => !checkFields.has(k)))
+				throw new Error(`checks[${i}]: invalid definition or unknown field`);
+			const { id, required, cwd = ".", timeoutMs = 120000, result } = c;
+			if (!printable(id, 48) || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id) || ids.has(id))
+				throw new Error(`checks[${i}]: duplicate or invalid check id (lowercase kebab case)`);
+			ids.add(id);
+			if (typeof required !== "boolean") throw new Error(`${id}: required must be boolean`);
+			if (!printable(cwd, 256) || /\\|:/.test(cwd) || cwd.split("/").some((part) => !part || part === ".."))
+				throw new Error(`${id}: cwd must be a relative path without traversal`);
+			if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)
+				throw new Error(`${id}: timeoutMs must be 1–600000`);
+			if (result !== "exit-code" && result !== "node-test-tap") throw new Error(`${id}: unsupported result reporter`);
+			const args = (key: "argv" | "setupArgv") => {
+				const a = c[key];
+				if (
+					!Array.isArray(a) ||
+					!a.length ||
+					a.length > 64 ||
+					!Array.from(a).every((v) => printable(v, 2048)) ||
+					a.join("").length > 8192
+				)
+					throw new Error(`${id}: invalid or oversized ${key}`);
+				return Object.freeze([...a]);
+			};
+			return Object.freeze({
+				id,
+				required,
+				cwd,
+				timeoutMs,
+				result,
+				argv: args("argv"),
+				...(c.setupArgv !== undefined ? { setupArgv: args("setupArgv") } : {}),
+			});
+		}),
+	);
+}
+
+function rejectInactive(input: object) {
+	for (const key of ["criteria", "reviewer", "review", "tasks"]) {
+		if (Object.hasOwn(input, key)) throw new Error(`${key} is not supported yet`);
+	}
+}
+
+/** Definitions only. Never restore policy, approvals, results or member sessions from disk. */
+export function savedPlanInput(value: unknown): PlanInput {
+	if (!value || typeof value !== "object") throw new Error("Expected a plan object");
+	const raw = value as PlanInput;
+	rejectInactive(raw);
+	return {
+		id: raw.id,
+		goal: raw.goal,
+		checks: raw.checks,
+		members: raw.members
+			.filter((m) => !["coordinator", "monitor"].includes(m.role))
+			.map((m) => {
+				const saved = m.workspace as { kind?: string } | string | undefined;
+				const ws = typeof saved === "string" ? saved : saved?.kind;
+				if (ws !== undefined && !["worktree", "readonly", "shared", "folder"].includes(ws))
+					throw new Error(`Unknown workspace for ${m.id}`);
+				return {
+					id: m.id,
+					role: m.role,
+					brief: m.brief,
+					workspace: ws === "folder" ? undefined : (ws as typeof m.workspace),
+				};
+			}),
+	};
+}
+
+export const EVIDENCE_ENABLED = false;
+
+/** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
+export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
+	rejectInactive(input);
+	const plan = structuredClone(input);
+	if (plan.members.some((m) => !["worker", "verifier", "coordinator", "monitor"].includes(m.role)))
+		throw new Error("Unsupported member role");
+	const checks = normalizeChecks(plan.checks);
+	if (!checks.length) return plan;
+	if (starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
+	if (!["linux", "darwin"].includes(process.platform))
+		throw new Error("Evidence checks require POSIX process groups on Linux or macOS");
+	if (!checks.some((c) => c.required)) throw new Error("Evidence needs at least one run-wide required check");
+	if (!plan.members.some((m) => m.role === "worker") || plan.members.filter((m) => m.role === "verifier").length !== 1)
+		throw new Error("Checks require workers and exactly one verifier");
+	if (
+		new Set(plan.members.map((m) => m.id)).size !== plan.members.length ||
+		plan.members.some(
+			(m) =>
+				slug(m.id) !== m.id ||
+				(m.role !== "coordinator" && m.id === "coordinator") ||
+				(m.role !== "monitor" && m.id === "monitor"),
+		)
+	)
+		throw new Error("Invalid or duplicate member id");
+	for (const m of plan.members) {
+		if (m.role !== "worker" && m.role !== "verifier") continue;
+		const kind = plan.noGit ? "folder" : m.role === "worker" ? "worktree" : "readonly";
+		if (m.workspace.kind !== kind)
+			throw new Error(`Checks require ${kind} for @${m.id}; shared or mixed checkouts are unsupported`);
+	}
+	return { ...plan, checks };
 }
 
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -57,6 +176,8 @@ export function buildPlan(
 	model: HostedModel,
 	opts: { git?: boolean; snapshot?: boolean } = {},
 ): SwarmPlan {
+	rejectInactive(input);
+	const checks = normalizeChecks(input.checks);
 	const git = opts.git ?? true;
 	const id = slug(input.id || input.goal);
 	const seen = new Set(["coordinator", "monitor"]);
@@ -71,10 +192,13 @@ export function buildPlan(
 		},
 	];
 	for (const m of input.members) {
+		if (m.role !== "worker" && m.role !== "verifier") throw new Error(`Unsupported member role: ${m.role}`);
 		const mid = slug(m.id);
 		if (seen.has(mid)) throw new Error(`Duplicate or reserved member id @${mid}`);
 		seen.add(mid);
 		const asked = m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree");
+		if (git && checks.length && asked === "shared")
+			throw new Error("Checks require separate worktrees, not shared checkouts");
 		const kind = !git ? "folder" : opts.snapshot && asked === "shared" ? "worktree" : asked;
 		members.push({
 			id: mid,
@@ -91,16 +215,20 @@ export function buildPlan(
 		brief: "Rule-based checks for stalls and missed wakes; no model calls.",
 	});
 	const children = members.filter((m) => m.role === "worker" || m.role === "verifier").length;
-	return {
-		id,
-		goal: input.goal.trim(),
-		model,
-		members,
-		boardPath: `.pi/swarms/${id}-…/`,
-		estimatedCostUsd: estimateCost(model, children + 1),
-		...(git ? {} : { noGit: true }),
-		...(git && opts.snapshot ? { snapshot: true } : {}),
-	};
+	return preflight(
+		{
+			id,
+			...(checks.length ? { checks } : {}),
+			goal: input.goal.trim(),
+			model,
+			members,
+			boardPath: `.pi/swarms/${id}-…/`,
+			estimatedCostUsd: estimateCost(model, children + 1),
+			...(git ? {} : { noGit: true }),
+			...(git && opts.snapshot ? { snapshot: true } : {}),
+		},
+		false,
+	);
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

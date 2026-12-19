@@ -45,6 +45,25 @@ export interface PlanCardOptions {
 	started: boolean;
 }
 
+// Printable ASCII JSON keeps whitespace, escapes and argument boundaries visible even across wraps.
+const literal = (value: unknown) =>
+	JSON.stringify(value).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+export function checkLines(plan: SwarmPlan, width: number): string[] {
+	if (!plan.checks?.length) return [];
+	const rows = [
+		"WARNING: checks run project code, including workers' changes, with your OS privileges.",
+		...(plan.noGit ? [] : ["Checks require worktrees; shared checkout disabled."]),
+		...plan.checks.flatMap((c) => [
+			`check ${c.id} · required=${c.required} · ${c.result} · ${c.timeoutMs} ms`,
+			`cwd=${literal(c.cwd)}`,
+			...(c.setupArgv ? [`setupArgv=${literal(c.setupArgv)}`] : []),
+			`argv=${literal(c.argv)}`,
+		]),
+	];
+	return rows.flatMap((row) => row.match(new RegExp(`.{1,${Math.max(1, width)}}`, "g")) ?? []);
+}
+
 export function planLines(
 	kit: RenderKit,
 	plan: SwarmPlan,
@@ -120,7 +139,7 @@ export function planLines(
 			);
 		});
 	}
-	return lines.map((l) => clip(l, width));
+	return [...lines.map((l) => clip(l, width)), ...checkLines(plan, width)];
 }
 
 export function startChoices(plan: SwarmPlan): string[] {
@@ -130,8 +149,9 @@ export function startChoices(plan: SwarmPlan): string[] {
 	return [
 		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
+		...(plan.checks?.length ? ["Inspect approved commands"] : []),
 		// Without git there are no worktrees to switch from; without a commit, no checkout to share.
-		...(plan.noGit || plan.snapshot
+		...(plan.noGit || plan.snapshot || plan.checks?.length
 			? []
 			: [shared ? "Use a git worktree per editing worker" : "Use one shared checkout instead of worktrees"]),
 		"Cancel",
@@ -140,6 +160,7 @@ export function startChoices(plan: SwarmPlan): string[] {
 
 /** Toggle editing workers between their own worktrees and one shared checkout. */
 export function toggleWorkspaces(plan: SwarmPlan): SwarmPlan {
+	if (plan.checks?.length) return plan;
 	const shared = plan.members.some((m) => m.workspace.kind === "shared");
 	return {
 		...plan,

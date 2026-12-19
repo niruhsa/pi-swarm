@@ -157,7 +157,18 @@ export interface PlanMember {
 	brief: string;
 }
 
+export interface CheckDefinition {
+	id: string;
+	required: boolean;
+	argv: readonly string[];
+	setupArgv?: readonly string[];
+	cwd: string;
+	result: "exit-code" | "node-test-tap";
+	timeoutMs: number;
+}
+
 export interface SwarmPlan {
+	checks?: readonly Readonly<CheckDefinition>[];
 	id: string;
 	goal: string;
 	model: HostedModel;

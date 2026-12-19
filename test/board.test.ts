@@ -77,6 +77,16 @@ describe("LocalBoard", () => {
 		expect(board.unreadFor("worker-1")).toEqual([late.seq]);
 	});
 
+	it("routes controller projections only to explicit recipients, even with channel/thread wakes", () => {
+		const board = new LocalBoard(tmp(), ROSTER, Date.now, { wake: ["channel", "thread"] });
+		board.postSync("worker-1", { text: "hello" });
+		board.postSync("system", { text: "@verifier", to: ["worker-2"], ref: 1 }, { explicit: true });
+		board.postSync("system", { text: "@worker-2" }, { explicit: true });
+		expect(board.unreadFor("verifier")).toEqual([1]);
+		expect(board.unreadFor("worker-2")).toEqual([1, 2]);
+		expect(() => board.postSync("worker-1", { text: "hi" }, { explicit: true })).toThrow();
+	});
+
 	it("notifies subscribers of each post", () => {
 		const board = new LocalBoard(tmp(), ROSTER);
 		const seen: BoardEntry[] = [];
@@ -108,6 +118,30 @@ describe("board socket", () => {
 		} finally {
 			for (const client of clients) client.close();
 			await Promise.all([first.close(), second.close()]);
+		}
+	});
+
+	it("rejects malformed and oversized frames before dispatch", async () => {
+		let calls = 0;
+		const server = new BoardServer(() => {
+			calls++;
+			return { data: true };
+		});
+		const client = new BoardClient(await server.listen(), "worker-1");
+		try {
+			for (const req of [
+				{ op: "oops" },
+				{ op: "read", limit: -1 },
+				{ op: "post", draft: { text: "@verifier", explicit: true } },
+				{ op: "run_verification_check", nonce: "a".repeat(32), checkId: "test", argv: ["ls"] },
+				{ op: "cancel_check", nonce: "x" },
+				{ op: "park", reason: "!".repeat(1100000) },
+			])
+				await expect(client.request(req as never)).rejects.toThrow();
+			expect(calls).toBe(0);
+		} finally {
+			client.close();
+			await server.close();
 		}
 	});
 

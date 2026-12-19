@@ -85,6 +85,29 @@ describe("screen text", () => {
 		expect(text).not.toMatch(/unpinned|^cost/m);
 	});
 
+	it("wraps every argument on a narrow checked card and locks checkout mode", () => {
+		const plan = fixturePlan();
+		const argv = ["node", "-e", `console.log('${"abc".repeat(100)}  "')`];
+		plan.checks = [
+			{ id: "x", required: true, cwd: "lib", result: "exit-code", timeoutMs: 101, argv, setupArgv: ["npm", "ci"] },
+		];
+		const lines = planLines(plainKit, plan, policy, { expanded: false, started: false }, 35);
+		expect(lines.every((row) => visibleWidth(row) <= 35)).toBe(true);
+		const card = lines.join("");
+		for (const text of [
+			JSON.stringify(argv),
+			'["npm","ci"]',
+			'cwd="lib"',
+			"required=true",
+			"exit-code",
+			"101 ms",
+			"OS privileges",
+		])
+			expect(card).toContain(text);
+		expect(startChoices(plan).join()).not.toContain("shared checkout");
+		expect(toggleWorkspaces(plan)).toBe(plan);
+	});
+
 	it("plan collapses to one line after start", () => {
 		const lines = planLines(plainKit, fixturePlan(), policy, { expanded: false, started: true }, 148);
 		expect(lines).toHaveLength(1);

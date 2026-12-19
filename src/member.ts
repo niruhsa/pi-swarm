@@ -102,7 +102,8 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	const socket = process.env[ENV.socket];
 	const member = process.env[ENV.member];
 	if (!socket || !member) return;
-	const board = new BoardClient(socket, member);
+	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
+	delete process.env.PI_SWARM_CAPABILITY;
 	pi.on("session_shutdown", () => board.close());
 	// Outside git, the verifier reports with each post its folder just before its last bash command
 	// started and just after it ended (`ran`): a sign-off counts only for workers' files that were in

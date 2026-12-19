@@ -4,10 +4,75 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Type } from "typebox";
+import { Value } from "typebox/value";
 import type { BoardEntry, MemberId } from "../types.ts";
 import type { BoardDraft, BoardPage } from "./store.ts";
 
+const strict = { additionalProperties: false };
+const nonce = Type.String({ pattern: "^[a-f0-9-]{32,64}$" });
+const fingerprints = Type.Record(Type.String(), Type.String({ maxLength: 128 }));
+const Operation = Type.Union([
+	Type.Object(
+		{ op: Type.Literal("run_verification_check"), checkId: Type.String({ minLength: 1, maxLength: 48 }), nonce },
+		strict,
+	),
+	Type.Object({ op: Type.Literal("cancel_check"), nonce }, strict),
+	Type.Object(
+		{
+			op: Type.Literal("submit_verification"),
+			revision: Type.String({ minLength: 1, maxLength: 128 }),
+			attemptIds: Type.Array(Type.String({ pattern: "^E-[1-9][0-9]{0,3}$" }), { maxItems: 16, uniqueItems: true }),
+			verdict: Type.Union([Type.Literal("sufficient"), Type.Literal("gaps")]),
+			note: Type.String({ minLength: 1, maxLength: 2000, pattern: "\\S" }),
+		},
+		strict,
+	),
+]);
+export type Operation = Type.Static<typeof Operation>;
+const nat = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const actor = Type.String({ minLength: 1, maxLength: 128 });
+const Frame = Type.Object(
+	{
+		id: nat,
+		member: actor,
+		capability: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
+		req: Type.Union([
+			Operation,
+			Type.Object(
+				{
+					op: Type.Literal("read"),
+					since: Type.Optional(nat),
+					limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+				},
+				strict,
+			),
+			Type.Object({ op: Type.Literal("park"), reason: Type.Optional(Type.String({ maxLength: 8192 })) }, strict),
+			Type.Object(
+				{
+					op: Type.Literal("post"),
+					draft: Type.Object(
+						{
+							text: Type.String({ maxLength: 65536 }),
+							to: Type.Optional(Type.Array(actor, { maxItems: 128 })),
+							ref: Type.Optional(nat),
+							kind: Type.Optional(Type.Union([Type.Literal("message"), Type.Literal("result")])),
+						},
+						strict,
+					),
+					tested: Type.Optional(Type.String({ maxLength: 64 })),
+					ran: Type.Optional(Type.Object({ before: fingerprints, after: fingerprints }, strict)),
+				},
+				strict,
+			),
+		]),
+	},
+	strict,
+);
+const MAX_FRAME = 1024 * 1024;
+
 export type BoardRequest =
+	| Operation
 	/**
 	 * `tested`: the commit the member's checkout was at when its last bash command ended (none: no
 	 * command yet), so a sign-off counts only for a commit that was there while something ran.
@@ -27,16 +92,26 @@ export type BoardRequest =
 	| { op: "park"; reason?: string };
 
 /** A reply; `note` is a line from the controller for the member (where its checkout is, say). */
-export type BoardReply = ({ entry: BoardEntry } | { page: BoardPage } | { parked: boolean; unread: BoardEntry[] }) & {
+export type BoardReply = (
+	| { data: unknown }
+	| { entry: BoardEntry }
+	| { page: BoardPage }
+	| { parked: boolean; unread: BoardEntry[] }
+) & {
 	note?: string;
 };
 
-export type BoardHandler = (member: MemberId, req: BoardRequest) => Promise<BoardReply> | BoardReply;
+export type BoardHandler = (
+	member: MemberId,
+	req: BoardRequest,
+	capability?: string,
+) => Promise<BoardReply> | BoardReply;
 
 interface Wire {
 	id: number;
 	member: MemberId;
 	req: BoardRequest;
+	capability?: string;
 }
 
 export class BoardServer {
@@ -75,17 +150,28 @@ export class BoardServer {
 			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
 				const line = buf.slice(0, i);
 				buf = buf.slice(i + 1);
+				if (Buffer.byteLength(line) > MAX_FRAME) {
+					sock.destroy();
+					return;
+				}
 				if (line.trim()) void this.answer(sock, line);
 			}
+			if (Buffer.byteLength(buf) > MAX_FRAME) sock.destroy();
 		});
 	}
 
 	private async answer(sock: Socket, line: string): Promise<void> {
 		let id = 0;
 		try {
-			const wire = JSON.parse(line) as Wire;
-			id = wire.id;
-			const result = await this.handler(wire.member, wire.req);
+			let wire: unknown;
+			try {
+				wire = JSON.parse(line);
+			} catch {
+				throw new Error("Invalid JSON frame");
+			}
+			if (wire && typeof wire === "object" && "id" in wire && typeof wire.id === "number") id = wire.id;
+			if (!Value.Check(Frame, wire)) throw new Error("Invalid board request");
+			const result = await this.handler(wire.member, wire.req, wire.capability);
 			sock.write(`${JSON.stringify({ id, ok: true, result })}\n`);
 		} catch (err) {
 			sock.write(`${JSON.stringify({ id, ok: false, error: err instanceof Error ? err.message : String(err) })}\n`);
@@ -109,6 +195,7 @@ export class BoardClient {
 	constructor(
 		private path: string,
 		readonly member: MemberId,
+		private capability?: string,
 	) {}
 
 	private connect(): Promise<Socket> {
@@ -149,7 +236,7 @@ export class BoardClient {
 		const id = ++this.seq;
 		return new Promise<T>((res, rej) => {
 			this.pending.set(id, { res: res as (v: unknown) => void, rej });
-			sock.write(`${JSON.stringify({ id, member: this.member, req } satisfies Wire)}\n`);
+			sock.write(`${JSON.stringify({ id, member: this.member, req, capability: this.capability } satisfies Wire)}\n`);
 		});
 	}
 

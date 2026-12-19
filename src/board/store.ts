@@ -119,7 +119,8 @@ export class LocalBoard implements BoardBackend {
 		return Math.max(0, maxPosts - this.entries.filter((e) => e.from === author && e.kind !== "brief").length);
 	}
 
-	postSync(author: BoardEntry["from"], draft: BoardDraft): BoardEntry {
+	postSync(author: BoardEntry["from"], draft: BoardDraft, options?: { explicit: true }): BoardEntry {
+		if (options && author !== "system") throw new Error("Explicit routing is controller-only");
 		const text = draft.text.trim();
 		if (!text) throw new Error("post_message needs some text");
 		const to = (draft.to ?? []).map((t) => t.replace(/^@/, ""));
@@ -134,8 +135,8 @@ export class LocalBoard implements BoardBackend {
 			text,
 			...(draft.ref ? { ref: draft.ref } : {}),
 		};
-		entry.to = this.recipients(entry);
-		const wake = this.wakeesFor(entry);
+		entry.to = options?.explicit ? [...new Set(to)] : this.recipients(entry);
+		const wake = options?.explicit ? entry.to : this.wakeesFor(entry);
 		if (wake.length !== entry.to.length) entry.wake = wake;
 		appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
 		this.entries.push(entry);
