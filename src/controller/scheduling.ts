@@ -74,6 +74,10 @@ export interface DependencyEvidence {
 export class DependencyChecks {
 	private paths = new Map<string, TaskDefinition[]>();
 	private sequences = new Map<string, number>();
+	private producers = new Map<string, string[]>();
+	producersFor(checkId: string): readonly string[] {
+		return this.producers.get(checkId) ?? [];
+	}
 	private inputs = new Map<string, string[]>();
 	constructor(private tasks: readonly TaskDefinition[]) {
 		for (const root of tasks) {
@@ -99,7 +103,8 @@ export class DependencyChecks {
 	): readonly CheckState[] {
 		const bindings = new Map(criteria.map((c) => [c.id, c.verification.checkIds]));
 		const mapped = new Map<string, Set<string>>();
-		const producers = new Map<string, string[]>();
+		const producers = this.producers;
+		producers.clear();
 		const byId = new Map(rows.map((r) => [r.id, r]));
 		this.inputs.clear();
 		const soft = new Set(this.tasks.flatMap((t) => t.softDependsOn?.map((e) => e.id) ?? []));

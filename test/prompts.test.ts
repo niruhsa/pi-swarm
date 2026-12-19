@@ -507,18 +507,18 @@ describe("SWARM.md: starting and finishing reliably", () => {
 
 	it("workers start now, stub what they need and land a first piece early", () => {
 		const [git, noGit] = both();
+		const worker = (p: typeof git) =>
+			section(p, "role: worker", promptVars(plan, plan.members[1]!, "cwd", "branch", p === noGit));
 		for (const p of [git, noGit]) {
-			expect(p.sections["role: worker"]).toContain(
+			expect(worker(p)).toContain(
 				"Start on your piece now; do not wait for teammates. If you need a teammate's part, stub it and say so on the board.",
 			);
-			expect(p.sections.wake).toContain("claim your piece in one line, then start on it in this same turn.");
+			expect(section(p, "wake", promptVars(plan, plan.members[1]!, "cwd", "branch", p === noGit))).toContain(
+				"claim your piece in one line, then start on it in this same turn.",
+			);
 		}
-		expect(git.sections["role: worker"]).toContain(
-			"Land your first working piece as soon as you have one, then improve it.",
-		);
-		expect(noGit.sections["role: worker"]).toContain(
-			"Save your first working piece as soon as you have one, then improve it.",
-		);
+		expect(worker(git)).toContain("Land your first working piece as soon as you have one, then improve it.");
+		expect(worker(noGit)).toContain("Save your first working piece as soon as you have one, then improve it.");
 	});
 
 	it("a post counts only when post_message says it was posted, matching the tool's real output", async () => {
@@ -548,4 +548,22 @@ describe("SWARM.md: starting and finishing reliably", () => {
 				/Before swarm_wait, read the board once more and answer anything addressed to you\. When your work is (landed|saved) and posted, call swarm_wait/,
 			);
 	});
+});
+
+it("scheduled prompts replace automatic stubbing", () => {
+	const cwd = dir();
+	const p = { ...plan, scheduling: true, tasks: [{ id: "T-1", description: "build" }] };
+	for (const custom of [false, true]) {
+		if (custom) writeFileSync(join(cwd, "SWARM.md"), "## role: worker\nCustom.\n## role: worker (no git)\nCustom.");
+		for (const noGit of [false, true]) {
+			const prompts = loadPrompts(cwd, {});
+			const prompt = memberPrompt(p, p.members[1]!, cwd, prompts, "team", noGit);
+			expect(prompt).toContain("swarm_wait");
+			expect(prompt).toContain("list_tasks");
+			expect(prompt).not.toContain("stub it and say so");
+			expect(
+				section(noGit ? withoutGit(prompts) : prompts, "wake", promptVars(p, p.members[1]!, cwd, "team", noGit)),
+			).toContain("list_tasks");
+		}
+	}
 });

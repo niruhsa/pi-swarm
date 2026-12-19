@@ -41,9 +41,7 @@ You coordinate and write no code yourself. The members were briefed and are work
 
 Your brief: {{brief}}
 
-Claim before you build, land small commits on `{{branch}}` often, and @mention @{{verifier}} with the commit SHA when a piece is ready for checking.
-
-Start on your piece now; do not wait for teammates. If you need a teammate's part, stub it and say so on the board. Land your first working piece as soon as you have one, then improve it.
+{{work_start}}
 
 ## role: verifier
 
@@ -58,7 +56,7 @@ If anything fails, do not sign off: post the failing case to its owner with the 
 
 ## wake
 
-Read the board first; if you have not posted yet, claim your piece in one line, then start on it in this same turn. Before you agree that work is right, check it another way or say "not checked". Then act, post what changed with its commit SHA, and finish with swarm_wait.
+{{wake_start}} Before you agree that work is right, check it another way or say "not checked". Then act, post what changed with its commit SHA, and finish with swarm_wait.
 
 ## wake: coordinator
 
@@ -115,9 +113,7 @@ You coordinate and write no code yourself. The members were briefed and are work
 
 Your brief: {{brief}}
 
-Claim before you build, save small working steps in your folder often, and @mention @{{verifier}} with the files you saved when a piece is ready for checking.
-
-Start on your piece now; do not wait for teammates. If you need a teammate's part, stub it and say so on the board. Save your first working piece as soon as you have one, then improve it.
+{{work_start}}
 
 ## role: verifier (no git)
 
@@ -132,7 +128,7 @@ If anything fails, do not sign off: post the failing case to its owner with the 
 
 ## wake (no git)
 
-Read the board first; if you have not posted yet, claim your piece in one line, then start on it in this same turn. Before you agree that work is right, check it another way or say "not checked". Then act, post which files you saved, and finish with swarm_wait.
+{{wake_start}} Before you agree that work is right, check it another way or say "not checked". Then act, post which files you saved, and finish with swarm_wait.
 
 ## wake: coordinator (no git)
 

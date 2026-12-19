@@ -11,7 +11,7 @@ import { preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
-import { isTaskOperation, type TaskOperation, type TaskReply, taskGuide } from "../task-tools.ts";
+import { isTaskOperation, type TaskOperation, type TaskReply, taskGuideFor } from "../task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -65,7 +65,16 @@ import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
-import { type InputRef, submissionInputs, taskContributions } from "./task-delivery.ts";
+import {
+	type ContractChange,
+	type ContractFeed,
+	DependencyChecks,
+	nextWake,
+	type ReadyTask,
+	readyTasks,
+	taskOrder,
+} from "./scheduling.ts";
+import { type InputRef, submissionInputs, taskContributions, validateTaskInputs } from "./task-delivery.ts";
 import {
 	type Contribution,
 	type Delivery,
@@ -284,6 +293,12 @@ export function promptVars(
 		others: others.map((x) => `@${x.id} (${x.role})`).join(", "),
 		goal: plan.goal,
 		brief: m.brief,
+		work_start: plan.scheduling
+			? "Use list_tasks for ready work and approved mocks. Submit your handoff with complete_task."
+			: `Claim before you build, ${noGit ? "save small working steps in your folder" : `land small commits on \`${branch}\``} often, and @mention @${ofRole("verifier")[0] ?? "coordinator"} with the ${noGit ? "files you saved" : "commit SHA"} when a piece is ready for checking.\n\nStart on your piece now; do not wait for teammates. If you need a teammate's part, stub it and say so on the board. ${noGit ? "Save" : "Land"} your first working piece as soon as you have one, then improve it.`,
+		wake_start: plan.scheduling
+			? "Read the board and list_tasks. Work on ready assignments only. Park with swarm_wait if blocked."
+			: "Read the board first; if you have not posted yet, claim your piece in one line, then start on it in this same turn.",
 		workspace:
 			plan.checks?.length && m.role === "verifier"
 				? "a private scratch area. Inspect only the pinned candidate path in each wake; never edit its inputs."
@@ -406,7 +421,7 @@ export function memberPrompt(
 ): string {
 	return (
 		memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit)) +
-		(plan.tasks ? `\n\n${taskGuide}` : "")
+		(plan.tasks ? `\n\n${taskGuideFor(plan)}` : "")
 	);
 }
 
@@ -504,6 +519,22 @@ export class SwarmController implements SwarmSource {
 	private verification?: Verification;
 	private acceptance?: Acceptance;
 	private tasks?: TaskRegistry;
+	private dependencies?: DependencyChecks;
+	private contractFeed?: ContractFeed;
+	private contractCursor = 0;
+	private contractIds = new Set<string>();
+	private pendingEdits = new Map<string, string>();
+	private pendingChecks = new Set<string>();
+	private reruns: string[] = [];
+	private ready: ReadyTask[] = [];
+	private bypasses = new Map<string, number>();
+	private scheduleOnly = new Set<string>();
+	private briefed = new Set<string>();
+	private scheduleStarted = false;
+	private scheduleFailed = false;
+	private reconciling = false;
+	private nominationNotice?: string;
+	private completeDelivery?: DeliveryRevision;
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -800,7 +831,8 @@ export class SwarmController implements SwarmSource {
 		if (this.startup || this.closing) throw new Error("Swarm already started or stopped");
 		const plan = this.plan;
 		const approved = preflight(plan);
-		if (approved.scheduling) throw new Error("Scheduling dispatch not enabled yet");
+		Object.defineProperty(plan, "scheduling", { value: approved.scheduling, writable: false, configurable: false });
+		if (approved.scheduling) this.dependencies = new DependencyChecks(approved.tasks!);
 		if (approved.checks?.length)
 			Object.defineProperty(plan, "checks", { value: approved.checks, writable: false, configurable: false });
 		if (approved.criteria) {
@@ -971,13 +1003,20 @@ export class SwarmController implements SwarmSource {
 		this.phase = "running";
 		this.writeMembers();
 		for (const pm of plan.members.filter(isSpawnedRole)) {
-			this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
+			if (plan.scheduling)
+				this.board.postSync("system", { kind: "brief", to: [], text: `@${pm.id} · ${pm.brief}` }, { explicit: true });
+			else this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
 		}
 		const trees = spawned.filter((m) => m.worktree).map((m) => m.worktree!.branch);
-		this.board.postSync("system", {
-			kind: "system",
-			text: `started ${spawned.length} members on ${fullModelId(plan.model)} · ${trees.length ? `worktrees ${trees.join(", ")}` : this.noGit ? `no git repo: members work in their own subfolders of ${join(this.runDir, "folders")}` : "shared checkout"}`,
-		});
+		this.board.postSync(
+			"system",
+			{
+				kind: "system",
+				text: `started ${spawned.length} members on ${fullModelId(plan.model)} · ${trees.length ? `worktrees ${trees.join(", ")}` : this.noGit ? `no git repo: members work in their own subfolders of ${join(this.runDir, "folders")}` : "shared checkout"}`,
+			},
+			plan.scheduling ? { explicit: true } : undefined,
+		);
+		this.reconcileSchedule();
 		const every = this.opts.monitorIntervalMs ?? 30_000;
 		this.monitorTimer = setInterval(() => this.runMonitor(), every);
 		this.monitorTimer.unref?.();
@@ -1047,7 +1086,7 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) +
 				this.verificationBrief(m) +
-				(this.tasks ? `\n\n${taskGuide}` : ""),
+				(this.tasks ? `\n\n${taskGuideFor(plan)}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.role === "reviewer"
 				? ["--no-builtin-tools", "--no-mcp", "--no-context-files"]
@@ -1115,6 +1154,7 @@ export class SwarmController implements SwarmSource {
 				} else if (!wasStopping && this.phase === "running") {
 					this.board.postSync("system", { kind: "system", text: `@${m.plan.id} exited unexpectedly: ${m.activity}` });
 				}
+				if (this.live()) this.reconcileSchedule();
 				this.pump();
 				this.emit();
 			},
@@ -1183,6 +1223,8 @@ export class SwarmController implements SwarmSource {
 		for (const m of this.members.values()) {
 			if (!this.isLane(m)) continue;
 			this.queue = this.queue.filter((id) => id !== m.plan.id);
+			this.scheduleOnly.delete(m.plan.id);
+			this.bypasses.delete(m.plan.id);
 			m.queued = false;
 			const prompted = m.admitted;
 			this.cancelMember(m, reason);
@@ -1241,6 +1283,7 @@ export class SwarmController implements SwarmSource {
 					`${r.candidateId} nominated at ${review.current.revision.token} · criteria v${version} for independent review and verification`,
 				);
 				this.wake(review.reviewer);
+				this.reconcileSchedule();
 				this.wake(review.verifier);
 				return { ...r, warning };
 			})
@@ -1318,6 +1361,7 @@ export class SwarmController implements SwarmSource {
 			const projection = this.syncTasks();
 			if (projection) event.text += ` ${projection}`;
 		}
+		if (!event.scope) this.reconcileSchedule();
 		const boardWarning = this.notice(stale ? `${stale} ${event.text}` : event.text, [...recipients]);
 		this.emit();
 		return boardWarning ?? warning ?? event.text;
@@ -1357,7 +1401,10 @@ export class SwarmController implements SwarmSource {
 						resolve: (id) => tasks.resolve(id),
 						committed: (finding) => {
 							if (finding.severity !== "blocking") return;
-							projections ??= tasks.sync(this.taskFacts());
+							if (!projections) {
+								projections = this.projectTasks(tasks, this.taskFacts());
+								this.reconcileSchedule();
+							}
 							return projections.find((s) => s.startsWith(`${finding.taskId} `)) ?? `Linked task ${finding.taskId}`;
 						},
 					}
@@ -1412,10 +1459,23 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/** Upstream commits are authoritative even when writing a derived task projection fails. */
+	private projectTasks(tasks: TaskRegistry, facts: TaskFacts) {
+		try {
+			return tasks.sync(facts);
+		} catch (err) {
+			if (this.dependencies) {
+				this.scheduleFailed = true;
+				this.pruneScheduled();
+			}
+			throw err;
+		}
+	}
 	private syncTasks(facts?: TaskFacts) {
 		if (!this.tasks) return;
 		try {
-			return this.tasks.sync(facts ?? this.taskFacts()).join("; ");
+			const result = this.projectTasks(this.tasks, facts ?? this.taskFacts()).join("; ");
+			this.reconcileSchedule();
+			return result;
 		} catch (err) {
 			const warning = (err as Error).message;
 			this.opts.onNotice?.(warning);
@@ -1519,8 +1579,10 @@ export class SwarmController implements SwarmSource {
 			throw new Error("Stale delivery; list_tasks again");
 		// No yields from the final live check through version check, durable commit and notification.
 		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
-		tasks.sync(facts);
+		if (this.projectTasks(tasks, facts).length || this.scheduleFailed) this.reconcileSchedule();
 		const row = tasks.mutate(actor, req, facts, delivery?.contributions, delivery?.inputs);
+		if (delivery) this.completeDelivery = delivery.unavailable ? undefined : delivery.revision;
+		this.reconcileSchedule();
 		const warning = this.notice(
 			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
 			req.op === "handoff_task" ? [req.to] : [],
@@ -1601,6 +1663,16 @@ export class SwarmController implements SwarmSource {
 					nonce: req.nonce,
 					guard,
 					remainingMs,
+					validateInputs: this.dependencies?.softInputs(req.checkId).length
+						? async (candidate, scope) => {
+								const refs = this.dependencies!.softInputs(req.checkId).flatMap((id) => {
+									const inputs = this.tasks!.inputs(id);
+									if (!inputs.length) throw new Error(`Missing input for ${id}. Submit a fresh handoff`);
+									return inputs;
+								});
+								await validateTaskInputs(v.provider, candidate, refs, this.runDir, scope);
+							}
+						: undefined,
 					capture: this.acceptance
 						? (revision) => {
 								this.observed = revision;
@@ -1945,8 +2017,176 @@ export class SwarmController implements SwarmSource {
 
 	// ── Wakes and turns ──────────────────────────────────────────────────────
 
+	/** Synchronous receiver. The publisher owns notices and the history of active links. */
+	onContractCommit(feed: ContractFeed): void {
+		if (!this.dependencies || !this.live()) return;
+		this.contractFeed = feed;
+		this.reconcileSchedule();
+	}
+
+	private held(taskId: string) {
+		// biome-ignore lint/complexity/noUselessThisAlias: optional structural interface supplied by correction policy
+		const host: SwarmController & { holdTaskForCorrection?(taskId: string): boolean } = this;
+		return host.holdTaskForCorrection?.(taskId) ?? false;
+	}
+
+	private updateDependencies(changes: readonly ContractChange[] = []) {
+		const v = this.verification;
+		if (!v) return;
+		const criteria = this.acceptance?.snapshot().rows.map((r) => r.criterion) ?? [];
+		const required = v.checks.filter((c) => c.required).map((c) => c.id);
+		for (const { checkId, key, waitingFor } of this.dependencies!.update(
+			this.tasks!.scheduleRows(),
+			criteria,
+			required,
+			changes,
+		)) {
+			const before = v.version;
+			v.setDependencyState(checkId, key, waitingFor);
+			if (this.scheduleStarted && v.version !== before) {
+				this.pendingChecks.add(checkId);
+				this.nominationNotice = undefined;
+			}
+		}
+	}
+
+	private reconcileSchedule(): void {
+		if (!this.dependencies || !this.tasks || this.reconciling) return;
+		this.reconciling = true;
+		try {
+			this.updateDependencies();
+			const events = this.contractFeed?.contractChangesSince(this.contractCursor) ?? [];
+			for (const change of [...events].sort((a, b) => a.sequence - b.sequence)) {
+				if (change.sequence <= this.contractCursor) continue;
+				this.updateDependencies([change]);
+				this.contractIds.add(change.contractId);
+				this.contractCursor = change.sequence;
+			}
+			// Invalidating proof can demote a row. Only publish runnable work after durable projection.
+			const updates = this.tasks.sync(this.taskFacts());
+			if (updates.length) this.updateDependencies();
+			this.scheduleFailed = false;
+			if (!this.live()) return;
+			const rows = this.tasks.scheduleRows();
+			const previous = this.ready;
+			this.ready = readyTasks(this.plan.tasks!, rows);
+			const notices: string[] = [];
+			for (const [id, owner] of this.pendingEdits) {
+				if (!this.ready.some((t) => t.id === id && t.owner === owner)) this.pendingEdits.delete(id);
+			}
+			for (const t of [...this.ready].sort(taskOrder)) {
+				const old = previous.find((r) => r.id === t.id && r.owner === t.owner);
+				if (old && !old.mockFor.some((id) => !t.mockFor.includes(id))) continue;
+				if (!t.owner || t.owner === "coordinator") notices.push(t.id);
+				else this.pendingEdits.set(t.id, t.owner);
+			}
+			this.reruns = [];
+			const v = this.verification;
+			if (v && this.completeDelivery && v.provider.current(this.completeDelivery)) {
+				for (const id of this.pendingChecks) {
+					const latest = v.latest(id);
+					if (latest && v.provider.current(latest.revision) && v.dependencyCurrent(latest)) {
+						this.pendingChecks.delete(id);
+						continue;
+					}
+					if (v.waitingForInputs(id).length) continue;
+					const needed = this.dependencies.producersFor(id);
+					if (
+						rows.some(
+							(r) =>
+								!r.submissionVersion &&
+								(needed.includes(r.id) ||
+									(this.plan.members.some((m) => m.id === r.owner && m.role === "worker") &&
+										this.plan.tasks!.find((t) => t.id === r.id)?.softDependsOn?.some((e) => e.checkIds.includes(id)))),
+						)
+					)
+						continue;
+					this.reruns.push(id);
+				}
+			}
+			if (this.review && (!this.review.current || !this.provider?.current(this.review.current.revision))) {
+				if (this.reruns.length && this.nominationNotice !== this.reruns.join()) {
+					if (
+						!this.notice(
+							`Nominate the current delivery for fresh checks: ${this.reruns.join(", ")} and renewed judgment.`,
+							["coordinator"],
+						)
+					)
+						this.nominationNotice = this.reruns.join();
+				}
+				this.reruns = [];
+			}
+			for (const t of [...this.ready].sort(taskOrder))
+				if (t.owner && this.pendingEdits.has(t.id) && !this.held(t.id)) this.wake(t.owner, "schedule");
+			if (this.reruns.length) this.wake(this.verifierId, "schedule");
+			if (notices.length)
+				this.notice(`Ready for coordinator action or assignment: ${notices.join(", ")}. Use list_tasks.`, [
+					"coordinator",
+				]);
+			if (!this.scheduleStarted) {
+				this.scheduleStarted = true;
+				for (const m of this.members.values())
+					if (m.plan.role === "worker" && !rows.some((r) => r.owner === m.plan.id)) this.wake(m.plan.id);
+			}
+		} catch (err) {
+			this.scheduleFailed = true;
+			this.opts.onNotice?.(`Scheduling held: ${(err as Error).message}`);
+		} finally {
+			this.reconciling = false;
+		}
+		this.pruneScheduled();
+		this.pump();
+	}
+
+	private hasScheduledWork(id: string) {
+		return (
+			!this.scheduleFailed &&
+			((id === this.verifierId && this.reruns.length > 0) ||
+				[...this.pendingEdits].some(([task, owner]) => owner === id && !this.held(task)))
+		);
+	}
+
+	private pruneScheduled() {
+		for (const id of this.scheduleOnly) {
+			if (this.hasScheduledWork(id)) continue;
+			this.scheduleOnly.delete(id);
+			this.bypasses.delete(id);
+			this.queue = this.queue.filter((q) => q !== id);
+			const m = this.members.get(id);
+			if (m) m.queued = false;
+		}
+	}
+
+	private chooseScheduledWake(candidates: readonly MemberId[]): MemberId {
+		if (!this.dependencies) return candidates[0]!;
+		return candidates[
+			nextWake(
+				candidates,
+				this.ready.filter((t) => !this.held(t.id)),
+				this.bypasses,
+			)
+		]!;
+	}
+
+	private scheduledPrompt(m: Member) {
+		if (!this.dependencies) return "";
+		const id = m.plan.id;
+		const lines: string[] = [];
+		if (!this.briefed.has(id) && m.plan.role !== "reviewer") {
+			this.briefed.add(id);
+			lines.push(`Your brief: ${m.plan.brief}`);
+		}
+		for (const [task, owner] of this.pendingEdits) if (owner === id && !this.held(task)) this.pendingEdits.delete(task);
+		if (id === this.verifierId && this.reruns.length) {
+			lines.push(`Run run_verification_check for ${this.reruns.join(", ")} on real inputs and renew your judgment.`);
+			for (const check of this.reruns) this.pendingChecks.delete(check);
+			this.reruns = [];
+		}
+		return lines.join("\n");
+	}
+
 	/** Queue one wake. Repeated mentions while queued or mid-turn collapse into this one. */
-	wake(id: MemberId): void {
+	wake(id: MemberId, cause: "ordinary" | "schedule" = "ordinary"): void {
 		const m = this.members.get(id);
 		if (
 			!m?.child ||
@@ -1964,7 +2204,9 @@ export class SwarmController implements SwarmSource {
 			(m.plan.role === "reviewer" && this.review?.terminal)
 		)
 			return;
+		if (cause === "ordinary") this.scheduleOnly.delete(id);
 		if (m.turnActive || m.queued) return;
+		if (cause === "schedule") this.scheduleOnly.add(id);
 		m.queued = true;
 		this.queue.push(id);
 		this.pump();
@@ -2169,7 +2411,8 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private pump(): void {
-		if (!this.live()) return;
+		if (!this.live() || this.reconciling) return;
+		this.pruneScheduled();
 		// The coordinator's wake waits while its session is mid-turn: it keeps its place in the queue.
 		const waiting = this.coordinatorBusy && this.queue.includes("coordinator");
 		if (waiting) this.queue = this.queue.filter((q) => q !== "coordinator");
@@ -2197,11 +2440,23 @@ export class SwarmController implements SwarmSource {
 				this.endIfBudgetHeld();
 				return;
 			}
-			const id = this.queue.shift()!;
+			this.pruneScheduled();
+			if (!this.queue.length) return;
+			const id = this.chooseScheduledWake(this.queue);
+			const index = this.queue.indexOf(id);
+			this.queue.splice(index, 1);
+			this.bypasses.delete(id);
+			this.scheduleOnly.delete(id);
+			const admitted = () => {
+				if (!this.dependencies) return;
+				for (const skipped of this.queue.slice(0, index))
+					this.bypasses.set(skipped, (this.bypasses.get(skipped) ?? 0) + 1);
+			};
 			if (id === "coordinator") {
 				this.coordinatorQueued = false;
 				if (!this.board.unreadFor("coordinator").length) continue;
 				// Reserve the slot now; the session reports the turn's end with setCoordinatorBusy(false).
+				admitted();
 				this.coordinatorBusy = true;
 				this.deliverToCoordinator(true);
 				continue;
@@ -2211,6 +2466,7 @@ export class SwarmController implements SwarmSource {
 			m.queued = false;
 			if (!m.child || m.child.exited || m.stopping) continue;
 			if (this.isLane(m) && !this.review?.assigned(id)) continue;
+			admitted();
 			void this.startTurn(m);
 		}
 	}
@@ -2268,12 +2524,35 @@ export class SwarmController implements SwarmSource {
 		const rows = this.tasks
 			.list(m.plan.id, { op: "list_tasks", owner: "mine" }, this.taskFacts())
 			.rows.filter((r) => r.state !== "done");
+		if (this.dependencies) {
+			const rank = (id: string) => {
+				const i = this.ready.findIndex((t) => t.id === id);
+				return i < 0 ? Infinity : i;
+			};
+			rows.sort((a, b) => rank(a.id) - rank(b.id) || taskOrder(a, b));
+		}
 		const labels = rows
 			.slice(0, 8)
 			.map(
 				(r) =>
 					`${r.id} v${r.version} ${r.state}${r.blocker && m.plan.role !== "reviewer" ? `: ${r.blocker.slice(0, 100)}` : ""}${r.waitingOn.length ? ` blocked by ${r.waitingOn.map((d) => d.id).join(",")}` : ""}`,
 			);
+		if (this.dependencies && m.plan.role !== "reviewer") {
+			const all = this.tasks.snapshot(this.taskFacts()).rows;
+			for (const row of rows) {
+				for (const e of row.softDependsOn ?? []) {
+					const producer = all.find((t) => t.id === e.id);
+					labels.push(
+						`${row.id} · approved mock from ${e.id}: ${e.contract} · ${e.checkIds.join(", ")} · ${producer?.submission?.note ?? "waiting for real input"}`,
+					);
+				}
+				for (const id of this.contractIds) {
+					const current = this.contractFeed?.activeContract(id);
+					if (current?.taskIds.includes(row.id))
+						labels.push(`${id} r${current.revision} · producer ${current.taskIds[0]}`);
+				}
+			}
+		}
 		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}Use list_tasks for full details; do not reclaim owned work.`;
 	}
 
@@ -2420,7 +2699,8 @@ export class SwarmController implements SwarmSource {
 			const latest = pinned || m.bound ? undefined : await this.followTeam(m);
 			guard();
 			m.admitted = turn;
-			const r = await m.child!.prompt(this.wakeMessage(m, latest) + (note ? `\n\n${note}` : ""), false);
+			const prompt = [this.wakeMessage(m, latest), note, this.scheduledPrompt(m)].filter(Boolean).join("\n\n");
+			const r = await m.child!.prompt(prompt, false);
 			if (current() && r.disposition === "handled") m.turnActive = false;
 		} catch (err) {
 			if (!current()) return;
@@ -2523,6 +2803,8 @@ export class SwarmController implements SwarmSource {
 		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
 		if (m.bound && this.review?.assigned(m.plan.id) !== m.bound) this.wake(m.plan.id);
 		else if (!m.stopping && progressed && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
+		if (this.scheduleFailed && this.live()) this.reconcileSchedule();
+		if (this.dependencies && this.hasScheduledWork(m.plan.id)) this.wake(m.plan.id, "schedule");
 		this.pump();
 		if (this.wakeWhenIdle && !this.ended && [...this.members.values()].every((x) => !x.turnActive && !x.queued)) {
 			this.wakeWhenIdle = false;
@@ -2697,6 +2979,9 @@ export class SwarmController implements SwarmSource {
 		m.capability = undefined;
 		m.queued = false;
 		this.queue = this.queue.filter((q) => q !== m.plan.id);
+		this.scheduleOnly.delete(m.plan.id);
+		this.bypasses.delete(m.plan.id);
+		this.briefed.delete(m.plan.id);
 	}
 
 	private async changeMember(id: string, action: (m: Member) => Promise<string>): Promise<string> {
@@ -2712,6 +2997,7 @@ export class SwarmController implements SwarmSource {
 			return await m.changing;
 		} finally {
 			m.changing = undefined;
+			this.reconcileSchedule();
 		}
 	}
 
@@ -2740,6 +3026,7 @@ export class SwarmController implements SwarmSource {
 			this.board.cursors.set(id, 0);
 			this.clearStall();
 			this.notice(`replaced @${id} with a fresh session`);
+			this.reconcileSchedule();
 			this.wake(id);
 			return `Replaced @${id}; it will re-read its brief and the board`;
 		});
@@ -2807,7 +3094,18 @@ export class SwarmController implements SwarmSource {
 		if (v.busy) gaps.push({ source: "readiness", id: "check", reason: "Executor still working", who: [] });
 		if (this.nominating)
 			gaps.push({ source: "readiness", id: "nomination", reason: "Candidate capture still working", who: [] });
-		if (this.acceptance) this.observed = candidate?.revision;
+		if (this.acceptance || this.dependencies) this.observed = candidate?.revision;
+		if (this.dependencies) {
+			this.completeDelivery = candidate?.gaps.length ? undefined : candidate?.revision;
+			this.reconcileSchedule();
+			if (this.scheduleFailed)
+				gaps.push({
+					source: "readiness",
+					id: "scheduling",
+					reason: "Task projection unavailable",
+					who: ["coordinator"],
+				});
+		}
 		if (!final) {
 			this.reconcileReview();
 			if (this.live() && this.tasks) this.syncTasks(this.taskFacts(candidate?.revision, candidate?.gaps[0]?.reason));
@@ -3012,6 +3310,8 @@ export class SwarmController implements SwarmSource {
 		clearInterval(this.monitorTimer);
 		const atStop = this.verification && !this.accepted ? this.assessment(0) : undefined;
 		this.queue = [];
+		this.bypasses.clear();
+		this.scheduleOnly.clear();
 		const ms = [...this.members.values()];
 		for (const m of ms) this.revoke(m);
 		// A finish lets members' turns in progress end first (a commit half done is not cut off), for a

@@ -2,6 +2,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
+import type { SwarmPlan } from "./types.ts";
+
 const strict = { additionalProperties: false };
 const id = Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" });
 const member = Type.String({ minLength: 1, maxLength: 32 });
@@ -66,6 +68,11 @@ export function isTaskOperation(req: unknown): req is TaskOperation {
 
 export const taskGuide =
 	"Use list_tasks (owner: mine) for current assignments and versions. Claim before starting; use update_task to start, block or resume. complete_task submits for review, not proof or run completion. Mention downstream owners yourself; dependencies never wake them. Do not poll.";
+export function taskGuideFor(plan: SwarmPlan): string {
+	return plan.scheduling
+		? "Scheduled tasks take precedence over generic board instructions. Use list_tasks for current versions. Claim todo with claim_task before update_task start. Wait for hard dependencies. Use only approved soft mocks until real inputs arrive. Cite landed full commit IDs or your own output paths in complete_task. Handoffs wake owners automatically. Verification requires fresh real checks and judgment. If blocked, request help or park with swarm_wait. Do not poll."
+		: taskGuide;
+}
 const descriptions: Record<TaskTool, string> = {
 	list_tasks:
 		"Read current tasks, versions, dependencies, blockers and result references without reading the board. Filter owner by member ID or mine.",

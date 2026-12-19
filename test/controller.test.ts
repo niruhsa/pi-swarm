@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { BoardClient } from "../src/board/socket.ts";
-import type { CandidateProvider } from "../src/controller/candidate.ts";
+import { CandidateProvider } from "../src/controller/candidate.ts";
 import {
 	COORDINATOR_POSTS_PER_TURN,
 	type FinishRefusal,
@@ -24,7 +24,10 @@ import {
 	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
+import { Scope } from "../src/controller/executor.ts";
 import * as folders from "../src/controller/folders.ts";
+import { taskContributions, validateTaskInputs } from "../src/controller/task-delivery.ts";
+import type { Verification } from "../src/controller/verification.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -860,6 +863,291 @@ describe("SwarmController with real Pi children", () => {
 		expect(results.checkout?.changes).toEqual(["changed again (it was already uncommitted): staged.txt"]);
 	}, 90_000);
 
+	describe("scheduled dispatch", () => {
+		afterEach(() => {
+			hook = undefined;
+			vi.restoreAllMocks();
+		});
+		function scheduled(owners: string[], deps: number[][] = []): SwarmPlan {
+			const p = plan();
+			p.scheduling = true;
+			p.noGit = true;
+			p.members = p.members.filter((m) => m.role !== "worker");
+			p.members.find((m) => m.role === "verifier")!.workspace = { kind: "folder" };
+			for (const id of [...new Set(owners)].reverse())
+				if (!p.members.some((m) => m.id === id))
+					p.members.push({ id, role: "worker", brief: `Build ${id} with @verifier`, workspace: { kind: "folder" } });
+			p.tasks = owners.map((owner, i) => ({
+				id: `T-${i + 1}`,
+				description: owner,
+				owner,
+				dependsOn: deps[i]?.map((j) => `T-${j}`),
+			}));
+			return p;
+		}
+		const root = () => mkdtempSync(join(tmpdir(), "scheduler-"));
+		const starts = () => {
+			const from = stub.requests.length;
+			return () =>
+				stub.requests
+					.slice(from)
+					.filter((r) => !r.step)
+					.map((r) => r.member);
+		};
+		const actions = (id: string, contributions?: string[]) => [
+			{ tool: "claim_task", args: { id, expectedVersion: 1 } },
+			{ tool: "update_task", args: { id, action: "start", expectedVersion: 2 } },
+			{ tool: "complete_task", args: { id, note: "ready", expectedVersion: 3, contributions } },
+		];
+		it("scheduled release mid-turn survives parking without a read and a replacement", async () => {
+			const p = scheduled(["api", "web", "web", "verifier"], [[], [], [1], [3]]);
+			const c = controller(root(), { maxActiveTurns: 3 }, [], undefined, undefined, { plan: p });
+			let release!: () => void;
+			const barrier = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const seen = starts();
+			hook = (r) =>
+				r.member === "api"
+					? { ...(actions("T-1")[r.step] ?? { tool: "swarm_wait" }), waitFor: barrier }
+					: { tool: "swarm_wait", delayMs: r.member === "web" && !r.turn ? 500 : 0 };
+			try {
+				await c.start();
+				await until(() => seen().includes("web"));
+				release();
+				await until(() => seen().filter((x) => x === "web").length === 2 && parked(c, "web"));
+				expect(stub.requests.at(-1)?.lastUser).toContain("T-3");
+				await c.stopMember("web");
+				expect(c.snapshot().tasks?.rows[1]?.ownerAvailable).toBe(false);
+				await c.replace("web");
+				await until(() => seen().filter((x) => x === "web").length === 3 && parked(c, "web"));
+				expect(seen().filter((x) => x === "web")).toHaveLength(3);
+			} finally {
+				release();
+			}
+		}, 60000);
+		it("scheduled withdrawal prunes a queued release and failed saves never dispatch", async () => {
+			const p = scheduled(["coordinator", "web", "verifier"], [[], [1], [2]]);
+			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
+			hook = () => ({ tool: "swarm_wait" });
+			const seen = starts();
+			c.setCoordinatorBusy(true);
+			await c.start();
+			const id = "T-1";
+			await c.task({ op: "claim_task", id, expectedVersion: 1 });
+			await c.task({ op: "update_task", id, action: "start", expectedVersion: 2 });
+			const req = { op: "complete_task", id, note: "design", expectedVersion: 3 } as const;
+			const file = join(c.runDir, "tasks.json");
+			renameSync(file, `${file}.save`);
+			mkdirSync(file);
+			await expect(c.task(req)).rejects.toThrow();
+			expect(c.snapshot().tasks?.rows[1]?.waitingOn).toHaveLength(1);
+			rmSync(file, { recursive: true });
+			renameSync(`${file}.save`, file);
+			vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+				throw new Error("offline");
+			});
+			expect((await c.task(req)).data).toMatchObject({ warning: expect.stringMatching(/notification failed/) });
+			expect(c.snapshot().tasks?.rows[1]?.waitingOn).toEqual([]);
+			await c.task({ op: "update_task", id, action: "reopen", expectedVersion: 4, note: "revise" });
+			c.setCoordinatorBusy(false);
+			await sleep(350);
+			expect(seen()).toEqual([]);
+		}, 60000);
+		it("scheduled folder and Git rechecks use local inputs and invalidate one live attempt per feed event", async () => {
+			const p = scheduled(["api", "web", "verifier"], [[], [1], [2]]);
+			const edge = { id: "T-1", contract: "sum returns five", checkIds: ["probe"] };
+			p.tasks = p.tasks!.map((t) => (t.id === "T-3" ? { ...t, softDependsOn: [edge] } : t));
+			p.checks = [
+				{
+					id: "probe",
+					required: true,
+					result: "exit-code",
+					argv: ["node", "-e", "setTimeout(()=>{},500)"],
+					cwd: ".",
+					timeoutMs: 10000,
+				},
+			];
+			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
+			const seen = starts();
+			const internal = c as unknown as { provider: CandidateProvider; verification: Verification };
+			let release!: () => void;
+			const barrier = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const from = stub.requests.length;
+			hook = (r) => {
+				if (r.member === "verifier") {
+					if (!r.step) return { tool: "run_verification_check", args: { checkId: "probe" } };
+					if (r.turn === 1 && r.step === 1) {
+						const receipt = JSON.parse(String(r.messages.at(-1)?.content));
+						return {
+							tool: "submit_verification",
+							args: {
+								revision: receipt.revision.token,
+								attemptIds: [receipt.attemptId],
+								verdict: "sufficient",
+								note: "sum matched",
+							},
+						};
+					}
+					return { tool: "swarm_wait" };
+				}
+				if (r.member === "api") {
+					if (!r.step) writeFileSync(join(c.runDir, "folders", "api", "a"), "api");
+					return actions("T-1", ["a"])[r.step] ?? { tool: "swarm_wait" };
+				}
+				if (!r.step) return { tool: "list_tasks", waitFor: barrier };
+				if (r.step === 1) writeFileSync(join(c.runDir, "folders", "web", "b"), "tests");
+				return actions("T-2", ["b"])[r.step - 1] ?? { tool: "swarm_wait" };
+			};
+			try {
+				await c.start();
+				await until(() => seen().includes("web"));
+				expect(c.snapshot().tasks?.rows[0]?.submission?.contributions?.[0]?.status).toBe("draft");
+				await expect(internal.provider.ready()).rejects.toThrow(/empty/);
+				release();
+				const v = internal.verification;
+				await until(() => v.latest("probe")?.stage === "check");
+				const feed = {
+					contractChangesSince: (seq: number) =>
+						seq ? [] : [{ sequence: 1, revision: 2, contractId: "K-1", affectedTaskIds: ["T-1", "T-3"] }],
+					activeContract: () => ({ revision: 2, taskIds: ["T-1", "T-3"] }),
+				};
+				const version = v.version;
+				c.onContractCommit(feed);
+				c.onContractCommit(feed);
+				expect(v.version).toBe(version + 1);
+				await until(() => v.get("E-2")?.eligible === true && parked(c, "verifier"));
+				expect(v.get("E-1")).toMatchObject({ status: "passed", eligible: false, stale: true });
+				expect(seen()).toEqual(["api", "web", "verifier", "verifier"]);
+				const prompts = stub.requests.slice(from).filter((r) => r.member === "verifier" && !r.step);
+				expect(prompts[0]?.lastUser).toMatch(/T-1.*sum returns five.*ready/);
+				expect(prompts[1]?.lastUser).toContain("K-1 r2");
+				const result = await c.stop();
+				expect(result.verification?.judgment?.current).toBe(true);
+				expect(result.completion?.gaps.filter((g) => g.source === "verification")).toEqual([]);
+			} finally {
+				release();
+			}
+		}, 60000);
+		it("scheduled diamond wakes the right workers once", async () => {
+			const p = scheduled(["api", "web", "cli", "verifier"], [[], [1], [1], [2, 3]]);
+			const c = controller(root(), { maxActiveTurns: 1, board: { wake: ["channel"] } }, [], undefined, undefined, {
+				plan: p,
+			});
+			const seen = starts();
+			let release!: () => void;
+			const barrier = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			hook = (r) => {
+				const id = p.tasks!.find((t) => t.owner === r.member)!.id;
+				return {
+					...(actions(id)[r.step] ?? { tool: "swarm_wait" }),
+					waitFor: r.member === "api" && !r.step ? barrier : undefined,
+				};
+			};
+			try {
+				await c.start();
+				await until(() => seen().length > 0);
+				expect(seen()).toEqual(["api"]);
+				release();
+				await until(() => parked(c, "verifier"));
+				expect(seen()).toEqual(["api", "web", "cli", "verifier"]);
+				c.setCoordinatorBusy(true);
+				const rows = c.snapshot().tasks;
+				for (let i = 0; i < 3; i++) {
+					await c.task({ op: "list_tasks" });
+					expect(c.snapshot().tasks).toEqual(rows);
+				}
+				expect(seen()).toEqual(["api", "web", "cli", "verifier"]);
+			} finally {
+				release();
+			}
+		}, 60000);
+		it("scheduled priority applies to real admissions", async () => {
+			const p = scheduled(
+				["unrelated", "a", "b", "c", "verifier", "verifier", "verifier"],
+				[[], [], [], [], [2], [3], [4]],
+			);
+			let spend = 0;
+			const c = controller(
+				root(),
+				{ maxActiveTurns: 1, budgetUsd: 1 },
+				[],
+				undefined,
+				() => ({ ...ZERO_USAGE, costUsd: spend }),
+				{ plan: p },
+			);
+			const seen = starts();
+			hook = () => {
+				if (seen().length === 3) spend = 2;
+				return { tool: "swarm_wait" };
+			};
+			c.setCoordinatorBusy(true);
+			await c.start();
+			const scheduler = c as unknown as {
+				queue: string[];
+				chooseScheduledWake(ids: string[]): string;
+				bypasses: Map<string, number>;
+			};
+			const queued = scheduler.queue.slice();
+			expect(scheduler.chooseScheduledWake(["unrelated", "b"])).toBe("b");
+			expect(scheduler.queue).toEqual(queued);
+			expect(scheduler.bypasses.size).toBe(0);
+			c.setCoordinatorBusy(false);
+			await until(() => seen().length === 3);
+			expect(seen()).toEqual(["a", "b", "unrelated"]);
+			c.runMonitor();
+			await c.stop();
+			expect(seen()).toHaveLength(3);
+		}, 60000);
+		it("scheduled release survives parking and handoff", async () => {
+			const p = scheduled(["old", "new", "new", "verifier"], [[], [1], [], [2]]);
+			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
+			const seen = starts();
+			const held = new Set<string>();
+			const host: SwarmController & { holdTaskForCorrection?(id: string): boolean } = c;
+			host.holdTaskForCorrection = (id) => held.has(id);
+			hook = () => ({ tool: "swarm_wait" });
+			try {
+				c.setCoordinatorBusy(true);
+				await c.start();
+				held.add("T-1");
+				await c.task({ op: "handoff_task", id: "T-1", expectedVersion: 1, to: "new", note: "take over" });
+				c.setCoordinatorBusy(false);
+				await until(() => parked(c, "new"));
+				expect(seen()).toEqual(["new"]);
+				expect(stub.requests.at(-1)?.lastUser).toMatch(/T-3/);
+				c.post({ text: "@old can you advise?" });
+				await until(() => parked(c, "old"));
+				expect(seen()).toEqual(["new", "old"]);
+			} finally {
+				delete host.holdTaskForCorrection;
+			}
+		}, 60000);
+		it("scheduled holds are rechecked before admission without suppressing ordinary mentions", async () => {
+			const p = scheduled(["api", "web", "verifier"], [[], [1], [2]]);
+			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
+			const seen = starts();
+			const host: SwarmController & { holdTaskForCorrection?(id: string): boolean } = c;
+			hook = (r) => (r.member === "web" ? (actions("T-2")[r.step] ?? { tool: "swarm_wait" }) : { tool: "swarm_wait" });
+			try {
+				c.setCoordinatorBusy(true);
+				await c.start();
+				host.holdTaskForCorrection = (id) => id === "T-1";
+				c.post({ text: "@web question" });
+				c.setCoordinatorBusy(false);
+				await until(() => parked(c, "web"));
+				expect(seen()).toEqual(["web"]);
+				expect(c.snapshot().tasks?.rows[1]?.state).toBe("claimed");
+				expect(JSON.stringify(stub.requests.at(-1)?.messages)).toContain("Blocked by T-1");
+			} finally {
+				delete host.holdTaskForCorrection;
+			}
+		}, 60000);
+	});
 	it("a coordinator already mid-turn holds its slot before members start", async () => {
 		const cwd = repo();
 		const c = controller(cwd, { maxActiveTurns: 1 });
@@ -1761,6 +2049,64 @@ describe("SwarmController with real Pi children", () => {
 			return p;
 		}
 
+		it("scheduled Git inputs reject drafts and keep review discussion behind nomination and diff page zero", async () => {
+			const cwd = repo(),
+				p = reviewed();
+			p.scheduling = true;
+			p.tasks = [
+				{ id: "T-1", owner: "worker-1", description: "build", criteria: ["AC-1"] },
+				{
+					id: "T-2",
+					owner: "verifier",
+					description: "check",
+					softDependsOn: [{ id: "T-1", contract: "private mock", checkIds: ["probe"] }],
+				},
+			];
+			const c = controller(cwd, { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
+			const from = stub.requests.length;
+			let sha = "",
+				draft = "",
+				base = "";
+			hook = (r) => {
+				if (r.member === "worker-1") {
+					if (!r.step) {
+						base = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
+						draft = landFile(cwd, `swarm/${c.runId}/worker-1`, "other", "draft");
+						sha = landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
+						return { tool: "claim_task", args: { id: "T-1", expectedVersion: 1 } };
+					}
+					if (r.step === 1) return { tool: "update_task", args: { id: "T-1", expectedVersion: 2, action: "start" } };
+					if (r.step <= 4)
+						return {
+							tool: "complete_task",
+							args: {
+								id: "T-1",
+								expectedVersion: 3,
+								contributions: [[base, draft, sha][r.step - 2]],
+								note: "private note",
+							},
+						};
+				}
+				if (r.member === "inspect") {
+					if (!r.step) return { tool: "list_tasks" };
+					if (r.step === 1) return { tool: "read_review_candidate", args: reviewIds(r.lastUser) };
+				}
+				if (r.member === "verifier" && !r.step) return runCheck;
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => parked(c, "worker-1"));
+			expect(c.snapshot().tasks?.rows[0]?.submission?.contributions).toEqual([{ value: sha, status: "delivered" }]);
+			expect(stub.requests.slice(from).every((r) => r.member === "worker-1")).toBe(true);
+			expect(c.board.entries.some((e) => e.to.includes("coordinator") && e.text.includes("Nominate"))).toBe(true);
+			await c.reviewCandidate();
+			await until(() => parked(c, "inspect") && parked(c, "verifier"));
+			const requests = stub.requests.slice(from).filter((r) => r.member === "inspect");
+			expect(requests[0]?.lastUser).not.toMatch(/private note|private mock/);
+			expect(JSON.stringify(requests[1]?.messages.at(-1))).toMatch(/diff page 0/);
+			expect(stub.requests.slice(from).filter((r) => r.member === "verifier" && !r.step)).toHaveLength(1);
+			expect((await c.stop()).verification?.checks[0]?.latest?.eligible).toBe(true);
+		}, 60000);
 		it.each([1, 2])(
 			"binds both lanes before first RPC, honoring %i available turns and repeated nomination",
 			async (maxActiveTurns) => {
@@ -3874,4 +4220,29 @@ describe("SwarmController with real Pi children", () => {
 			await c.stop();
 		}
 	}, 90_000);
+});
+
+it("scheduled folder references reject foreign paths, conflicts and replaced bytes", async () => {
+	const root = mkdtempSync(join(tmpdir(), "schedule-input-"));
+	const provider = new CandidateProvider({ folders: root, workers: ["api", "web"] }, root);
+	const scope = new Scope(10000);
+	try {
+		for (const owner of ["api", "web"]) mkdirSync(join(root, owner));
+		writeFileSync(join(root, "api", "data"), "a");
+		const first = await provider.observe();
+		const refs = first.files;
+		await expect(taskContributions(provider, first, "web", ["data"], root, () => {})).rejects.toThrow(/manifest/);
+		writeFileSync(join(root, "web", "data"), "b");
+		await expect(validateTaskInputs(provider, await provider.observe(), refs, root, scope)).rejects.toThrow(
+			/conflicting/,
+		);
+		rmSync(join(root, "web", "data"));
+		writeFileSync(join(root, "api", "data"), "c");
+		await expect(validateTaskInputs(provider, await provider.observe(), refs, root, scope)).rejects.toThrow(
+			/fresh handoff/,
+		);
+	} finally {
+		scope.close();
+		rmSync(root, { recursive: true, force: true });
+	}
 });

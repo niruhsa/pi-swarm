@@ -28,7 +28,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import { registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
+import { registerTaskTools, taskGuideFor, taskTools } from "./task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -792,7 +792,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const rule = swarm.finishRule?.() ?? "Call swarm_finish once @verifier has signed off.";
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
-				...(plan.tasks ? [taskGuide] : []),
+				...(plan.tasks ? [taskGuideFor(plan)] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				...(plan.members.some((m) => m.role === "reviewer")
 					? [

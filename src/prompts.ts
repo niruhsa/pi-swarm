@@ -48,6 +48,8 @@ export const PLACEHOLDERS = [
 	"others",
 	"goal",
 	"brief",
+	"work_start",
+	"wake_start",
 	"workspace",
 	"branch",
 	"own_branch",
