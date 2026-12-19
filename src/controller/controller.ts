@@ -7,7 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
-import { preflight } from "../plan.ts";
+import { hasFileAccess, preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
@@ -1074,6 +1074,7 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_MEMBER: m.plan.id,
 				PI_SWARM_CAPABILITY: m.capability,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
+				PI_SWARM_FILE_ACCESS: hasFileAccess(plan) && m.plan.role === "worker" ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
 					this.verification && m.plan.role === "verifier" ? (this.acceptance ? "criteria" : "standalone") : undefined,
 				PI_SWARM_ACCEPTANCE: this.acceptance && m.plan.role !== "reviewer" ? "1" : undefined,
@@ -1479,6 +1480,17 @@ export class SwarmController implements SwarmSource {
 		const tasks = this.tasks;
 		if (!tasks) throw new Error("Task tracking not enabled");
 		guard();
+		if (req.op === "reserve_file" || req.op === "grant_file") {
+			if (!hasFileAccess(this.plan) || (actor !== "coordinator" && this.members.get(actor)?.plan.role !== "worker"))
+				throw new Error("File operations require an opted-in worker or coordinator");
+			tasks.sync(this.taskFacts());
+			const result = tasks.changeAccess(actor, req);
+			const to = [...new Set(result.rows.flatMap((r) => (r.owner && r.owner !== actor ? [r.owner] : [])))];
+			const subject = result.rows.map((r) => `${r.id} v${r.version}`).join(", ");
+			const warning = this.notice(`${subject} by @${actor} · ${result.rows[0]!.history.at(-1)!.note}`, to, subject);
+			this.emit();
+			return { data: { ...result, warning } };
+		}
 		if (req.op === "list_tasks") {
 			const { revision, unavailable } = await this.observeTasks(actor, guard, false);
 			guard();
@@ -2266,16 +2278,19 @@ export class SwarmController implements SwarmSource {
 
 	private taskBrief(m: Member) {
 		if (!this.tasks) return "";
-		const rows = this.tasks
-			.list(m.plan.id, { op: "list_tasks", owner: "mine" }, this.taskFacts())
-			.rows.filter((r) => r.state !== "done");
+		const mine = this.tasks.list(m.plan.id, { op: "list_tasks", owner: "mine" }, this.taskFacts());
+		const interests = mine.holdings
+			?.slice(0, 16)
+			.map((h) => `${h.taskId} ${h.status} ${h.mode} ${JSON.stringify(h.path)}`)
+			.join(", ");
+		const rows = mine.rows.filter((r) => r.state !== "done");
 		const labels = rows
 			.slice(0, 8)
 			.map(
 				(r) =>
 					`${r.id} v${r.version} ${r.state}${r.blocker && m.plan.role !== "reviewer" ? `: ${r.blocker.slice(0, 100)}` : ""}${r.waitingOn.length ? ` blocked by ${r.waitingOn.map((d) => d.id).join(",")}` : ""}`,
 			);
-		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}Use list_tasks for full details; do not reclaim owned work.`;
+		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}${interests ? `File access: ${interests}. ` : ""}Use list_tasks for full details; do not reclaim owned work.`;
 	}
 
 	private wakeMessage(m: Member, latest?: Followed): string {

@@ -1463,6 +1463,72 @@ describe("SwarmController with real Pi children", () => {
 			note: "parser in src; finish tests with @verifier",
 		} as const;
 		const snapshot = (c: SwarmController) => JSON.parse(readFileSync(join(c.runDir, "tasks.json"), "utf8"));
+		it("reserves only for opted-in workers and rejects forged IPC", async () => {
+			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, {
+				plan: { ...plan(), tasks: [{ ...tasks[0]!, fileAccess: [{ path: "a", mode: "shared" }] }] },
+			});
+			let release!: () => void;
+			const waiting = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const waitingMembers = new Set<string>();
+			hook = (r) => {
+				if (!r.step) {
+					waitingMembers.add(r.member);
+					return { tool: "read_board", waitFor: waiting };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => waitingMembers.size === 2);
+			const state = c as unknown as { server: { path: string }; members: Map<string, { capability: string }> };
+			const client = (id: string) => new BoardClient(state.server.path, id, state.members.get(id)!.capability);
+			const worker = client("worker-1"),
+				verifier = client("verifier");
+			try {
+				await worker.request({ op: "claim_task", id: "T-1", expectedVersion: 1 });
+				const req = {
+					op: "reserve_file",
+					id: "T-1",
+					expectedVersion: 2,
+					path: "b",
+					minutes: 1,
+					note: "update",
+				} as const;
+				await expect(verifier.request(req)).rejects.toThrow(/worker/);
+				await expect(worker.request({ ...req, actor: "worker-1" } as typeof req)).rejects.toThrow(/Invalid/);
+				const before = c.board.entries.length;
+				for (const id of ["verifier", "worker-1"]) {
+					const offered = stub.requests.findLast((r) => r.member === id)!.tools.map((t) => t.name);
+					for (const tool of ["reserve_file", "grant_file"]) expect(offered.includes(tool)).toBe(id === "worker-1");
+				}
+				const file = join(c.runDir, "tasks.json");
+				renameSync(c.runDir, `${c.runDir}.old`);
+				try {
+					await expect(worker.request(req)).rejects.toThrow();
+				} finally {
+					renameSync(`${c.runDir}.old`, c.runDir);
+				}
+				expect(JSON.parse(readFileSync(file, "utf8")).serial).toBe(1);
+				expect(c.board.entries).toHaveLength(before);
+				await expect(worker.request(req)).resolves.toMatchObject({ data: { rows: [{ version: 3 }] } });
+				expect(c.board.entries).toHaveLength(before + 1);
+				expect(snapshot(c).serial).toBe(2);
+				vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+					throw new Error("no notice");
+				});
+				const cancel = { ...req, minutes: 0, expectedVersion: 3 };
+				await expect(worker.request(cancel)).resolves.toMatchObject({
+					data: { warning: expect.stringContaining("notification failed") },
+				});
+				await expect(worker.request(cancel)).rejects.toThrow();
+				expect(snapshot(c).serial).toBe(3);
+			} finally {
+				release();
+				worker.close();
+				verifier.close();
+			}
+		}, 60000);
 		it("two real child claims compete once; reads leave board cursors untouched and result posts cannot change rows", async () => {
 			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, { plan: { ...plan(), tasks } });
 			let release!: () => void;
@@ -1509,7 +1575,12 @@ describe("SwarmController with real Pi children", () => {
 					[],
 					undefined,
 					undefined,
-					{ plan: { ...(folder ? folderPlan() : plan()), tasks } },
+					{
+						plan: {
+							...(folder ? folderPlan() : plan()),
+							tasks: [{ ...tasks[0]!, fileAccess: [{ path: "partial.txt", mode: "exclusive" }] }],
+						},
+					},
 				);
 				hook = (r) => (!r.step ? { tool: "read_board" } : { tool: "swarm_wait" });
 				await c.start();
@@ -1533,6 +1604,7 @@ describe("SwarmController with real Pi children", () => {
 				c.setCoordinatorBusy(false);
 				await until(() => parked(c, "worker-1") && c.idle());
 				expect(stub.requests.findLast((r) => r.member === "worker-1")?.lastUser).toContain("T-1 v2 claimed");
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.lastUser).toContain("partial.txt");
 				try {
 					await expect(
 						client.request({ op: "update_task", action: "start", id: "T-1", expectedVersion: 2 }),

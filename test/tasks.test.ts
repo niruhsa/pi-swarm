@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { type TaskFacts, TaskRegistry } from "../src/controller/tasks.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan, hasFileAccess, type PlanInput, preflight, savedPlanInput } from "../src/plan.ts";
-import type { TaskOperation, TaskState } from "../src/task-tools.ts";
+import { isTaskOperation, type TaskOperation, type TaskState } from "../src/task-tools.ts";
 import type { TaskDefinition } from "../src/types.ts";
 
 import { taskLines } from "../src/ui/plan.ts";
@@ -108,6 +108,16 @@ describe("approved task definitions", () => {
 });
 
 describe("task transitions", () => {
+	it("rejects disabled operations and malformed file requests", () => {
+		const { r } = registry();
+		const req = { op: "reserve_file", id: "T-1", expectedVersion: 2, path: "a", minutes: 1, note: "update" } as const;
+		expect(isTaskOperation(req)).toBe(true);
+		expect(isTaskOperation({ ...req, minutes: 0.5 })).toBe(false);
+		expect(isTaskOperation({ ...req, owner: "dev" })).toBe(false);
+		r.mutate("dev", { op: "claim_task", id: "T-1", expectedVersion: 1 });
+		expect(() => r.changeAccess("dev", req)).toThrow(/disabled/);
+	});
+
 	it("reserves without claiming, serializes claims, rejects wrong actor and stale or repeated actions", async () => {
 		const { r, read, list } = registry();
 		const claim = { op: "claim_task", id: task.id, expectedVersion: 1 } as const;

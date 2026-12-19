@@ -107,7 +107,8 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
 	delete process.env.PI_SWARM_CAPABILITY;
 	pi.on("session_shutdown", () => board.close());
-	if (process.env.PI_SWARM_TASKS === "1") registerTaskTools(pi, false, (req) => board.request<TaskReply>(req));
+	if (process.env.PI_SWARM_TASKS === "1")
+		registerTaskTools(pi, false, (req) => board.request<TaskReply>(req), process.env.PI_SWARM_FILE_ACCESS === "1");
 	const reviewer = process.env.PI_SWARM_REVIEWER === "1";
 	if (reviewer) {
 		pi.registerTool({

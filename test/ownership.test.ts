@@ -52,11 +52,11 @@ function ownershipRegistry() {
 		const before = disk();
 		const memory = list();
 		const serial = r.serial;
-		renameSync(dir, dir + ".old");
+		renameSync(dir, `${dir}.old`);
 		try {
 			expect(fn).toThrow();
 		} finally {
-			renameSync(dir + ".old", dir);
+			renameSync(`${dir}.old`, dir);
 		}
 		expect(disk()).toBe(before);
 		expect(list()).toEqual(memory);
@@ -103,4 +103,95 @@ it("keeps priority on blocked handoff and releases to the next writer on submiss
 	expect(r.holdings().find((h) => h.taskId === id && h.path === path)?.status).toBe("conflict");
 	r.mutate("coordinator", { op: "handoff_task", id, to: "qa", expectedVersion: 7, note });
 	expect(r.holdings().every((h) => h.taskId === "T-2")).toBe(true);
+});
+const grant = {
+	op: "grant_file",
+	id: "T-1",
+	expectedVersion: 2,
+	path,
+	toTask: "T-2",
+	expectedTargetVersion: 2,
+	action: "transfer",
+	note: "CLI takes this edit",
+} as const;
+const reserve = {
+	op: "reserve_file",
+	id: "T-1",
+	expectedVersion: 2,
+	path: "extra",
+	minutes: 1,
+	note: "format",
+} as const;
+it("changes both versions once and keeps permanent assignments across reopen", () => {
+	const { r, claim, list, failSave, stopped } = ownershipRegistry();
+	claim("dev");
+	claim("cli");
+	expect(() => r.changeAccess("cli", grant)).toThrow();
+	expect(() => r.changeAccess("dev", { ...grant, expectedTargetVersion: 1 })).toThrow();
+	stopped.add("cli");
+	expect(() => r.changeAccess("dev", grant)).toThrow();
+	stopped.clear();
+	expect(r.help("cli", { op: "request_help", id: "T-2", to: "dev", reason: "T-1 edit src/p.ts for T-2" }).to).toBe(
+		"dev",
+	);
+	expect(r.serial).toBe(2);
+	failSave(() => r.changeAccess("dev", grant));
+	expect(r.changeAccess("dev", grant).rows.map((t) => t.version)).toEqual([3, 3]);
+	expect(r.serial).toBe(3);
+	expect(list().every((row) => row.history.at(-1)?.note?.includes(path))).toBe(true);
+	expect(() => r.changeAccess("dev", grant)).toThrow();
+	const id = "T-2";
+	r.mutate("cli", { op: "update_task", action: "start", id, expectedVersion: 3 });
+	r.mutate("cli", { op: "complete_task", id, expectedVersion: 4, note: "done" });
+	expect(r.holdings().some((h) => h.path === path)).toBe(false);
+	r.mutate("coordinator", { op: "update_task", id, action: "reopen", note: "edit", expectedVersion: 5 });
+	expect(r.holdings().find((h) => h.path === path)).toMatchObject({ owner: "cli", status: "held" });
+});
+it("recovers from stopped sources and transfers one share", () => {
+	const { r, claim, stopped } = ownershipRegistry();
+	claim("dev");
+	claim("cli");
+	stopped.add("dev");
+	r.changeAccess("coordinator", { ...grant, action: "share" });
+	expect(r.holdings().filter((h) => h.path === path && h.mode === "shared" && h.status === "held")).toHaveLength(2);
+	r.changeAccess("coordinator", { ...grant, expectedVersion: 3, expectedTargetVersion: 3 });
+	expect(
+		r
+			.holdings()
+			.filter((h) => h.path === path)
+			.map((h) => h.owner),
+	).toEqual(["cli"]);
+});
+it("expires without writing and prunes on next save", () => {
+	const { r, claim, time, disk, list, stopped } = ownershipRegistry();
+	claim("dev");
+	claim("cli");
+	for (const minutes of [-1, 0, 1.5, 31]) expect(() => r.changeAccess("dev", { ...reserve, minutes })).toThrow();
+	r.changeAccess("dev", reserve);
+	const before = disk();
+	stopped.add("dev");
+	stopped.clear();
+	time.now += 59999;
+	expect(r.holdings().find((h) => h.path === "extra")).toMatchObject({ expiresAt: 60100, status: "held" });
+	expect(() => r.changeAccess("cli", { ...reserve, id: "T-2" })).toThrow();
+	expect(() => r.changeAccess("dev", { ...grant, path: "extra", expectedVersion: 3 })).toThrow();
+	time.now++;
+	expect(r.holdings().some((h) => h.path === "extra")).toBe(false);
+	expect(list()[0]!.access).toHaveLength(3);
+	expect(disk()).toBe(before);
+	expect(r.serial).toBe(3);
+	r.changeAccess("cli", { ...reserve, id: "T-2" });
+	expect(JSON.parse(disk()).rows[0].access).toHaveLength(3);
+	stopped.add("cli");
+	r.changeAccess("coordinator", { ...reserve, id: "T-2", minutes: 0, expectedVersion: 3 });
+	expect(r.holdings().some((h) => h.path === "extra")).toBe(false);
+});
+it("cancels on request and handoff", () => {
+	const { r, claim } = ownershipRegistry();
+	claim("dev");
+	r.changeAccess("dev", reserve);
+	r.changeAccess("dev", { ...reserve, expectedVersion: 3, minutes: 0 });
+	r.changeAccess("dev", { ...reserve, expectedVersion: 4 });
+	r.mutate("dev", { op: "handoff_task", id: "T-1", expectedVersion: 5, to: "cli", note: "ready" });
+	expect(r.holdings().some((h) => h.path === "extra")).toBe(false);
 });

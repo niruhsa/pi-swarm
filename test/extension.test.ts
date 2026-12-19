@@ -395,6 +395,19 @@ describe("extension wiring", () => {
 		},
 	);
 
+	it("filters file tools on each Start", async () => {
+		const f = fakePi();
+		for (const enabled of [false, true, false]) {
+			const tasks = [
+				{ id: "T-1", description: "build", ...(enabled ? { fileAccess: [{ path: "a", mode: "shared" }] } : {}) },
+			];
+			await f.commands.get("swarm")!.handler("Build gguf-peek", f.ctx);
+			await f.tool("swarm_plan", { ...f.planArgs(), tasks });
+			for (const name of ["grant_file", "reserve_file"]) expect(f.active().includes(name)).toBe(enabled);
+			expect(f.active()).not.toContain("check_files");
+			f.seen.endOnItsOwn?.();
+		}
+	});
 	it("activates task tools only during tracked runs and charges unchanged reads to the shared turn latch", async () => {
 		const f = fakePi();
 		const tools = ["list_tasks", "claim_task", "update_task", "complete_task", "handoff_task", "request_help"];

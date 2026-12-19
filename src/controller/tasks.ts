@@ -2,14 +2,15 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { hasFileAccess, printable } from "../plan.ts";
+import { hasFileAccess, printable, taskPath } from "../plan.ts";
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
 import { type Access, type Holding, holdings, liveAccess } from "./ownership.ts";
 import type { Finding } from "./review.ts";
 
-type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
+export type AccessMutation = Extract<TaskOperation, { op: "reserve_file" | "grant_file" }>;
+type Mutation = Exclude<Extract<TaskOperation, { expectedVersion: number }>, AccessMutation>;
 type Filter = Extract<TaskOperation, { op: "list_tasks" }>;
 export interface Contribution {
 	value: string;
@@ -421,6 +422,74 @@ export class TaskRegistry {
 			key: `${actor}:${row.id}:${row.version}`,
 			text: `${row.id} v${row.version} help: ${reason(req.reason)}`,
 		};
+	}
+	changeAccess(actor: string, req: AccessMutation): { rows: Row[]; holdings: Holding[] } {
+		if (!hasFileAccess(this.plan)) throw new Error("File access disabled");
+		this.eligible(actor);
+		const now = this.clock();
+		const source = this.get(req.id);
+		const coordinator = actor === "coordinator";
+		if (!this.active(source) || (!coordinator && actor !== source.owner) || source.version !== req.expectedVersion)
+			throw new Error("Expected active worker task, current version and owner or coordinator");
+		const path = taskPath(req.path);
+		const note = reason(req.note);
+		const serial = this.serial + 1;
+		const current = holdings(this.state.rows, now).filter((h) => h.path === path && h.status === "held");
+		const updates: Row[] = [];
+		const access = liveAccess(source.access ?? [], now);
+		const entry = access.find((a) => a.path === path);
+		const without = access.filter((a) => a.path !== path);
+		if (req.op === "reserve_file") {
+			const minutes = req.minutes;
+			if (!Number.isInteger(minutes) || minutes < 0 || minutes > 30) throw new Error("Expected 0–30 whole minutes");
+			if (minutes === 0) {
+				if (!entry?.expiresAt || (coordinator && this.available(source.owner!)))
+					throw new Error("Only cancel your live reservation or recover one for an unavailable worker");
+			} else {
+				if (coordinator || entry || current.length || access.length >= 32)
+					throw new Error("Worker must reserve a free new path within the task limit");
+				without.push({ path, mode: "exclusive", expiresAt: now + minutes * 60000, rank: serial });
+			}
+			updates.push(
+				changed(
+					source,
+					{ access: without },
+					actor,
+					`${minutes ? "reserve" : "cancel"} ${JSON.stringify(path)} (${minutes} min) · ${note}`,
+				),
+			);
+		} else {
+			const target = this.get(req.toTask);
+			if (
+				target === source ||
+				!this.active(target) ||
+				!this.available(target.owner!) ||
+				target.version !== req.expectedTargetVersion
+			)
+				throw new Error("Expected a different active task with an available worker and current target version");
+			if (!entry || entry.expiresAt !== undefined || !current.some((h) => h.taskId === source.id))
+				throw new Error("Only a permanent holder can grant access");
+			const other = liveAccess(target.access ?? [], now);
+			const prior = other.find((a) => a.path === path);
+			if (prior?.mode === "read-only" || prior?.expiresAt !== undefined || (!prior && other.length >= 32))
+				throw new Error("Ineligible target path or task limit reached");
+			const share = req.action === "share";
+			if (share) without.push({ ...entry, mode: "shared" });
+			const received = other.filter((a) => a.path !== path);
+			received.push({ path, mode: share ? "shared" : entry.mode, rank: share ? (prior?.rank ?? serial) : entry.rank });
+			const history = (peer: Row) => `${req.action} ${JSON.stringify(path)} with ${peer.id} · ${note}`;
+			updates.push(
+				changed(source, { access: without }, actor, history(target)),
+				changed(target, { access: received }, actor, history(source)),
+			);
+		}
+		const rows = this.state.rows.map((r) => updates.find((u) => u.id === r.id) ?? r);
+		const proposed = holdings(rows, now).filter((h) => h.path === path);
+		const held = (id: string) => proposed.some((h) => h.taskId === id && h.status === "held");
+		if (req.op === "grant_file" && (!held(req.toTask) || held(req.id) !== (req.action === "share")))
+			throw new Error("Conflicting file grant");
+		this.publish({ ...this.state, serial, rows }, now);
+		return structuredClone({ rows: updates.map((u) => this.get(u.id)), holdings: proposed });
 	}
 	mutate(actor: string, req: Mutation, delivery: TaskFacts = {}, contributions?: Contribution[]) {
 		this.eligible(actor);

@@ -18,6 +18,7 @@ import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
 	buildPlan,
+	hasFileAccess,
 	hostedModelFrom,
 	type PlanInput,
 	planningPrompt,
@@ -28,7 +29,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import { registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
+import { enabledTaskTools, registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -777,7 +778,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					...pi.getActiveTools(),
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
-					...(plan.tasks && running() ? taskTools : []),
+					...(plan.tasks && running() ? enabledTaskTools(hasFileAccess(plan)) : []),
 					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);

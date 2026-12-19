@@ -7,6 +7,7 @@ const id = Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" });
 const member = Type.String({ minLength: 1, maxLength: 32 });
 const note = Type.String({ minLength: 1, maxLength: 500, pattern: "\\S" });
 const versioned = { id, expectedVersion: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) };
+const path = Type.String({ minLength: 1, maxLength: 256 });
 const states = [
 	"todo",
 	"claimed",
@@ -24,6 +25,18 @@ export const taskParameters = {
 			id: Type.Optional(id),
 			owner: Type.Optional(member),
 			state: Type.Optional(Type.Union(states.map((s) => Type.Literal(s)))),
+		},
+		strict,
+	),
+	reserve_file: Type.Object({ ...versioned, path, minutes: Type.Integer({ minimum: 0, maximum: 30 }), note }, strict),
+	grant_file: Type.Object(
+		{
+			...versioned,
+			path,
+			toTask: id,
+			expectedTargetVersion: versioned.expectedVersion,
+			action: Type.Union([Type.Literal("transfer"), Type.Literal("share")]),
+			note,
 		},
 		strict,
 	),
@@ -56,6 +69,9 @@ export const taskParameters = {
 };
 export type TaskTool = keyof typeof taskParameters;
 export const taskTools = Object.keys(taskParameters) as TaskTool[];
+export function enabledTaskTools(fileAccess: boolean) {
+	return taskTools.filter((op) => fileAccess || (op !== "reserve_file" && op !== "grant_file"));
+}
 export type TaskOperation = { [K in TaskTool]: { op: K } & Type.Static<(typeof taskParameters)[K]> }[TaskTool];
 export const taskOperation = Type.Unsafe<TaskOperation>(
 	Type.Union(taskTools.map((op) => Type.Object({ op: Type.Literal(op), ...taskParameters[op].properties }, strict))),
@@ -67,6 +83,10 @@ export function isTaskOperation(req: unknown): req is TaskOperation {
 export const taskGuide =
 	"Use list_tasks (owner: mine) for current assignments and versions. Claim before starting; use update_task to start, block or resume. complete_task submits for review, not proof or run completion. Mention downstream owners yourself; dependencies never wake them. Do not poll.";
 const descriptions: Record<TaskTool, string> = {
+	reserve_file:
+		"Reserve a free relative path exclusively on your active task for 1–30 minutes. Zero cancels it. Coordinator can cancel for an unavailable worker.",
+	grant_file:
+		"Transfer or share a permanent file grant between active worker tasks at both current versions. Only the holder or coordinator can grant.",
 	list_tasks:
 		"Read current tasks, versions, dependencies, blockers and result references without reading the board. Filter owner by member ID or mine.",
 	claim_task:
@@ -89,8 +109,9 @@ export function registerTaskTools(
 	pi: ExtensionAPI,
 	coordinator: boolean,
 	execute: (req: TaskOperation) => Promise<TaskReply>,
+	fileAccess = coordinator,
 ) {
-	for (const op of taskTools)
+	for (const op of enabledTaskTools(fileAccess))
 		pi.registerTool({
 			name: op,
 			label: op.replaceAll("_", " "),
