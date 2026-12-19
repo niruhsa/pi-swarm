@@ -71,6 +71,7 @@ export function taskLines(plan: SwarmPlan, width: number): string[] {
 	if (!plan.tasks?.length) return [];
 	return [
 		"Tasks · initial assignments reserve first claim; tracking does not gate finish",
+		"Tasks enable shared knowledge in knowledge.json. Contract changes notify affected owners.",
 		...plan.tasks.flatMap((t) => [
 			`${t.id} · ${t.owner ? `@${t.owner}` : "unassigned"} · ${t.description}`,
 			...(t.dependsOn?.length ? [`Depends on: ${t.dependsOn.join(", ")}`] : []),

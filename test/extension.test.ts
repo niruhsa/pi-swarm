@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { Acceptance, type Amendment } from "../src/controller/acceptance.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, isSleep, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
+import { knowledgeTools, registerKnowledgeTools } from "../src/knowledge-tools.ts";
 import { buildPlan, normalizeChecks, savedPlanInput } from "../src/plan.ts";
 import { FixtureSource } from "../src/source.ts";
 import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
@@ -84,6 +85,7 @@ function fakeFactory(
 				seen.leftMs === undefined
 					? "Call swarm_finish when @verifier has signed off."
 					: `This run has a time budget: about ${seen.leftMs / 60_000} minutes remain.`,
+			knowledgeTool: async (req) => ({ data: { op: req.op, rows: [] } }),
 			task: async (req) => ({ data: { op: req.op, rows: [] } }),
 			stopMember: async (id) => `Stopped @${id}`,
 			post: (d) => {
@@ -395,6 +397,56 @@ describe("extension wiring", () => {
 		},
 	);
 
+	it("enables shared knowledge only during tracked runs and charges unchanged pages to the wait limit", async () => {
+		for (const saved of [false, true]) {
+			const f = fakePi();
+			const input = { ...f.planArgs(), tasks: [{ id: "T-1", description: "build" }] };
+			if (saved) {
+				writeFileSync(
+					join(f.ctx.cwd, "tracked.json"),
+					JSON.stringify({ ...input, knowledge: { records: ["old history"] } }),
+				);
+				await f.commands.get("swarm")!.handler("plan tracked.json", f.ctx);
+			} else {
+				await f.commands.get("swarm")!.handler(input.goal, f.ctx);
+				expect(f.userMessages.join()).toMatch(/shared decisions.*task IDs.*owners/);
+				const result = await f.tool("swarm_plan", input);
+				expect(JSON.stringify(result.content)).toContain("record_decision");
+			}
+			expect(f.seen.opts?.plan).not.toHaveProperty("knowledge");
+			expect(f.active()).toEqual(expect.arrayContaining(knowledgeTools));
+			f.handlers.get("agent_start")?.({}, f.ctx);
+			await f.tool("read_decisions", {});
+			await f.tool("read_decisions", {});
+			await f.tool("read_board", {});
+			expect(await f.tool("read_decisions", {})).toMatchObject({ terminate: true });
+			f.handlers.get("agent_start")?.({}, f.ctx);
+			expect(await f.tool("read_decisions", {})).not.toHaveProperty("terminate");
+			f.seen.endOnItsOwn?.();
+			for (const name of knowledgeTools) expect(f.active()).not.toContain(name);
+			await expect(f.tool("search_knowledge", {})).rejects.toThrow(/No swarm/);
+		}
+		const f = fakePi();
+		await f.commands.get("swarm")!.handler(f.planArgs().goal, f.ctx);
+		await f.swarmPlan();
+		for (const name of knowledgeTools) expect(f.active()).not.toContain(name);
+	});
+	it("filters sequential knowledge tools by member role", () => {
+		for (const role of ["worker", "verifier", "reviewer"] as const) {
+			const f = fakePi();
+			registerKnowledgeTools(f.pi as never, role, async () => ({ data: {} }));
+			const names = knowledgeTools.filter((n) => f.active().includes(n));
+			expect(names.sort()).toEqual(
+				[
+					"read_decisions",
+					"search_knowledge",
+					...(role === "worker" ? ["publish_contract"] : []),
+					...(role !== "reviewer" ? ["share_discovery"] : []),
+				].sort(),
+			);
+			for (const name of names) expect(f.tools.get(name)).toMatchObject({ executionMode: "sequential" });
+		}
+	});
 	it("activates task tools only during tracked runs and charges unchanged reads to the shared turn latch", async () => {
 		const f = fakePi();
 		const tools = ["list_tasks", "claim_task", "update_task", "complete_task", "handoff_task", "request_help"];
@@ -421,6 +473,7 @@ describe("extension wiring", () => {
 			f.answer((choices) => {
 				const card = saved ? f.messages.at(-1)?.content : f.card();
 				expect(card).toContain("T-1 · unassigned · Write decoder");
+				expect(card?.replace(/\s+/g, "")).toContain("knowledge.json.Contractchangesnotifyaffectedowners.");
 				expect(f.seen.opts).toBeUndefined();
 				shown = choices.includes("Inspect tasks");
 				return "Cancel";
@@ -428,7 +481,11 @@ describe("extension wiring", () => {
 			if (saved) {
 				writeFileSync(join(f.ctx.cwd, "tasks.json"), JSON.stringify(input));
 				await f.commands.get("swarm")!.handler("plan tasks.json", f.ctx);
-			} else await f.tool("swarm_plan", input);
+			} else {
+				await f.commands.get("swarm")!.handler(input.goal, f.ctx);
+				await f.tool("swarm_plan", input);
+			}
+			for (const name of knowledgeTools) expect(f.active()).not.toContain(name);
 			expect(shown).toBe(true);
 			expect(f.seen.opts).toBeUndefined();
 			expect(f.active()).not.toContain("claim_task");

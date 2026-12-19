@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
-import { isKnowledgeOperation, type KnowledgeOperation } from "../knowledge-tools.ts";
+import { isKnowledgeOperation, type KnowledgeOperation, knowledgeGuide } from "../knowledge-tools.ts";
 import { formatEntry } from "../member.ts";
 import { preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
@@ -415,7 +415,7 @@ export function memberPrompt(
 ): string {
 	return (
 		memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit)) +
-		(plan.tasks ? `\n\n${taskGuide}` : "")
+		(plan.tasks ? `\n\n${taskGuide}\n${knowledgeGuide(m.role)}` : "")
 	);
 }
 
@@ -1058,7 +1058,7 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) +
 				this.verificationBrief(m) +
-				(this.tasks ? `\n\n${taskGuide}` : ""),
+				(this.tasks ? `\n\n${taskGuide}\n${knowledgeGuide(m.plan.role)}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.role === "reviewer"
 				? ["--no-builtin-tools", "--no-mcp", "--no-context-files"]
@@ -1080,6 +1080,7 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
 				PI_SWARM_CAPABILITY: m.capability,
+				PI_SWARM_KNOWLEDGE_ROLE: this.tasks ? m.plan.role : undefined,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
 					this.verification && m.plan.role === "verifier" ? (this.acceptance ? "criteria" : "standalone") : undefined,

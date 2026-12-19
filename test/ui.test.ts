@@ -6,7 +6,7 @@ import type { HostedModel } from "../src/types.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
-import { planLines, SNAPSHOT_NOTICE, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
+import { planLines, SNAPSHOT_NOTICE, startChoices, taskLines, toggleWorkspaces } from "../src/ui/plan.ts";
 import { statusText, trayLines } from "../src/ui/tray.ts";
 import { TriageView } from "../src/ui/triage.ts";
 
@@ -226,7 +226,12 @@ describe("plan card", () => {
 		const p = toggleWorkspaces({ ...fixturePlan(), tasks });
 		expect(p.tasks).toEqual(tasks);
 		const rows = planLines(plainKit, p, policy, { started: false, expanded: false }, 32);
-		expect(rows.every((l) => visibleWidth(l) <= 32)).toBe(true);
+		for (const lines of [rows, taskLines(p, 32)]) {
+			expect(lines.every((l) => visibleWidth(l) <= 32)).toBe(true);
+			expect(lines.join(" ").replace(/\s+/g, " ")).toContain(
+				"Tasks enable shared knowledge in knowledge.json. Contract changes notify affected owners.",
+			);
+		}
 		for (const label of ["T-10", "@worker-1", "x".repeat(100), "lib/long-file-name.ts", "AC-1", "T-2"])
 			expect(rows.join("")).toContain(label);
 		expect(planLines(plainKit, p, policy, { started: true, expanded: false }, 80)).toHaveLength(1);

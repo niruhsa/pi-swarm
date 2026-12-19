@@ -10,6 +10,7 @@ import { BoardClient, candidateSchema, reportSchema, reviewSchema } from "./boar
 import type { BoardPage } from "./board/store.ts";
 import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
+import { registerKnowledgeTools } from "./knowledge-tools.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
 import { registerTaskTools, type TaskReply } from "./task-tools.ts";
@@ -108,6 +109,9 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	delete process.env.PI_SWARM_CAPABILITY;
 	pi.on("session_shutdown", () => board.close());
 	if (process.env.PI_SWARM_TASKS === "1") registerTaskTools(pi, false, (req) => board.request<TaskReply>(req));
+	const role = process.env.PI_SWARM_KNOWLEDGE_ROLE;
+	if (process.env.PI_SWARM_TASKS === "1" && (role === "worker" || role === "verifier" || role === "reviewer"))
+		registerKnowledgeTools(pi, role, (req) => board.request<TaskReply>(req));
 	const reviewer = process.env.PI_SWARM_REVIEWER === "1";
 	if (reviewer) {
 		pi.registerTool({
