@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
+import { isKnowledgeOperation, type KnowledgeOperation } from "../knowledge-tools.ts";
 import { formatEntry } from "../member.ts";
 import { preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
@@ -62,6 +63,7 @@ import {
 	type Worktree,
 } from "./git.ts";
 import { JudgmentLane } from "./judgment.ts";
+import { KnowledgeRegistry } from "./knowledge.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
@@ -172,6 +174,13 @@ export interface RunResults {
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
 	tasks?: TaskSummary;
+	knowledge?: {
+		schemaVersion: 1;
+		path: "knowledge.json";
+		sequence: number;
+		activeCount: number;
+		notificationFailures: number[];
+	};
 	review?: ReviewSummary;
 	runId: string;
 	swarm: string;
@@ -504,6 +513,8 @@ export class SwarmController implements SwarmSource {
 	private verification?: Verification;
 	private acceptance?: Acceptance;
 	private tasks?: TaskRegistry;
+	private knowledge?: KnowledgeRegistry;
+	private knowledgeNotificationFailures: number[] = [];
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -822,6 +833,7 @@ export class SwarmController implements SwarmSource {
 					)
 				);
 			});
+			this.knowledge = new KnowledgeRegistry(this.runDir, this.board, this.tasks, plan, this.clock);
 		}
 		const reviewer = plan.members.find((m) => m.role === "reviewer");
 		if (reviewer) this.review = new Review(reviewer.id, this.verifierId, this.runDir);
@@ -1470,6 +1482,53 @@ export class SwarmController implements SwarmSource {
 		return this.taskRequest("coordinator", structuredClone(req), guard);
 	}
 
+	async knowledgeTool(req: KnowledgeOperation): Promise<TaskReply> {
+		const turn = this.coordinatorTurn;
+		const guard = () => {
+			if (!this.live() || !this.coordinatorBusy || turn !== this.coordinatorTurn)
+				throw new Error("No live coordinator turn");
+		};
+		guard();
+		if (!isKnowledgeOperation(req)) throw new Error("Invalid knowledge request");
+		return this.knowledgeRequest("coordinator", req, guard);
+	}
+
+	// No await between the final turn fence, publication and routing.
+	private knowledgeRequest(actor: string, req: KnowledgeOperation, guard: () => void): TaskReply {
+		guard();
+		const registry = this.knowledge;
+		if (!registry || !this.tasks) throw new Error("Shared knowledge not enabled");
+		if (!("text" in req)) return { data: registry.query(req) };
+		const { record, duplicate, change } = registry.commit(actor, req);
+		const warnings: string[] = [];
+		if (change && !duplicate) {
+			type ContractReader = Pick<KnowledgeRegistry, "contractChangesSince" | "activeContract">;
+			try {
+				(this as SwarmController & { onContractCommit?(feed: ContractReader): void }).onContractCommit?.(registry);
+			} catch (err) {
+				warnings.push(`Saved ${record.id}, contract observer failed: ${String(err)}`);
+			}
+			const recipients = new Set<string>();
+			for (const row of this.tasks.list(actor, { op: "list_tasks" }).rows) {
+				if (!change.affectedTaskIds.includes(row.id)) continue;
+				const owner = row.owner && row.ownerAvailable ? row.owner : "coordinator";
+				if (owner !== actor) recipients.add(owner);
+			}
+			if (recipients.size) {
+				const warning = this.notice(
+					`${record.id} r${record.revision} · ${change.affectedTaskIds.join(", ")} · Look up this contract with read_decisions.`,
+					[...recipients],
+					record.id,
+				);
+				if (warning) {
+					this.knowledgeNotificationFailures.push(change.sequence);
+					warnings.push(warning);
+				}
+			}
+		}
+		return { data: { record, duplicate, ...(warnings.length ? { warning: warnings.join(" ") } : {}) } };
+	}
+
 	private async taskRequest(actor: string, req: TaskOperation, guard: () => void): Promise<TaskReply> {
 		const tasks = this.tasks;
 		if (!tasks) throw new Error("Task tracking not enabled");
@@ -1531,6 +1590,15 @@ export class SwarmController implements SwarmSource {
 
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
+		if (isKnowledgeOperation(req)) {
+			if (m.plan.role === "reviewer") {
+				if ("text" in req) throw new Error("Reviewer cannot write shared knowledge");
+				if (!this.review?.discussion) throw new Error("Open diff page 0 before reading shared knowledge");
+				await this.provider!.ready(undefined, this.assertBound(m).revision).finally(() => this.reconcileReview());
+				guard();
+			}
+			return this.knowledgeRequest(m.plan.id, req, guard);
+		}
 		if (isTaskOperation(req)) {
 			if (m.plan.role === "reviewer" && !this.review?.discussion)
 				throw new Error("Open diff page 0 before task discussion");
@@ -1659,7 +1727,8 @@ export class SwarmController implements SwarmSource {
 		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
-			if (req.op === "list_tasks") return this.operation(m, req, guard);
+			if (req.op === "list_tasks" || req.op === "read_decisions" || req.op === "search_knowledge")
+				return this.operation(m, req, guard);
 			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
 		if (req.op === "post") {
@@ -3203,6 +3272,17 @@ export class SwarmController implements SwarmSource {
 		};
 		const results: RunResults = {
 			...this.finalFacts,
+			...(this.knowledge?.sequence
+				? {
+						knowledge: {
+							schemaVersion: 1,
+							path: "knowledge.json",
+							sequence: this.knowledge.sequence,
+							activeCount: this.knowledge.activeCount,
+							notificationFailures: [...this.knowledgeNotificationFailures],
+						},
+					}
+				: {}),
 			...(this.finalTasks ? { tasks: this.finalTasks.summary } : {}),
 			runId: this.runId,
 			swarm: this.plan.id,
