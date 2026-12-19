@@ -52,6 +52,39 @@ function setup(overrides: Partial<CheckInput> = {}, git = false) {
 }
 
 describe.skipIf(process.platform === "win32")("approved executions", () => {
+	it.each([false, true])("corrections require a fresh failed attempt (git %s)", async (git) => {
+		const { v, run, provider, worker, g } = setup({ argv: node("process.exit(1)") }, git);
+		const failed = await run();
+		expect(failed.eligible).toBe(false);
+		expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(true);
+		await run();
+		expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(false);
+		expect(v.remainingAttempts("test")).toBe(6);
+		const binding = { criterionId: "AC-2", criterionRevision: 2 };
+		const r = await v.run({ ...actor, capture: () => ({ bindings: [binding] }) });
+		expect(v.attemptCount).toBe(3);
+		expect(v.currentFailure(r.attemptId, r.revision)).toBe(false);
+		expect(v.currentFailure(r.attemptId, r.revision, { ...binding, criterionRevision: 1 })).toBe(false);
+		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(true);
+		const latest = v.latest.bind(v);
+		v.latest = () => ({ ...r, stale: true });
+		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
+		v.latest = latest;
+		writeFileSync(join(worker, "a"), "changed");
+		if (git) g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qam", "changed");
+		await provider.ready();
+		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
+	});
+	it("corrections reject malformed TAP even with nonzero exit and timed out checks", async () => {
+		for (const overrides of [
+			{ result: "node-test-tap" as const, argv: node("process.exit(1)") },
+			{ timeoutMs: 300, argv: node("setInterval(()=>{},1000)") },
+		]) {
+			const { v, run } = setup(overrides);
+			const r = await run();
+			expect(v.currentFailure(r.attemptId, r.revision)).toBe(false);
+		}
+	});
 	it("isolates the landed full commit, config, environment, home and temp; ignores dirty user bytes", async () => {
 		const { g, dir, worker, run } = setup(
 			{
@@ -231,6 +264,7 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 		expect(v.cancel("old", { ...actor, generation: 2 })).toBe(false);
 		expect(v.cancel("stop", actor)).toBe(true);
 		expect(await running).toMatchObject({ status: "cancelled", reason: "stop", eligible: false });
+		expect(v.currentFailure("E-1", (await running).revision)).toBe(false);
 		expect(v.busy).toBe(false);
 	});
 	it("revokes during preparation and preserves an observed exit as stale on concurrent delivery change", async () => {

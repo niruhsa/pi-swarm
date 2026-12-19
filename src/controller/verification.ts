@@ -192,6 +192,36 @@ export class Verification {
 					)),
 		);
 	}
+	get attemptCount() {
+		return this.attempts.size;
+	}
+	remainingAttempts(checkId: string) {
+		return this.definitions.has(checkId)
+			? 8 - [...this.attempts.values()].filter((r) => r.checkId === checkId).length
+			: 0;
+	}
+	currentFailure(attemptId: string, revision: DeliveryRevision, binding?: Binding): boolean {
+		const r = this.get(attemptId);
+		if (!r) return false;
+		const check = this.definitions.get(r.checkId);
+		if (!check || !this.provider.current(revision)) return false;
+		return [r, this.latest(r.checkId, binding)].every(
+			(row) =>
+				row?.attemptId === attemptId &&
+				row.checkId === check.id &&
+				row.definitionId === hash(check) &&
+				row.revision.token === revision.token &&
+				!row.stale &&
+				row.stage === "check" &&
+				row.status === "failed" &&
+				(check.result !== "node-test-tap" || (!!row.counts && !row.counts.cancelled)) &&
+				(binding
+					? row.bindings.some(
+							(b) => b.criterionId === binding.criterionId && b.criterionRevision === binding.criterionRevision,
+						)
+					: !row.bindings.length),
+		);
+	}
 	eligible(id: string, checkId: string, revision: DeliveryRevision, binding?: Binding): boolean {
 		const r = this.latest(checkId, binding);
 		const check = this.definitions.get(checkId);
@@ -216,8 +246,7 @@ export class Verification {
 		if (this.active) throw new Error("Another check is in progress");
 		if (this.unsafe || this.provider.unsafe)
 			throw new Error("Earlier executor not confirmed stopped; no further launches");
-		if ([...this.attempts.values()].filter((r) => r.checkId === check.id).length >= 8)
-			throw new Error("Attempt limit reached for this check");
+		if (!this.remainingAttempts(check.id)) throw new Error("Attempt limit reached for this check");
 		const start = performance.now();
 		const scope = new Scope(Math.min(check.timeoutMs, admission.remainingMs ?? Infinity), admission.guard);
 		this.active = { admission, scope, done: scope.finished };
