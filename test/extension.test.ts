@@ -1245,6 +1245,18 @@ describe("the turn-end abort and the user's queued input", () => {
 		expect(f.userMessages).toHaveLength(before + 1);
 	});
 
+	it("keeps queued input in the editor when the approved selection changes before settlement", async () => {
+		const f = fakePi();
+		const state = tui(f, "draft", ["private follow-up"]);
+		await abortedTurn(f);
+		const before = f.userMessages.length;
+		f.ctx.model = { ...f.original, id: "unapproved" };
+		await f.handlers.get("model_select")?.({ model: f.ctx.model }, f.ctx);
+		await f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(before);
+		expect(state.editor).toBe("private follow-up\n\ndraft");
+	});
+
 	it("with an empty editor, sends the queued messages and leaves it empty", async () => {
 		const f = fakePi();
 		const state = tui(f, "", ["@verifier run it again"]);

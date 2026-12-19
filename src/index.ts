@@ -472,7 +472,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		// Input the user queued while the coordinator worked, which an abort took out of Pi's queue:
 		// sent again once the aborted turn has settled.
-		let requeue: string | undefined;
+		let requeue: { text: string; owner: ModelGate; epoch: number } | undefined;
+		const restoreQueue = (ctx: ExtensionContext) => {
+			if (!requeue) return;
+			const pending = requeue.text;
+			requeue = undefined;
+			const typed = ctx.ui.getEditorText();
+			ctx.ui.setEditorText(typed ? `${pending}\n\n${typed}` : pending);
+			ctx.ui.notify("Swarm approval ended. Your queued message is back in the editor.", "warning");
+		};
 		/**
 		 * Abort the coordinator's turn without losing what the user queued meanwhile. In Pi's terminal UI,
 		 * an extension's abort moves queued steering and follow-up messages back into the editor, ahead
@@ -495,8 +503,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				);
 				return;
 			}
+			if (!gate?.current(ctx)) return;
 			ctx.ui.setEditorText(typed);
-			requeue = requeue ? `${requeue}\n\n${restored}` : restored;
+			requeue = {
+				text: requeue ? `${requeue.text}\n\n${restored}` : restored,
+				owner: gate,
+				epoch: approvalEpoch,
+			};
 		};
 
 		pi.on("session_start", (_event, ctx) => {
@@ -504,8 +517,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			disarm();
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 		});
-		pi.on("session_shutdown", async () => {
+		pi.on("session_shutdown", async (_event, ctx) => {
 			approvalEpoch++;
+			restoreQueue(ctx);
 			trayTui = undefined;
 			uiCtx = undefined;
 			if (running() || live?.snapshot().phase === "planned") await live?.stop();
@@ -573,7 +587,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!running()) usageTarget = undefined;
 			// The user's queued input that pi-swarm's abort took back: it starts the next turn.
 			if (requeue) {
-				const t = requeue;
+				if (gate !== requeue.owner || requeue.epoch !== approvalEpoch || !gate.current(ctx) || ctx.signal?.aborted)
+					return restoreQueue(ctx);
+				const t = requeue.text;
 				requeue = undefined;
 				(ctx as ExtensionContext | undefined)?.ui?.notify(
 					"pi-swarm ended the coordinator's turn; your queued message is sent now.",
@@ -805,7 +821,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				plan,
 				policy,
 				onCoordinatorMention: (entries, opts) => {
-					if (gate === owner && owner.current()) onMention(entries, opts);
+					if (gate === owner && owner.current() && !ctx.signal?.aborted) onMention(entries, opts);
 				},
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
