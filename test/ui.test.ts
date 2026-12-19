@@ -6,7 +6,7 @@ import type { HostedModel } from "../src/types.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
-import { planLines, SNAPSHOT_NOTICE, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
+import { modelRows, planLines, SNAPSHOT_NOTICE, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
 import { statusText, trayLines } from "../src/ui/tray.ts";
 import { TriageView } from "../src/ui/triage.ts";
 
@@ -372,4 +372,20 @@ describe("fixtures", () => {
 			for (const m of snap.members) expect(ids.has(m.id)).toBe(true);
 		}
 	});
+});
+it("narrow approval shows full destinations and unknown estimates", () => {
+	const plan = fixturePlan();
+	plan.models = {
+		reviewer: {
+			...HOSTED,
+			model: "org/review",
+			route: "https://review.example",
+			exposure: "unknown",
+			priceKnown: false,
+		},
+	};
+	const rows = modelRows(plan, 35);
+	expect(rows.join("")).toContain("org/review:wafer");
+	expect(rows.join("")).toContain("unknown");
+	expect(rows.every((r) => visibleWidth(r) <= 35)).toBe(true);
 });

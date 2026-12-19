@@ -16,6 +16,7 @@ import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
+import { ModelGate } from "./model-gate.ts";
 import {
 	buildPlan,
 	hostedModelFrom,
@@ -39,7 +40,6 @@ import {
 	type StallReport,
 	type SwarmPlan,
 	type SwarmSnapshot,
-	sessionUsage,
 	type Usage,
 	ZERO_USAGE,
 } from "./types.ts";
@@ -47,7 +47,15 @@ import { acceptanceLines, manageCriteria } from "./ui/acceptance.ts";
 import { BoardView } from "./ui/board.ts";
 import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
-import { checkLines, criterionLines, planLines, startChoices, taskLines, toggleWorkspaces } from "./ui/plan.ts";
+import {
+	checkLines,
+	criterionLines,
+	modelRows,
+	planLines,
+	startChoices,
+	taskLines,
+	toggleWorkspaces,
+} from "./ui/plan.ts";
 import { statusText, trayLines } from "./ui/tray.ts";
 import { TriageView } from "./ui/triage.ts";
 
@@ -294,6 +302,36 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const fixture = new FixtureSource();
 		let live: LiveSwarm | undefined;
 		let approvalEpoch = 0;
+		let gate: ModelGate | undefined;
+		let restoring: Promise<void> | undefined;
+		const disarm = () => pi.setActiveTools(pi.getActiveTools().filter((t) => t !== "swarm_plan"));
+		const cleanup = async (owner = gate) => {
+			if (restoring) return restoring;
+			if (!owner || owner !== gate) return;
+			planning = undefined;
+			disarm();
+			restoring = owner.dispose();
+			try {
+				await restoring;
+			} catch (e) {
+				uiCtx?.ui.notify((e as Error).message, "error");
+			} finally {
+				if (gate === owner) gate = undefined;
+				restoring = undefined;
+			}
+		};
+		pi.on("cache_warming_decision", () => (gate ? { action: "stop" } : undefined));
+		pi.on("model_select", async (event, ctx) => {
+			if (!gate || gate.selection(event.model, ctx)) return;
+			approvalEpoch++;
+			gate.invalidate();
+			disarm();
+			planning = undefined;
+			ctx.abort();
+			if (running() || live?.snapshot().phase === "planned") await live?.stop();
+			if (!coordinatorActive) await cleanup();
+		});
+
 		const startedCards = new Set<string>();
 		let trayHidden = false;
 		let trayTui: TUI | undefined;
@@ -302,9 +340,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// because swarm_plan starts the swarm in the middle of a coordinator turn.
 		let coordinatorActive = false;
 		let turnUsage: Usage = ZERO_USAGE;
-		// The coordinator session's usage when its current turn started: a run started mid-turn counts
-		// the turn from there.
-		let turnBase: Usage = ZERO_USAGE;
+
 		// The swarm charged with the coordinator's usage: the running one, or one that ended during the
 		// current turn (swarm_finish), so the finishing turn's cost still lands in its results.json.
 		let usageTarget: LiveSwarm | undefined;
@@ -354,6 +390,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const refresh = () => {
 			const snap = active();
 			if (live && (snap?.phase === "done" || snap?.phase === "stopped")) {
+				if (!coordinatorActive && gate && !planning && !restoring) void cleanup();
 				const scoped = ["list_acceptance", "swarm_review_candidate", ...(snap.plan.tasks ? taskTools : [])];
 				const activeTools = pi.getActiveTools();
 				if (activeTools.some((t) => scoped.includes(t)))
@@ -462,6 +499,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		pi.on("session_start", (_event, ctx) => {
 			uiCtx = ctx;
+			disarm();
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 		});
 		pi.on("session_shutdown", async () => {
@@ -469,10 +507,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			trayTui = undefined;
 			uiCtx = undefined;
 			if (running() || live?.snapshot().phase === "planned") await live?.stop();
+			await cleanup();
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
-		pi.on("agent_start", (_event, ctx) => {
+		pi.on("agent_start", (_event, _ctx) => {
 			coordinatorActive = true;
 			turnEnd = undefined;
 			repliesSinceTurnEnd = 0;
@@ -481,7 +520,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			taskPages.clear();
 			lastAcceptance = undefined;
 			turnUsage = ZERO_USAGE;
-			turnBase = sessionUsage(ctx.sessionManager.getEntries());
+
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
 			// this turn: only a turn in flight when a run ends still counts toward it.
 			if (!running()) usageTarget = undefined;
@@ -489,7 +528,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 		pi.on("message_end", (event) => {
 			const msg = (event as { message?: { role?: string; usage?: PiUsage } }).message;
-			if (msg?.role !== "assistant" || !msg.usage) return;
+			if (msg?.role !== "assistant") return;
+			gate?.record(msg.usage ? fromPiUsage(msg.usage) : undefined);
+			if (!msg.usage) return;
 			const delta = fromPiUsage(msg.usage);
 			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
@@ -497,6 +538,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// Compaction is charged too (its usage is in the session, which results.json reads).
 		pi.on("session_compact", (event) => {
 			const delta = fromPiUsage((event.compactionEntry as { usage?: PiUsage }).usage);
+			gate?.record((event.compactionEntry as { usage?: PiUsage }).usage ? delta : undefined, true);
 			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
 		});
@@ -507,7 +549,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
-				else if (!p.nudged) {
+				else if (!p.nudged && gate?.current(ctx) && gate.budget.canReserve(gate.binding("coordinator").view)) {
 					p.nudged = true;
 					pi.sendUserMessage(
 						"You have not called swarm_plan, so no swarm exists yet and nothing is running. Do not describe a plan in text: call the swarm_plan tool now, once, with the id, goal, every member, checks and criteria. Cover explicit requirements and regressions with one observable expected result, worker owner, mandatory flag and specific linked check procedure per criterion.",
@@ -520,6 +562,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					);
 				}
 			}
+			gate?.reconcile();
+			gate?.release();
+			if (!planning && !running() && gate && !restoring) void cleanup();
 			// The turn's entries are all in the session now: refresh a finished run's results.
 			usageTarget?.recordCoordinatorUsage(ZERO_USAGE);
 			usageTarget?.setCoordinatorBusy(false);
@@ -566,6 +611,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		 * message at once outside an agent turn, but holds it back until a running tool call ends, so
 		 * swarm_plan draws the card in its own tool row instead (see its renderResult).
 		 */
+		const previewOnly = () => {};
 		const sendCard = (plan: SwarmPlan, cardId: string) =>
 			pi.sendMessage<PlanDetails>({
 				customType: "swarm-plan",
@@ -586,7 +632,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			epoch = ++approvalEpoch,
 		): Promise<{ plan: SwarmPlan; cardId: string } | undefined> => {
 			const stale = () =>
-				signal?.aborted || epoch !== approvalEpoch || running() || live?.snapshot().phase === "planned";
+				signal?.aborted ||
+				epoch !== approvalEpoch ||
+				(initial.models && !gate?.current(ctx)) ||
+				running() ||
+				live?.snapshot().phase === "planned";
 			let plan = initial;
 			for (;;) {
 				if (stale()) return;
@@ -594,7 +644,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
 				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
-				const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
+				const choice = await ctx.ui.select(
+					show === previewOnly ? `${cardText(plan)}\nStart swarm ${plan.id}?` : `Start swarm ${plan.id}?`,
+					choices,
+					{ blockedKind: "permission" },
+				);
 				if (stale() || !choice || !choices.includes(choice)) return;
 				if (choice.startsWith("Start  ·")) return { plan: preflight(plan), cardId };
 				if (choice === "Edit a criterion" && plan.criteria) {
@@ -615,9 +669,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					continue;
 				}
-				if (choice === "Inspect approved commands" || choice === "Inspect tasks") {
+				if (choice === "Inspect models" || choice === "Inspect approved commands" || choice === "Inspect tasks") {
 					const rows =
-						choice === "Inspect tasks" ? taskLines(plan, 32) : [...criterionLines(plan, 32), ...checkLines(plan, 32)];
+						choice === "Inspect models"
+							? modelRows(plan, 32)
+							: choice === "Inspect tasks"
+								? taskLines(plan, 32)
+								: [...criterionLines(plan, 32), ...checkLines(plan, 32)];
 					let at = 0;
 					while (!stale()) {
 						const action = await ctx.ui.select(rows.slice(at, at + 6).join("\n"), [
@@ -681,6 +739,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The controller decides whether a mention may start a coordinator turn (turn limit and budget);
 		// otherwise the posts join the session's current turn as follow-ups.
 		const sendPosts = (entries: BoardEntry[], triggerTurn: boolean) => {
+			if (!gate?.current()) return;
 			const left = live?.timeLeftMs?.();
 			const clock = left === undefined ? "" : ` · about ${Math.round(left / 60_000)} minutes remain`;
 			const wake = live?.coordinatorWake ? live.coordinatorWake() : (live?.finishRule?.() ?? "");
@@ -734,7 +793,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
 			approvalEpoch++;
 			plan = preflight(plan);
-			const runBase = coordinatorActive ? turnBase : sessionUsage(ctx.sessionManager.getEntries());
+			const owner = gate!;
+			owner.assertApproved(plan);
+
 			const swarm = factory({
 				cwd: ctx.cwd,
 				plan,
@@ -742,7 +803,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				onCoordinatorMention: onMention,
 				onAlert,
 				onNotice: (m) => uiCtx?.hasUI && uiCtx.ui.notify(m, "warning"),
-				coordinatorUsage: () => addUsage(sessionUsage(ctx.sessionManager.getEntries()), runBase, -1),
+				coordinatorUsage: () => owner.usage(),
 			});
 			fixture.clear();
 			live = swarm;
@@ -752,6 +813,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			swarm.setCoordinatorBusy(coordinatorActive);
 			swarm.recordCoordinatorUsage(turnUsage);
 			await swarm.start();
+			if (!owner.current() || gate !== owner) {
+				await swarm.stop();
+				throw new Error("Swarm selection changed");
+			}
+			planning = undefined;
 			startedCards.add(cardId);
 			if (plan.tasks && running() && !registeredTasks) {
 				registerTaskTools(pi, true, async (req) => {
@@ -907,14 +973,16 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			async execute(_id, params, _signal, onUpdate, ctx) {
 				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
 				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
+				const owner = gate;
+				if (!planning || planning.called || !owner?.current(ctx) || _signal?.aborted)
+					throw new Error("swarm_plan is not armed. Run /swarm <goal> first.");
+				planning.called = true;
+				disarm();
 				const epoch = ++approvalEpoch;
-				if (planning) planning.called = true;
-				if (!ctx.model) throw new Error("No model is selected");
-				const plan = await repoRelative(
-					buildPlan(
-						params as PlanInput,
-						hostedModelFrom(ctx.model as unknown as SessionModel),
-						await gitState(ctx.cwd),
+				const plan = owner.preview(
+					await repoRelative(
+						buildPlan(params as PlanInput, owner.binding("coordinator").view, await gitState(ctx.cwd)),
+						ctx,
 					),
 					ctx,
 				);
@@ -931,7 +999,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					_signal,
 					epoch,
 				);
-				if (!approved || _signal?.aborted || epoch !== approvalEpoch) {
+				if (
+					!approved ||
+					_signal?.aborted ||
+					epoch !== approvalEpoch ||
+					!(await owner.approveRun(approved.plan, ctx)) ||
+					_signal?.aborted ||
+					epoch !== approvalEpoch ||
+					!owner.current(ctx)
+				) {
 					return {
 						content: text("The user cancelled the swarm plan. Ask what to change."),
 						details: shown && { ...shown, outcome: "cancelled" },
@@ -1326,10 +1402,31 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("Pick a model first (for example --provider llamacpp --model qwen3.5-9b).", "warning");
 				return;
 			}
-			const { git } = await gitState(ctx.cwd);
-			pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
-			planning = { goal, called: false, nudged: false };
-			pi.sendUserMessage(planningPrompt(goal, { git }));
+			if (!ctx.hasUI) return;
+			if (restoring) await restoring;
+			if (gate) return;
+			const epoch = ++approvalEpoch;
+			try {
+				const owner = new ModelGate(pi, ctx.model, policy);
+				gate = owner;
+				owner.capture(ctx);
+				const { git } = await gitState(ctx.cwd);
+				if (
+					epoch !== approvalEpoch ||
+					!owner.current(ctx) ||
+					!(await owner.approvePlanning(ctx)) ||
+					epoch !== approvalEpoch ||
+					!owner.current() ||
+					ctx.signal?.aborted
+				)
+					return cleanup(owner);
+				pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
+				planning = { goal, called: false, nudged: false };
+				pi.sendUserMessage(planningPrompt(goal, { git }));
+			} catch (err) {
+				await cleanup();
+				ctx.ui.notify((err as Error).message, "warning");
+			}
 		};
 
 		/**
@@ -1345,24 +1442,48 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("Pick a model first (for example --provider llamacpp --model qwen3.5-9b).", "warning");
 				return;
 			}
+			if (!ctx.hasUI) return;
+			if (restoring) await restoring;
+			if (gate) return;
 			const epoch = ++approvalEpoch;
 			let approved: Awaited<ReturnType<typeof confirmPlan>>;
 			try {
 				const input = savedPlanInput(JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")));
+				const owner = new ModelGate(pi, ctx.model, policy);
+				gate = owner;
+				owner.capture(ctx);
 				const plan = buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), await gitState(ctx.cwd));
-				approved = await confirmPlan(await repoRelative(plan, ctx), ctx, sendCard, undefined, epoch);
+				approved = await confirmPlan(
+					owner.preview(await repoRelative(plan, ctx), ctx),
+					ctx,
+					previewOnly,
+					undefined,
+					epoch,
+				);
+				if (
+					!approved ||
+					epoch !== approvalEpoch ||
+					!(await owner.approveRun(approved.plan, ctx)) ||
+					epoch !== approvalEpoch ||
+					!owner.current() ||
+					ctx.signal?.aborted
+				)
+					return cleanup(owner);
+				sendCard(approved.plan, approved.cardId);
 			} catch (err) {
+				await cleanup();
 				ctx.ui.notify(`Could not read plan ${file}: ${(err as Error).message}`, "warning");
 				return;
 			}
 			if (!approved || epoch !== approvalEpoch) return;
 			try {
 				const started = await startLive(approved.plan, approved.cardId, ctx);
-				pi.sendUserMessage(started);
+				if (gate?.current() && running()) pi.sendUserMessage(started);
 			} catch (err) {
 				live = undefined;
 				usageTarget = undefined;
 				refresh();
+				await cleanup();
 				ctx.ui.notify(`The swarm did not start: ${(err as Error).message}`, "warning");
 			}
 		};

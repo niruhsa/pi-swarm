@@ -152,7 +152,12 @@ function fakePi() {
 	let toolRunning = false;
 	// swarm_plan's partial results, as Pi draws them in its tool row while the call runs.
 	const updates: ToolResult[] = [];
+	const arm = async () => {
+		if (!activeTools.includes("swarm_plan") && !activeTools.includes("swarm_finish"))
+			await commands.get("swarm")!.handler("Build gguf-peek", ctx);
+	};
 	const runTool = async (name: string, params: unknown) => {
+		if (name === "swarm_plan" && !activeTools.includes("swarm_plan") && !seen.opts) await arm();
 		toolRunning = true;
 		try {
 			return await tools.get(name)!.execute("1", params, undefined, (r) => updates.push(r), ctx);
@@ -166,7 +171,19 @@ function fakePi() {
 	// The coordinator's session entries, as Pi's sessionManager returns them.
 	const session: { type: string; usage?: unknown; message?: unknown }[] = [];
 	const seen: NonNullable<Parameters<typeof fakeFactory>[1]> = {};
+	type Virtual = { id: string; provider: string; route: (req: unknown, ctx: unknown) => unknown };
+	const virtual = new Map<string, Virtual>();
+	const confirms: string[] = [];
 	const pi = {
+		getThinkingLevel: () => "off",
+		setThinkingLevel: () => {},
+		registerVirtualModel: (m: Virtual) => virtual.set(m.id, m),
+		unregisterVirtualModel: (_provider: string, id: string) => virtual.delete(id),
+		setModel: async (model: typeof ctx.model) => {
+			ctx.model = model;
+			handlers.get("model_select")?.({ model }, ctx);
+			return true;
+		},
 		on: (event: string, h: (e: unknown, ctx: unknown) => void) => handlers.set(event, h),
 		registerCommand: (name: string, opts: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
 			commands.set(name, opts),
@@ -193,6 +210,7 @@ function fakePi() {
 	const status = new Map<string, string | undefined>();
 	const notes: string[] = [];
 	const selects: string[][] = [];
+	const titles: string[] = [];
 	let selectAnswer = (choices: string[]) => choices[0];
 	// A git repository with a commit, as /swarm needs (see the tests for the cases without one).
 	const cwd = mkdtempSync(join(tmpdir(), "swarm-ext-"));
@@ -207,8 +225,24 @@ function fakePi() {
 	const ctx = {
 		hasUI: true,
 		cwd,
-		sessionManager: { getEntries: () => session },
+		sessionManager: { getEntries: () => session, getSessionId: () => "session" },
+		abort: () => log.push("abort"),
+		modelRegistry: {
+			find: (provider: string, id: string): unknown =>
+				virtual.has(id)
+					? { ...virtual.get(id), api: "pi-virtual" }
+					: provider === original.provider && id === original.id
+						? original
+						: undefined,
+			hasConfiguredAuth: () => true,
+			getRegisteredProviderIds: () => [],
+			getProviderAuthStatus: () => ({ source: "models_json_key" }),
+			isUsingOAuth: () => false,
+		},
 		model: {
+			api: "openai-completions",
+			baseUrl: "https://example.org/v1?secret=test",
+			input: ["text"],
 			id: "Qwen/Qwen3.8-27B:wafer",
 			provider: "huggingface",
 			contextWindow: 262144,
@@ -216,17 +250,23 @@ function fakePi() {
 			cost: { input: 0.06, output: 1.96 },
 		},
 		ui: {
+			confirm: async (title: string, body: string) => {
+				confirms.push(title + body);
+				return true;
+			},
 			theme: plainTheme,
 			setWidget: (k: string, v: unknown) => widgets.set(k, v),
 			setStatus: (k: string, v: string | undefined) => status.set(k, v),
 			notify: (m: string) => notes.push(m),
 			select: async (_title: string, choices: string[]) => {
+				titles.push(_title);
 				selects.push(choices);
 				return selectAnswer(choices);
 			},
 			custom: async () => undefined as unknown,
 		},
 	};
+	const original = ctx.model;
 	const ext = createSwarmExtension(fakeFactory(log, seen));
 	ext(pi as never);
 	handlers.get("session_start")?.({}, ctx);
@@ -240,6 +280,10 @@ function fakePi() {
 	});
 	return {
 		pi,
+		arm,
+		virtual,
+		original,
+		confirms,
 		ctx,
 		log,
 		session,
@@ -258,6 +302,7 @@ function fakePi() {
 		status,
 		notes,
 		selects,
+		titles,
 		answer: (f: (c: string[]) => string | undefined) => {
 			selectAnswer = f as typeof selectAnswer;
 		},
@@ -377,7 +422,7 @@ describe("extension wiring", () => {
 						edit = false;
 						return "Edit a brief";
 					}
-					expect(saved ? live.messages.at(-1)?.content : live.card()).toContain("Inspect overflow");
+					expect(saved ? live.titles.at(-1) : live.card()).toContain("Inspect overflow");
 					return choices[0];
 				});
 				if (saved) {
@@ -419,7 +464,7 @@ describe("extension wiring", () => {
 			};
 			let shown = false;
 			f.answer((choices) => {
-				const card = saved ? f.messages.at(-1)?.content : f.card();
+				const card = saved ? f.titles.at(-1) : f.card();
 				expect(card).toContain("T-1 · unassigned · Write decoder");
 				expect(f.seen.opts).toBeUndefined();
 				shown = choices.includes("Inspect tasks");
@@ -472,6 +517,7 @@ describe("extension wiring", () => {
 		]) {
 			const input = { ...raw, ...bad };
 			await expect(f.tool("swarm_plan", input)).rejects.toThrow();
+			await f.handlers.get("agent_settled")?.({}, f.ctx);
 			writeFileSync(join(f.ctx.cwd, "bad.json"), JSON.stringify(input));
 			await f.commands.get("swarm")!.handler("plan bad.json", f.ctx);
 			expect(f.notes.at(-1)).toContain("Could not read plan");
@@ -496,7 +542,7 @@ describe("extension wiring", () => {
 				f.answer((choices) => {
 					expect(f.seen.opts).toBeUndefined();
 					expect(choices.join()).not.toContain("shared checkout");
-					const card = action === "saved" ? f.messages.at(-1)?.content : f.card();
+					const card = action === "saved" ? f.titles.at(-1) : f.card();
 					expect(card?.replaceAll("\n", "")).toContain(JSON.stringify(argv));
 					expect(card).toContain("OS privileges");
 					if (action === "abort") ac.abort();
@@ -505,7 +551,10 @@ describe("extension wiring", () => {
 				if (action === "saved") {
 					writeFileSync(join(f.ctx.cwd, "plan.json"), JSON.stringify(input));
 					await f.commands.get("swarm")!.handler("plan plan.json", f.ctx);
-				} else await f.tools.get("swarm_plan")!.execute("id", input, ac.signal, (u) => f.updates.push(u), f.ctx);
+				} else {
+					await f.arm();
+					await f.tools.get("swarm_plan")!.execute("id", input, ac.signal, (u) => f.updates.push(u), f.ctx);
+				}
 				if (action === "start" || action === "saved") {
 					expect(f.seen.opts?.plan.checks?.[0]?.argv).toEqual(argv);
 					expect(f.seen.opts?.plan).not.toHaveProperty("verification");
@@ -544,7 +593,7 @@ describe("extension wiring", () => {
 					expect(f.seen.opts).toBeUndefined();
 					if (choices.includes("AC-7")) return "AC-7";
 					expect(choices.join()).not.toContain("shared checkout");
-					const card = action === "saved" ? f.messages.at(-1)?.content : f.card();
+					const card = action === "saved" ? f.titles.at(-1) : f.card();
 					expect(card).toContain("AC-7 · @worker-1 · required");
 					expect(card).toContain(edit ? "sum is five" : "five returned");
 					expect(card).not.toContain("fake");
@@ -559,6 +608,7 @@ describe("extension wiring", () => {
 					writeFileSync(join(f.ctx.cwd, "criteria.json"), JSON.stringify(input));
 					await f.commands.get("swarm")!.handler("plan criteria.json", f.ctx);
 				} else {
+					await f.arm();
 					const result = f.tools.get("swarm_plan")!.execute("1", input, abort.signal, (r) => f.updates.push(r), f.ctx);
 					await result;
 				}
@@ -772,7 +822,7 @@ describe("extension wiring", () => {
 		// Earlier chat in the session is not the run's.
 		f.session.push(msg(u(5000, 0, 0, 500, 1)));
 		f.handlers.get("agent_start")?.({}, f.ctx);
-		// The planning turn, which started the run, is.
+		await f.arm(); // The planning turn, which started the run, is.
 		f.session.push(msg(u(100, 800, 50, 20, 0.1)));
 		await f.swarmPlan();
 		f.session.push(msg(u(200, 1600, 0, 40, 0.2)));
@@ -839,7 +889,7 @@ describe("extension wiring", () => {
 		expect(row[0]).toContain("ctrl+o to expand");
 	});
 
-	it("/swarm demo plan and /swarm plan <file> show the card as a message before Start", async () => {
+	it("only demo appends a card to history before Start", async () => {
 		const f = fakePi();
 		const cards: number[] = [];
 		f.answer((c) => {
@@ -849,7 +899,7 @@ describe("extension wiring", () => {
 		await f.commands.get("swarm")?.handler("demo plan", f.ctx);
 		writeFileSync(join(f.ctx.cwd, "plan.json"), JSON.stringify(f.planArgs()));
 		await f.commands.get("swarm")?.handler("plan plan.json", f.ctx);
-		expect(cards).toEqual([1, 2]);
+		expect(cards).toEqual([1, 1]);
 		expect(f.updates).toEqual([]);
 	});
 
@@ -865,6 +915,7 @@ describe("extension wiring", () => {
 			secondCard = renderTool(tool, f.planArgs("Second goal"), f.updates.at(-1), true);
 			return c.at(-1);
 		});
+		await f.commands.get("swarm")!.handler("Second goal", f.ctx);
 		await f.swarmPlan("Second goal");
 		expect(secondCard.join("\n")).toContain("Second goal");
 		expect(secondCard.join("\n")).not.toContain("ctrl+o to expand");
@@ -1175,6 +1226,7 @@ describe("the turn-end abort and the user's queued input", () => {
 	it("sends the user's queued messages once the aborted turn settles, and leaves the editor as it was", async () => {
 		const f = fakePi();
 		const state = tui(f, "half-typed", ["@worker-1 also add a README", "and a LICENSE"]);
+		await f.arm();
 		const before = f.userMessages.length;
 		await abortedTurn(f);
 		expect(state.aborts).toBe(1);
@@ -1191,6 +1243,7 @@ describe("the turn-end abort and the user's queued input", () => {
 	it("with an empty editor, sends the queued messages and leaves it empty", async () => {
 		const f = fakePi();
 		const state = tui(f, "", ["@verifier run it again"]);
+		await f.arm();
 		const before = f.userMessages.length;
 		await abortedTurn(f);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
@@ -1207,6 +1260,7 @@ describe("the turn-end abort and the user's queued input", () => {
 			abort();
 			state.editor = `${state.editor} and more`;
 		};
+		await f.arm();
 		const before = f.userMessages.length;
 		await abortedTurn(f);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
@@ -1218,6 +1272,7 @@ describe("the turn-end abort and the user's queued input", () => {
 	it("with nothing queued, only aborts", async () => {
 		const f = fakePi();
 		const state = tui(f, "typed", []);
+		await f.arm();
 		const before = f.userMessages.length;
 		await abortedTurn(f);
 		f.handlers.get("agent_settled")?.({}, f.ctx);
@@ -1328,4 +1383,60 @@ describe("swarm workspaces with and without git", () => {
 			expect(f.selects[0]?.includes("Use one shared checkout instead of worktrees")).toBe(!make);
 		});
 	}
+});
+it("declining external planning discloses nothing and rejects unarmed tools", async () => {
+	const f = fakePi();
+	f.ctx.ui.confirm = async () => false;
+	await f.arm();
+	expect(f.userMessages).toEqual([]);
+	expect(f.active()).not.toContain("swarm_plan");
+	expect(f.seen.opts).toBeUndefined();
+	await expect(f.tools.get("swarm_plan")!.execute("1", f.planArgs(), undefined, undefined, f.ctx)).rejects.toThrow(
+		/armed/,
+	);
+	expect(f.updates).toHaveLength(0);
+});
+it("refuses missing UI and delayed permission after shutdown", async () => {
+	const f = fakePi();
+	f.ctx.hasUI = false;
+	await f.arm();
+	expect(f.userMessages).toEqual([]);
+	f.ctx.hasUI = true;
+	f.ctx.ui.confirm = async () => {
+		await f.handlers.get("session_shutdown")?.({}, f.ctx);
+		return true;
+	};
+	await f.arm();
+	expect(f.userMessages).toEqual([]);
+	expect(f.virtual.size).toBe(0);
+});
+it("guards every request, checks drift and restores the original after a declined run", async () => {
+	const f = fakePi();
+	await f.arm();
+	expect(f.confirms.join()).toContain("history");
+	expect(f.confirms.join()).not.toContain("secret");
+	const guard = f.virtual.get(f.ctx.model.id)!;
+	for (const reason of ["user", "continuation", "retry", "direct"])
+		expect(await guard.route({ model: f.ctx.model, reason, thinkingLevel: "low" }, f.ctx)).toMatchObject({
+			model: f.original,
+			thinkingLevel: "low",
+		});
+	f.original.baseUrl = "https://elsewhere.example";
+	await expect(async () => guard.route({ model: f.ctx.model, reason: "user" }, f.ctx)).rejects.toThrow();
+	f.original.baseUrl = "https://example.org/v1?secret=test";
+	f.ctx.ui.confirm = async () => false;
+	await f.swarmPlan();
+	await f.handlers.get("agent_settled")?.({}, f.ctx);
+	expect(f.seen.opts).toBeUndefined();
+	expect(f.ctx.model).toBe(f.original);
+	expect(f.virtual.size).toBe(0);
+});
+it("stops a run on unexpected model selection without restoring over it", async () => {
+	const f = fakePi();
+	await f.swarmPlan();
+	expect(f.confirms).toHaveLength(2);
+	f.ctx.model = { ...f.original, id: "new" };
+	await f.handlers.get("model_select")?.({ model: f.ctx.model }, f.ctx);
+	expect(f.log).toContain("stop");
+	expect(f.ctx.model.id).toBe("new");
 });
