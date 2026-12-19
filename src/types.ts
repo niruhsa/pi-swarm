@@ -157,6 +157,12 @@ export interface PlanMember {
 	brief: string;
 }
 
+/** Opaque token is run-local: observing drift or loss advances the epoch, even on a return to old bytes. */
+export type DeliveryRevision = { token: string; epoch: number } & (
+	| { kind: "git"; commit: string }
+	| { kind: "folder"; manifest: string }
+);
+
 export interface CheckDefinition {
 	id: string;
 	required: boolean;

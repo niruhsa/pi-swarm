@@ -1,0 +1,253 @@
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, describe, expect, it } from "vitest";
+import { CandidateProvider } from "../src/controller/candidate.ts";
+import { nodeSummary, Verification } from "../src/controller/verification.ts";
+import type { CheckInput } from "../src/plan.ts";
+
+const dirs: string[] = [];
+function temp() {
+	const dir = mkdtempSync(join(tmpdir(), "swarm-check-"));
+	dirs.push(dir);
+	return dir;
+}
+afterEach(() => {
+	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+const node = (code: string) => ["node", "-e", code.replace(/[\n\t]/g, " ")];
+const actor = { actor: "v", generation: 1, checkId: "test", nonce: "one", guard: () => {} };
+function setup(overrides: Partial<CheckInput> = {}, git = false) {
+	const dir = temp();
+	const worker = join(dir, "w");
+	mkdirSync(worker);
+	writeFileSync(join(worker, "a"), "A");
+	const g = (...args: string[]) => execFileSync("git", args, { cwd: worker, encoding: "utf8" }).trim();
+	if (git) {
+		g("init", "-q", "-b", "team");
+		g("add", "a");
+		g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "a");
+	}
+	const provider = new CandidateProvider(
+		git ? { git: worker, branch: "team", base: "0", workers: ["w"] } : { folders: dir, workers: ["w"] },
+		dir,
+	);
+	const checks = [
+		{ id: "test", required: true, result: "exit-code" as const, argv: node("console.log(123)"), ...overrides },
+	];
+	const warnings: string[] = [];
+	const v = new Verification(dir, "run", provider, checks, (m) => warnings.push(m));
+	return { dir, worker, g, provider, v, warnings, run: () => v.run(actor) };
+}
+
+describe.skipIf(process.platform === "win32")("approved executions", () => {
+	it("isolates the landed full commit, config, environment, home and temp; ignores dirty user bytes", async () => {
+		const { g, dir, worker, run } = setup(
+			{
+				argv: node(`const fs=require('fs'), e=process.env;
+		if(fs.readFileSync('a','utf8')!=='A'||e.PI_SWARM_SOCKET||e.PI_SWARM_CAPABILITY||e.HF_TOKEN||e.GIT_DIR||e.NODE_OPTIONS||e.HOME===e.TMPDIR||fs.existsSync('.git/objects/info/alternates'))process.exit(1);
+		console.log(require('child_process').execFileSync('git',['rev-parse','HEAD']).toString());fs.writeFileSync('artifact','ok')`),
+			},
+			true,
+		);
+		const head = g("rev-parse", "HEAD");
+		writeFileSync(join(worker, "a"), "dirty");
+		const status = g("status", "--porcelain");
+		const r = await run();
+		expect(r, r.reason).toMatchObject({
+			status: "passed",
+			eligible: true,
+			preview: head,
+			revision: { kind: "git", commit: head },
+		});
+		expect(existsSync(r.effectiveCwd!)).toBe(false);
+		expect(g("status", "--porcelain")).toBe(status);
+		expect(g("worktree", "list", "--porcelain").split("worktree ")).toHaveLength(2);
+		expect(readFileSync(join(dir, r.stdout!), "utf8")).toContain(head);
+		expect(
+			readFileSync(join(dir, "evidence.jsonl"), "utf8")
+				.trim()
+				.split("\n")
+				.map((s) => JSON.parse(s).event),
+		).toEqual(["start", "terminal"]);
+	});
+	it("invalidates on source changes, failure to read, and a return to the original commit", async () => {
+		const { provider, g, v, run } = setup({}, true);
+		const r = await run();
+		expect(r.status).toBe("passed");
+		const sha = g("rev-parse", "HEAD");
+		g("update-ref", "-d", "refs/heads/team");
+		await expect(provider.ready()).rejects.toThrow();
+		g("update-ref", "refs/heads/team", sha);
+		const again = await provider.ready();
+		expect(again.revision.token).not.toBe(r.revision.token);
+		expect(v.eligible(r.attemptId, "test", again.revision)).toBe(false);
+	});
+	it.each([
+		["process.exit(1)", "failed"],
+		["process.kill(process.pid,'SIGTERM')", "infra_error"],
+		["require('fs').writeFileSync('a','changed')", "infra_error"],
+		["console.log(1)", "passed"],
+	])("exit contract: %s", async (code, status) => {
+		const r = await setup({ argv: node(code) }).run();
+		expect(r.status).toBe(status);
+		expect(r.counts).toBeUndefined();
+	});
+	it("does not launch after failed setup, changed inputs, missing cwd, symlink escape or missing executable", async () => {
+		for (const overrides of [
+			{ setupArgv: node("process.exit(7)") },
+			{ setupArgv: node("require('fs').unlinkSync('a')") },
+			{ cwd: "missing" },
+			{ argv: ["no-such-swarm-bin"] },
+		]) {
+			const r = await setup(overrides).run();
+			expect(r.status).toBe("infra_error");
+			expect(r.exitCode).toBeNull();
+		}
+		const f = setup({
+			cwd: "sub",
+			setupArgv: node(
+				"const fs=require('fs');process.chdir('..');fs.renameSync('sub','old');fs.symlinkSync('/','sub')",
+			),
+		});
+		mkdirSync(join(f.worker, "sub"));
+		writeFileSync(join(f.worker, "sub", "x"), "X");
+		expect((await f.run()).status).toBe("infra_error");
+	});
+	it("requires complete Node TAP counters independent of truncated logs", async () => {
+		for (const [code, status] of [
+			["test('ok',()=>console.log('x'.repeat(200000)))", "passed"],
+			["test.skip('s',()=>{})", "skipped"],
+			["test('a',()=>{});test.todo('b')", "skipped"],
+			["test('fail',()=>{throw Error('!')})", "failed"],
+		]) {
+			const { dir, worker, run } = setup({
+				result: "node-test-tap",
+				argv: ["node", "--test", "--test-reporter=tap"],
+			});
+			writeFileSync(join(worker, "a.test.cjs"), `const test=require('node:test');${code}`);
+			const r = await run();
+			expect(r, r.reason).toMatchObject({ status });
+			expect(r.counts?.tests).toBeGreaterThan(0);
+			if (status === "passed") {
+				const log = readFileSync(join(dir, r.stdout!), "utf8");
+				expect(log).toContain("[truncated]");
+				expect(log.length).toBeLessThan(66000);
+			}
+		}
+	});
+	it("recognizes zero, failed and inconsistent fixture summaries, never guesses from ok lines", async () => {
+		const zero =
+			"TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.234\n";
+		const fail = zero.replace("..0", "..1").replace("tests 0", "tests 1").replace("fail 0", "fail 1");
+		expect(nodeSummary(fail)?.fail).toBe(1);
+		for (const [report, status] of [
+			[zero, "no_tests"],
+			[fail, "failed"],
+			[fail.replace("fail 1", "fail 0"), "infra_error"],
+			[fail.replace("fail 1", "fail 0").replace("cancelled 0", "cancelled 1"), "infra_error"],
+			["ok 1\n", "infra_error"],
+			[fail + zero, "infra_error"],
+		]) {
+			const r = await setup({
+				result: "node-test-tap",
+				argv: node(`process.stdout.write(${JSON.stringify(report)})`),
+			}).run();
+			expect(r.status).toBe(status);
+		}
+	});
+	it("times out and reaps children holding pipes, including after leader exit", async () => {
+		const spawn = `const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});console.log(c.pid);`;
+		for (const linger of [true, false]) {
+			const r = await setup({
+				argv: node(spawn + (linger ? "setInterval(()=>{},1000)" : "process.exit(0)")),
+				timeoutMs: 1000,
+			}).run();
+			expect(r.status).toBe(linger ? "timed_out" : "passed");
+			expect(Number(r.preview)).toBeGreaterThan(1);
+			expect(() => process.kill(Number(r.preview), 0)).toThrow();
+		}
+	}, 10000);
+	it("scopes cancellation to the authenticated nonce; rejects overlapping calls and cannot publish after revocation", async () => {
+		const { run, v } = setup({ argv: node("setInterval(()=>{},9999)") });
+		const running = run();
+		await expect(run()).rejects.toThrow(/progress/);
+		while (v.get("E-1")?.stage !== "check") await sleep(5);
+		expect(v.cancel("wrong", { ...actor, nonce: "two" })).toBe(false);
+		expect(v.cancel("old", { ...actor, generation: 2 })).toBe(false);
+		expect(v.cancel("stop", actor)).toBe(true);
+		expect(await running).toMatchObject({ status: "cancelled", reason: "stop", eligible: false });
+		expect(v.busy).toBe(false);
+	});
+	it("revokes during preparation and preserves an observed exit as stale on concurrent delivery change", async () => {
+		const { v, provider, worker, run } = setup({ argv: node("setTimeout(()=>{},200)") });
+		const prepare = provider.materialize.bind(provider);
+		provider.materialize = async (...args) => {
+			v.cancel("shutdown");
+			return prepare(...args);
+		};
+		expect(await run()).toMatchObject({ status: "cancelled", exitCode: null, eligible: false });
+		provider.materialize = prepare;
+		const running = run();
+		while (v.get("E-2")?.stage !== "check") await sleep(5);
+		writeFileSync(join(worker, "a"), "B");
+		expect(await running).toMatchObject({ status: "passed", stale: true, eligible: false });
+	});
+	it("keeps binding-specific latest attempts and caps launches", async () => {
+		const { v, run } = setup();
+		const binding = { criterionId: "AC-1", criterionRevision: 1 };
+		const first = await v.run({ ...actor, capture: () => ({ bindings: [binding] }) });
+		const next = await run();
+		expect(v.eligible(first.attemptId, "test", next.revision, binding)).toBe(true);
+		expect(v.eligible(first.attemptId, "test", next.revision)).toBe(false);
+		for (let i = 0; i < 6; i++) await run();
+		await expect(run()).rejects.toThrow(/limit/);
+	});
+	it("fails closed on log and event I/O failure", async () => {
+		for (const file of ["evidence", "evidence.jsonl"]) {
+			const { dir, run, warnings } = setup();
+			if (file === "evidence") writeFileSync(join(dir, file), "not a directory");
+			else mkdirSync(join(dir, file));
+			expect(await run()).toMatchObject({ status: "infra_error", eligible: false });
+			if (file.endsWith("jsonl")) expect(warnings.length).toBe(1);
+		}
+	});
+	it("deduplicates equal paths without losing owners; rejects conflicts, links, prefix and case collisions", async () => {
+		const { dir, worker } = setup();
+		const other = join(dir, "z");
+		mkdirSync(other);
+		const p = new CandidateProvider({ folders: dir, workers: ["z", "w"] }, dir);
+		await expect(p.ready()).rejects.toThrow(/empty/);
+		const file = join(other, "a");
+		writeFileSync(file, "A");
+		const c = await p.ready();
+		expect(c.files.map((f) => f.owner)).toEqual(["w", "z"]);
+		mkdirSync(join(worker, "node_modules"));
+		writeFileSync(join(worker, "node_modules", "tmp"), "generated");
+		expect((await p.ready()).revision).toEqual(c.revision);
+		chmodSync(file, 0o755);
+		await expect(p.ready()).rejects.toThrow(/Conflicting/);
+		writeFileSync(file, "different");
+		await expect(p.ready()).rejects.toThrow(/Conflicting/);
+		rmSync(file);
+		mkdirSync(file);
+		writeFileSync(join(file, "child"), "x");
+		await expect(p.ready()).rejects.toThrow(/Conflicting/);
+		rmSync(file, { recursive: true });
+		writeFileSync(join(other, "A"), "A");
+		await expect(p.ready()).rejects.toThrow(/Conflicting/);
+		symlinkSync(worker, join(other, "link"));
+		await expect(p.ready()).rejects.toThrow(/Unsupported/);
+	});
+});

@@ -27,7 +27,7 @@ const GENERATED_DIRS = new Set([
 	".mypy_cache",
 	".ruff_cache",
 ]);
-const generated = (name: string, dir: boolean): boolean =>
+export const generated = (name: string, dir: boolean): boolean =>
 	dir ? GENERATED_DIRS.has(name) : name.endsWith(".pyc") || name === ".DS_Store";
 
 /** Whether a member's folder holds any file (empty subfolders and generated files do not count). */
