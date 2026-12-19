@@ -236,6 +236,7 @@ describe("SwarmController with real Pi children", () => {
 		const c = controller(cwd, {}, mentions);
 		await c.start();
 		try {
+			expect(c.snapshot()).not.toHaveProperty("review");
 			// worker-1 reads its brief and hands off to the verifier, which signs off to the coordinator.
 			await until(() => mentions.length > 0, 20_000, "coordinator mention").catch((e) => {
 				console.log(
@@ -1768,11 +1769,14 @@ describe("SwarmController with real Pi children", () => {
 					await c.start();
 					await until(() => parked(c, "worker-1"));
 					c.post({ text: "@inspect @verifier discussion only" });
+					expect(c.snapshot().review).toMatchObject({ reviewer: "inspect", current: false, nominations: [] });
 					await expect(c.reviewCandidate()).rejects.toThrow(/landed/);
+					expect(c.snapshot().review?.failure).toMatch(/landed/);
 					expect(starts).toEqual([]);
 					const head = landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
 					const [first, again] = await Promise.all([c.reviewCandidate(), c.reviewCandidate()]);
 					expect(first).toEqual(again);
+					expect(c.snapshot().review).toMatchObject({ current: true, candidateId: "C-1", revision: { commit: head } });
 					expect(await c.reviewCandidate()).toMatchObject({ duplicate: true, candidateId: first.candidateId });
 					await until(() => starts.length === maxActiveTurns);
 					expect(starts[0]).toContain("inspect candidateId=C-1");
@@ -1831,6 +1835,7 @@ describe("SwarmController with real Pi children", () => {
 					criterion: { ...criterion, expected: "two" },
 				});
 				expect(c.board.entries.filter((e) => e.text.includes("C-2 stale"))).toHaveLength(1);
+				expect(c.snapshot().review).toMatchObject({ current: false, candidateId: "C-2", gaps: [{ id: "stale" }] });
 				expect(await c.reviewCandidate()).toMatchObject({ candidateId: "C-3" });
 			} finally {
 				release();
@@ -1966,6 +1971,15 @@ describe("SwarmController with real Pi children", () => {
 				const blockers = c.board.entries.filter((e) => e.from === "system" && e.text.includes("F-1 open"));
 				expect(blockers).toHaveLength(1);
 				expect(blockers[0]?.to).toEqual([mode === "folder" ? "worker-1" : "coordinator"]);
+				const liveReview = c.snapshot().review!;
+				expect(liveReview).toMatchObject({
+					current: true,
+					verdict: "changes_requested",
+					findings: [{ status: "open" }],
+				});
+				expect(JSON.stringify(liveReview)).not.toContain("console.log(5)");
+				liveReview.findings[0]!.status = "resolved";
+				expect(c.snapshot().review?.findings[0]?.status).toBe("open");
 				expect(c.snapshot().acceptance?.counts.verified).toBe(1);
 				expect((await c.finishCheck()).join()).toContain("review/F-1");
 				waive(c);
@@ -1998,6 +2012,10 @@ describe("SwarmController with real Pi children", () => {
 					],
 				});
 				expect(result.review?.reports).toHaveLength(2);
+				const finalReview = c.snapshot().review!;
+				expect(finalReview).toEqual(result.review);
+				finalReview.findings[0]!.rechecks.length = 0;
+				expect(c.snapshot().review?.findings[0]?.rechecks[0]?.rationale).toBe("empty now handled");
 				expect(result.checkout?.changes ?? []).toEqual([]);
 				expect(existsSync(join(c.runDir, "review-C-2.diff"))).toBe(true);
 				if (result.output) expect(existsSync(join(result.output.dir, "inspect"))).toBe(false);
@@ -2102,8 +2120,11 @@ describe("SwarmController with real Pi children", () => {
 			}
 		}, 90000);
 		it("marks both historical on delivery drift after accepted finish and freezes results across usage rewrites", async () => {
-			const { c, cwd, nominate } = await forReview();
+			const { c, cwd, nominate, state } = await forReview();
 			await nominate();
+			const observe = vi.spyOn(state.provider, "observe");
+			expect(c.snapshot().review?.verdict).toBe("approved");
+			expect(observe).not.toHaveBeenCalled();
 			c.board.subscribe((e) => {
 				if (e.kind === "result" && e.from === "coordinator") landFile(cwd, c.branch, "late", "late");
 			});
@@ -2116,6 +2137,9 @@ describe("SwarmController with real Pi children", () => {
 			});
 			expect(result.review?.verdict).toBeUndefined();
 			expect(result.review?.gaps[0]?.id).toBe("stale");
+			const current = vi.spyOn(state.provider, "current");
+			expect(c.snapshot().review).toEqual(result.review);
+			expect(current).not.toHaveBeenCalled();
 			const before = JSON.stringify(result.review);
 			c.recordCoordinatorUsage({ ...ZERO_USAGE, input: 123 });
 			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).review)).toBe(before);

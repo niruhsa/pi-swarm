@@ -85,6 +85,8 @@ Ask `/swarm` for independent review, or add this entry to `members` in a **copy*
 
 Check the extra member, cost and gate before Start. Exactly one reviewer and one verifier, approved criteria and checks are required. This is a separate non-author session on the same model, not another test runner. An independent test author, if wanted, is an ordinary worker with a tests-only brief.
 
+In `/swarm board`, press **Tab** to cycle from Posts to Roster to **Code review**. This read-only pane appears only for teams with a reviewer. Before the first nomination it shows who will review the work. Then it follows the candidate, verdict and findings. Use **↑/↓** or **j/k** to select a finding or review history, **Enter** to expand and scroll, and **Esc** to collapse or leave. Open blockers carry over to new candidates. A stale or superseded approval is historical, not a sign-off on current work.
+
 The coordinator calls `swarm_review_candidate` after integration. Both lanes inspect the same pinned delivery under existing turn and budget limits. Blocking findings require fixes and explicit rechecks on a fresh nomination; suggestions never block. Only `results.json` → `completion` says whether all gates passed. Inspect `review` for current versus historical verdicts, owners and gaps. See [review tools and recovery](docs/swarm-md.md#independent-review).
 
 ## Shared tasks (optional)

@@ -1168,7 +1168,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					return {
 						render: (width: number) => view.render(kitFor(theme), width, tui.terminal.rows),
 						handleInput: (data: string) => {
-							const result = view.handleInput(data);
+							const result = view.handleInput(data, tui.terminal.columns, tui.terminal.rows);
 							if (result) {
 								unsubscribe();
 								done(result);
