@@ -1,0 +1,50 @@
+# pi-swarm feature overview
+
+**pi-swarm** splits a coding task across a small team. Your existing Pi session coordinates the work. Workers and a verifier run as separate Pi processes using the same model, whether hosted or [served locally with llama.cpp](docs/quickstart-llama-cpp-mac.md).
+
+```text
+/swarm Have one worker implement sum(a, b) in sum.mjs and another write sum.test.mjs. Ask the verifier to run node --test and report the result.
+```
+
+## From goal to verified work
+
+1. **Review the plan.** Check roles, briefs, workspaces and estimated cost. Edit a brief, change the workspace arrangement where supported, or cancel. No workers start until you approve.
+2. **Work in parallel.** Workers claim files and share progress on a local board. Everyone can read posts, but by default only `@mentioned` teammates wake up. Waiting members make no model calls. Give the coordinator new instructions throughout the run.
+3. **Check the result.** The verifier checks the program against the goal and sends failures back to their owners. Without approved checks, the normal Git workflow requires landed work and a verifier sign-off on the latest team commit; this legacy sign-off does not prove a command passed.
+4. **Review the handoff.** Read the coordinator's summary and inspect the work before merging. By default, you decide when to merge and run it yourself.
+
+## Evidence-based verification
+
+On Linux or macOS, approve a nonempty `checks` list for controller-observed execution. [Check definitions and limits](docs/swarm-md.md#approved-checks) include an example. Inspect the full escaped commands before Start. **Checks run project code, including worker changes, with your OS privileges.** Private copies are not a sandbox.
+
+Each required check needs a passing latest receipt on current delivery. The verifier must separately judge real behavior and coverage on that same revision. Bash, board posts and a passing command alone cannot establish sufficiency. A rerun replaces the old attempt; a changed or unavailable delivery invalidates old evidence. Check `results.json` → `completion.status` and `completion.gaps`, even when `outcome` is `done`. A blocker, time limit or stop is not verification. `verification` records component facts, not a second completion decision.
+
+## Where the work goes
+
+| Starting point                 | Workspace and output                                                                                                                                                                                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Git repository with commits    | Workers get separate worktrees based on `HEAD` and land commits on `swarm/<run-id>/main`. Legacy plans may share a checkout. Checked plans require worker worktrees and use independent copies of the landed commit for checks and verifier judgment.               |
+| Git repository without commits | Worktrees start from a snapshot of your files. Shared checkout mode is unavailable.                                                                                                                                                                                 |
+| Outside Git                    | Each member gets a folder. At shutdown outputs are collected under `swarm-output/<run-id>/<member>/`. Checked inputs are regular, non-generated worker files only. Conflicting paths, empty worker folders and missing or skipped worker inputs prevent completion. |
+
+Workspace checks reject out-of-bounds edits and unsafe Git operations they can detect, but cannot confine programs launched by Bash. Detected changes to your checkout are reported. Cleanup removes clean worktrees and keeps branches and dirty worktrees for review.
+
+## Watch and steer a run
+
+| Command or shortcut        | What you can do                                                                                                     |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `/swarm board` or `Alt+S`  | Follow new posts, filter by member, inspect recent turns or nudge a teammate.                                       |
+| `/swarm status`            | Check member activity, token usage and cost.                                                                        |
+| `Alt+W`                    | Hide or show the live tray above the editor.                                                                        |
+| `/swarm triage` or `Alt+T` | Investigate a stall, deliver unread posts, compact context or restart a member with its brief and workspace intact. |
+| `/swarm stop [@member]`    | Stop one member or the whole run.                                                                                   |
+| `/swarm demo <scene>`      | Explore `plan`, `running`, `board` or `stall` with sample data instead of live workers.                             |
+
+A rule-based monitor retries missed wake-ups and flags repeated tool failures, unanswered mentions and stalled handoffs without calling a model.
+
+## Customize and reuse
+
+- **Run policy:** Set personal defaults in `~/.pi/agent/swarm.json` and override them in `.pi/swarm.json`. Limit simultaneous turns (default: two, including the coordinator), set a spending budget or deadline, and control board notifications and direct user posts.
+- **Team instructions:** Override individual sections of the [bundled prompts](src/prompts/SWARM.md) in a project `SWARM.md` or `.pi/SWARM.md`. See [prompt and settings reference](docs/swarm-md.md).
+- **Run history:** Inspect `.pi/swarms/<run-id>/` for approved `plan.json`, numbered posts in `board.jsonl`, state in `members.json`, sessions and `results.json`. Checked runs also record attempts in `evidence.jsonl` and bounded logs under `evidence/`. Treat commands and logs as sensitive.
+- **Saved plans:** `/swarm plan <file.json>` opens a previous plan or the [sample plan](docs/smoke-plan.json) for fresh approval on your current model. No previous evidence carries over.

@@ -125,7 +125,14 @@ export class CandidateProvider {
 	) {}
 
 	private update(serial: number, identity?: string) {
-		if (serial < this.published) throw new Error("Source observation superseded");
+		if (serial < this.published) {
+			// Concurrent matching observations are harmless; differing or failed ones must
+			// break continuity, never permit an old receipt to become current again.
+			if (identity === this.observed) return;
+			this.observed = undefined;
+			this.epoch++;
+			throw new Error("Source observation superseded");
+		}
 		this.published = serial;
 		if (identity !== this.observed) {
 			this.observed = identity;
@@ -134,7 +141,7 @@ export class CandidateProvider {
 	}
 
 	current(revision: DeliveryRevision) {
-		return this.epoch === revision.epoch && this.observed !== undefined;
+		return this.observed !== undefined && revision.token === `${this.epoch}:${this.observed}`;
 	}
 
 	async observe(job?: Scope): Promise<Candidate> {
@@ -175,7 +182,7 @@ export class CandidateProvider {
 					: { kind: "folder", manifest: identity, epoch, token };
 			return { revision, files, gaps };
 		} catch (err) {
-			if (serial >= this.published && scope.cause !== "cancelled") this.update(serial);
+			if (scope.cause !== "cancelled") this.update(serial);
 			throw err;
 		} finally {
 			if (!job) scope.close();
@@ -272,7 +279,11 @@ export class CandidateProvider {
 }
 
 export async function effectiveCwd(workspace: Workspace, relative: string, scope: Scope) {
+	await directory(workspace.root, scope);
 	const path = join(workspace.cwd, relative);
 	await parents(workspace.cwd, `${relative}/.`, scope);
-	return scope.wait(realpath(path));
+	const root = await scope.wait(realpath(workspace.cwd));
+	const actual = await scope.wait(realpath(path));
+	if (actual !== root && !actual.startsWith(`${root}/`)) throw new Error("cwd outside candidate");
+	return actual;
 }

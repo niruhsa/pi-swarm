@@ -9,6 +9,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { type Completion, completionText } from "./controller/completion.ts";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
@@ -77,6 +78,7 @@ interface PlanDetails {
 
 /** How a run ended. `checkout` says whether the user's checkout changed while it ran. */
 interface Ended {
+	completion?: Completion;
 	totals: Usage;
 	outcome: string;
 	checkout?: { root: string; changes: string[] };
@@ -448,7 +450,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			approvalEpoch++;
 			trayTui = undefined;
 			uiCtx = undefined;
-			if (running()) await live?.stop();
+			if (running() || live?.snapshot().phase === "planned") await live?.stop();
 		});
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
@@ -728,7 +730,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				"Members are starting now. Nothing has landed or been verified yet, so the run is not done. Reply in one line and end your turn; members' posts will wake you.",
 				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member) and read_board to catch up.",
 				...(prompt.includes(rule) ? [] : [rule]),
-				`Propose the merge${policy.merge === "user" ? " for the user to run" : ""} in swarm_finish's summary. Do not edit the members' files yourself.`,
+				plan.checks?.length
+					? `Describe handoff and gaps in swarm_finish. Only controller completion determines readiness. Do not recommend merging incomplete work or edit members' files. Merge policy: ${policy.merge}.`
+					: `Propose the merge${policy.merge === "user" ? " for the user to run" : ""} in swarm_finish's summary. Do not edit the members' files yourself.`,
 			].join(" ");
 		};
 
@@ -949,7 +953,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				if (moved) uiCtx?.ui.notify(moved, "warning");
 				return {
 					content: text(
-						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. Branches are kept for the merge.${moved ? ` ${moved}` : ""}`,
+						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. ${r.completion ? completionText(r.completion) : "Branches are kept for the merge."}${moved ? ` ${moved}` : ""}`,
 					),
 					details: {},
 				};
@@ -1122,7 +1126,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			refresh();
 			ctx.ui.notify(
-				`Stopped ${snap.plan.id} · $${r.totals.costUsd.toFixed(3)}. The board, branches and any dirty worktrees are kept.`,
+				`Stopped ${snap.plan.id} · $${r.totals.costUsd.toFixed(3)}. The board, branches and any dirty worktrees are kept.${r.completion ? ` ${completionText(r.completion)}` : ""}`,
 				"info",
 			);
 			const moved = checkoutWarning(r);

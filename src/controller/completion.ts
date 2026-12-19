@@ -1,0 +1,138 @@
+import type { DeliveryRevision } from "../types.ts";
+import type { Candidate } from "./candidate.ts";
+import type { Actor, Receipt, Verification } from "./verification.ts";
+
+export interface Judgment extends Actor {
+	revision: string;
+	attemptIds: string[];
+	verdict: "sufficient" | "gaps";
+	note: string;
+	at: string;
+}
+export interface Gap {
+	source: "readiness" | "delivery" | "verification" | "lifecycle" | "acceptance" | "review";
+	id: string;
+	reason: string;
+	who: string[];
+}
+export interface Completion {
+	status: "complete" | "complete-with-waivers" | "incomplete";
+	revision?: DeliveryRevision;
+	gaps: Gap[];
+}
+export interface VerificationSummary {
+	checks: { checkId: string; required: boolean; state: string; eligible: boolean; latest?: Readonly<Receipt> }[];
+	judgment?: Judgment & { current: boolean };
+}
+export interface Assessment {
+	candidate?: Candidate;
+	gaps: Gap[];
+	version: number;
+	verification: VerificationSummary;
+	waivers?: string[];
+	criteriaVersion?: number;
+	candidateId?: string;
+}
+
+export function matches(verification: Verification, revision: DeliveryRevision, refs: string[], positive: boolean) {
+	const expected: string[] = [];
+	for (const check of verification.checks.filter((c) => c.required)) {
+		const r = verification.latest(check.id);
+		if (!r || r.revision.token !== revision.token) {
+			if (positive) return false;
+			continue;
+		}
+		if (r.status === "running" || (positive && !verification.eligible(r.attemptId, check.id, revision))) return false;
+		expected.push(r.attemptId);
+	}
+	return expected.length === refs.length && expected.every((id) => refs.includes(id));
+}
+
+/** Common gate join. Acceptance replaces the standalone judgment; review contributes further gaps. */
+export function assess(
+	verification: Verification,
+	verifier: string,
+	candidate: Candidate | undefined,
+	gaps: Gap[],
+	standalone?: { judgment?: Judgment },
+): Assessment {
+	const revision = candidate?.revision;
+	for (const g of candidate?.gaps ?? []) gaps.push({ source: "delivery", ...g });
+	const checks = verification.checks.map((c) => {
+		const latest = verification.latest(c.id);
+		const state = !latest
+			? "not_run"
+			: latest.stale || latest.revision.token !== revision?.token
+				? "stale"
+				: latest.status;
+		const eligible = !!(latest && revision && verification.eligible(latest.attemptId, c.id, revision));
+		if (c.required && !eligible)
+			gaps.push({
+				source: "verification",
+				id: c.id,
+				reason: `${state}${latest ? ` (${latest.attemptId})` : ""}`,
+				who: verification.busy ? [] : [verifier],
+			});
+		return { checkId: c.id, required: c.required, state, eligible, latest };
+	});
+	const summary: VerificationSummary = { checks };
+	if (standalone) {
+		const j = standalone.judgment;
+		const current = !!(
+			revision &&
+			j &&
+			revision.token === j.revision &&
+			matches(verification, revision, j.attemptIds, j.verdict === "sufficient")
+		);
+		if (j) summary.judgment = { ...j, current };
+		if (!current || j?.verdict !== "sufficient")
+			gaps.push({
+				source: "verification",
+				id: "judgment",
+				reason: current
+					? `gaps: ${j?.note}`
+					: `@${verifier} must submit_verification with sufficient coverage and current required attempt IDs`,
+				who: verification.busy ? [] : [verifier],
+			});
+	}
+	return { candidate, gaps, version: verification.version, verification: structuredClone(summary) };
+}
+
+/** Ending is not itself evidence. Reconcile facts accepted at finish against actual post-stop delivery. */
+export function disposition(final: Assessment, accepted: Assessment | undefined, endedBy?: string): Completion {
+	const gaps = [...final.gaps];
+	const revision = final.candidate?.revision;
+	if (endedBy) gaps.push({ source: "lifecycle", id: "termination", reason: endedBy, who: ["coordinator"] });
+	if (!accepted?.candidate || !revision || accepted.candidate.revision.token !== revision.token)
+		gaps.push({
+			source: "delivery",
+			id: "revision",
+			reason: "Accepted delivery unobserved or changed before finalization",
+			who: ["coordinator"],
+		});
+	if (accepted) {
+		if (
+			final.version !== accepted.version ||
+			final.criteriaVersion !== accepted.criteriaVersion ||
+			final.candidateId !== accepted.candidateId
+		)
+			gaps.push({
+				source: "readiness",
+				id: "facts",
+				reason: "Gate facts changed after acceptance",
+				who: ["coordinator"],
+			});
+		for (const g of accepted.gaps) if (!gaps.some((f) => f.source === g.source && f.id === g.id)) gaps.push(g);
+	}
+	return {
+		status: gaps.length ? "incomplete" : final.waivers?.length ? "complete-with-waivers" : "complete",
+		revision,
+		gaps,
+	};
+}
+
+export function completionText(result?: Completion) {
+	return result
+		? `Completion: ${result.status}${result.gaps.length ? ` · gaps: ${result.gaps.map((g) => `${g.source}/${g.id}`).join(", ")}` : ""}.`
+		: "";
+}

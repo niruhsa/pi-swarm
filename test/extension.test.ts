@@ -372,6 +372,42 @@ describe("extension wiring", () => {
 		expect(f.seen.opts).toBeUndefined();
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"presents exact commands before Start and fences cancelled and aborted approval",
+		async () => {
+			for (const action of ["abort", "cancel", "start", "saved"]) {
+				const f = fakePi();
+				const argv = ["node", join(f.ctx.cwd, "absolute argument")];
+				const input = {
+					...f.planArgs(),
+					checks: [{ id: "test", required: true, result: "exit-code", argv, setupArgv: ["npm", "ci"] }],
+					outcome: "done",
+					verification: { passed: true },
+					policy: { maxActiveTurns: 99 },
+				};
+				const ac = new AbortController();
+				f.answer((choices) => {
+					expect(f.seen.opts).toBeUndefined();
+					expect(choices.join()).not.toContain("shared checkout");
+					const card = action === "saved" ? f.messages.at(-1)?.content : f.card();
+					expect(card?.replaceAll("\n", "")).toContain(JSON.stringify(argv));
+					expect(card).toContain("OS privileges");
+					if (action === "abort") ac.abort();
+					return action === "cancel" ? "Cancel" : choices[0];
+				});
+				if (action === "saved") {
+					writeFileSync(join(f.ctx.cwd, "plan.json"), JSON.stringify(input));
+					await f.commands.get("swarm")!.handler("plan plan.json", f.ctx);
+				} else await f.tools.get("swarm_plan")!.execute("id", input, ac.signal, (u) => f.updates.push(u), f.ctx);
+				if (action === "start" || action === "saved") {
+					expect(f.seen.opts?.plan.checks?.[0]?.argv).toEqual(argv);
+					expect(f.seen.opts?.plan).not.toHaveProperty("verification");
+					expect(f.seen.opts?.policy.maxActiveTurns).not.toBe(99);
+				} else expect(f.seen.opts).toBeUndefined();
+			}
+		},
+	);
+
 	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {
 		const f = fakePi();
 		const r = await f.swarmPlan();

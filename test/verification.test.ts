@@ -82,6 +82,39 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 				.map((s) => JSON.parse(s).event),
 		).toEqual(["start", "terminal"]);
 	});
+	it("records a successful setup separately, rejects a moved detached HEAD and invalidates a passing check mid-run", async () => {
+		const { v, run, worker, g } = setup(
+			{ setupArgv: node("console.log('setup')"), argv: node("setTimeout(()=>{},500)") },
+			true,
+		);
+		const pending = run();
+		while (v.get("E-1")?.stage !== "check" && v.busy) await sleep(5);
+		writeFileSync(join(worker, "a"), "B");
+		g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qam", "update");
+		expect(await pending).toMatchObject({
+			status: "passed",
+			stale: true,
+			eligible: false,
+			setup: { exitCode: 0, preview: "setup" },
+		});
+		const moved = await setup(
+			{
+				argv: [
+					"git",
+					"-c",
+					"user.name=t",
+					"-c",
+					"user.email=t@example.org",
+					"commit",
+					"--allow-empty",
+					"-qm",
+					"changed",
+				],
+			},
+			true,
+		).run();
+		expect(moved).toMatchObject({ status: "infra_error", exitCode: 0, reason: "Candidate HEAD moved" });
+	});
 	it("invalidates on source changes, failure to read, and a return to the original commit", async () => {
 		const { provider, g, v, run } = setup({}, true);
 		const r = await run();
@@ -129,6 +162,7 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 		for (const [code, status] of [
 			["test('ok',()=>console.log('x'.repeat(200000)))", "passed"],
 			["test.skip('s',()=>{})", "skipped"],
+			["test('parent',async t=>{await t.test('child',()=>{})})", "passed"],
 			["test('a',()=>{});test.todo('b')", "skipped"],
 			["test('fail',()=>{throw Error('!')})", "failed"],
 		]) {
@@ -140,7 +174,7 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 			const r = await run();
 			expect(r, r.reason).toMatchObject({ status });
 			expect(r.counts?.tests).toBeGreaterThan(0);
-			if (status === "passed") {
+			if (code?.includes("200000")) {
 				const log = readFileSync(join(dir, r.stdout!), "utf8");
 				expect(log).toContain("[truncated]");
 				expect(log.length).toBeLessThan(66000);

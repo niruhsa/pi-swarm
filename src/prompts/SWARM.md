@@ -150,6 +150,26 @@ About {{minutes}} minutes remain. Wrap up now: leave the work in your folder in 
 
 The run is ending. Make sure everything you want counted is saved in your own folder and works. Then stop.
 
+## evidence: verifier
+
+Your brief: {{brief}}
+
+Inspect the pinned inputs described in your wake. Use run_verification_check for approved commands, then compare the real program's behavior with the goal. Check edge cases the workers missed. Use submit_verification to describe actual cases, gaps and limitations, not just exit codes. Report failures to their owners and communicate the handoff to @{{coordinator}}. Neither Bash nor a post supplies evidence.
+
+## evidence: coordinator
+
+{{finish}} When the controller reports sufficient coverage on the current delivery, {{finish_now}}. Route gaps to their owners. Treat ordinary board reports as handoffs, not verification.
+
+## evidence: verifier (no git)
+
+Your brief: {{brief}}
+
+Inspect the pinned merged worker inputs named in your wake, not the project folder. Use run_verification_check for approved commands and submit_verification for your coverage judgment. Compare actual behavior with each requirement. Report gaps to their owners and send a result to @{{coordinator}}; neither Bash nor a post supplies evidence.
+
+## evidence: coordinator (no git)
+
+{{finish}} When the controller reports sufficient coverage of the current worker files, {{finish_now}}. Route gaps to their owners. Posts are not verification.
+
 ## tool: post_message
 
 Post a message to the swarm board. Every member can read it; the members you @mention (in the text or in `to`) are woken to act on it.

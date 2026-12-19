@@ -100,7 +100,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 	};
 }
 
-export const EVIDENCE_ENABLED = false;
+export const EVIDENCE_ENABLED = true;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
@@ -111,7 +111,7 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	const checks = normalizeChecks(plan.checks);
 	if (!checks.length) return plan;
 	if (starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
-	if (!["linux", "darwin"].includes(process.platform))
+	if (starting && !["linux", "darwin"].includes(process.platform))
 		throw new Error("Evidence checks require POSIX process groups on Linux or macOS");
 	if (!checks.some((c) => c.required)) throw new Error("Evidence needs at least one run-wide required check");
 	if (!plan.members.some((m) => m.role === "worker") || plan.members.filter((m) => m.role === "verifier").length !== 1)
@@ -127,8 +127,16 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	)
 		throw new Error("Invalid or duplicate member id");
 	for (const m of plan.members) {
-		if (m.role !== "worker" && m.role !== "verifier") continue;
-		const kind = plan.noGit ? "folder" : m.role === "worker" ? "worktree" : "readonly";
+		const kind =
+			m.role === "coordinator"
+				? "session"
+				: m.role === "monitor"
+					? "none"
+					: plan.noGit
+						? "folder"
+						: m.role === "worker"
+							? "worktree"
+							: "readonly";
 		if (m.workspace.kind !== kind)
 			throw new Error(`Checks require ${kind} for @${m.id}; shared or mixed checkouts are unsupported`);
 	}
@@ -186,9 +194,11 @@ export function buildPlan(
 			id: "coordinator",
 			role: "coordinator",
 			workspace: { kind: "session" },
-			brief: git
-				? "Relays your instructions, answers questions and proposes the merge when @verifier signs off."
-				: "Relays your instructions, answers questions and finishes the run when @verifier signs off.",
+			brief: checks.length
+				? "Coordinates delivery, uses controller completion and reports remaining gaps."
+				: git
+					? "Relays your instructions, answers questions and proposes the merge when @verifier signs off."
+					: "Relays your instructions, answers questions and finishes the run when @verifier signs off.",
 		},
 	];
 	for (const m of input.members) {
@@ -295,5 +305,6 @@ export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): stri
 					"Name files by their path relative to the repository root (src/app.py), never by absolute path:",
 					"each member works in its own checkout, so an absolute path would point outside it.",
 				]),
+		"Optionally propose checks for explicit approval: {id,required,argv,result} with node-test-tap for node --test --test-reporter=tap, or exit-code for non-test checks. Include a required check and a verifier. Approved checks run on isolated landed inputs, not the user's checkout.",
 		"Do not start editing yourself.",
 	].join("\n");

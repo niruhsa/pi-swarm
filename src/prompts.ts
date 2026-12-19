@@ -20,6 +20,8 @@ export const SECTIONS = [
 	"role: coordinator",
 	"role: worker",
 	"role: verifier",
+	"evidence: verifier",
+	"evidence: coordinator",
 	"wake",
 	"wake: coordinator",
 	"keep-going",

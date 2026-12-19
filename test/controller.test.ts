@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { BoardClient } from "../src/board/socket.ts";
 import {
 	COORDINATOR_POSTS_PER_TURN,
 	type FinishRefusal,
@@ -1440,6 +1441,251 @@ describe("SwarmController with real Pi children", () => {
 			),
 		};
 	};
+
+	describe.skipIf(process.platform === "win32")("checked delivery", () => {
+		afterEach(() => {
+			hook = undefined;
+		});
+		const check = {
+			id: "probe",
+			required: true,
+			argv: ["node", "probe.cjs"],
+			result: "exit-code" as const,
+			cwd: ".",
+			timeoutMs: 15000,
+		};
+		const runCheck = { tool: "run_verification_check", args: { checkId: "probe" } };
+		const verdict = (id: string, verdict = "sufficient") => ({
+			tool: "submit_verification",
+			args: { attemptIds: [id], verdict, note: "Exercised normal and empty inputs" },
+		});
+		async function checked(kind: "git" | "folder" | "unborn" = "git", code = "console.log('ok')") {
+			const cwd = kind === "git" ? repo() : mkdtempSync(join(tmpdir(), "swarm-checked-"));
+			if (kind === "unborn") {
+				for (const args of [
+					["init", "-q"],
+					["config", "user.name", "t"],
+					["config", "user.email", "t@example.org"],
+				])
+					execFileSync("git", args, { cwd });
+				writeFileSync(join(cwd, "seed"), "seed");
+			}
+			const planChecked = { ...(kind === "folder" ? folderPlan() : plan()), checks: [check] };
+			const c = controller(cwd, {}, [], undefined, undefined, { plan: planChecked, finishGraceMs: 500 });
+			let calls: Call[] = [];
+			const replies: string[] = [];
+			hook = (r) => {
+				if (!r.step) return { tool: "read_board" };
+				if (r.member !== "verifier") return { tool: "swarm_wait" };
+				replies.push(JSON.stringify(r.messages.at(-1)));
+				const next = calls[r.step - 1];
+				if (!next) return { tool: "swarm_wait" };
+				if (next.tool === "submit_verification")
+					return {
+						...next,
+						args: { ...next.args, revision: /revision.token=(\d+:[a-f0-9]+)/.exec(r.lastUser)?.[1] ?? "missing" },
+					};
+				return next;
+			};
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			const worker = join(c.runDir, "folders", "worker-1");
+			const file = join(worker, "probe.cjs");
+			const head = kind === "folder" ? undefined : landFile(cwd, c.branch, "probe.cjs", code);
+			if (!head) writeFileSync(file, code);
+			const wake = async (...actions: Call[]) => {
+				calls = actions;
+				replies.length = 0;
+				c.board.postSync("worker-1", { text: "@verifier ready" });
+				await until(() => replies.length > actions.length && parked(c, "verifier"), 30000, "checked handoff");
+				calls = [];
+				return replies.join("\n");
+			};
+			return { c, cwd, head, worker, file, wake };
+		}
+		it("refuses failed approved command despite git status, result post and confident verdict", async () => {
+			const { c, wake, head } = await checked("git", "process.exit(4)");
+			const reply = await wake(
+				runCheck,
+				{ tool: "bash", args: { command: "cd judgment-*/workspace && git status" } },
+				{ tool: "post_message", args: { text: `@coordinator tests pass ${head}`, kind: "result" } },
+				verdict("E-1"),
+			);
+			expect(reply).toContain("working tree clean");
+			expect(reply).toContain("eligible passes");
+			expect(((await c.finish("ok")) as FinishRefusal).refused).toContain("probe: failed");
+			const result = (await c.finish("done", "dependency unavailable")) as RunResults;
+			expect(result).toMatchObject({
+				outcome: "done",
+				completion: { status: "incomplete" },
+				verification: { checks: [{ eligible: false, latest: { exitCode: 4 } }] },
+			});
+		}, 60000);
+		it("requires coverage after a pass; supersedes with gaps, rejects dirty inputs and completes on clean renewal", async () => {
+			const { c, cwd, head, wake } = await checked();
+			writeFileSync(join(cwd, "README.md"), "dirty user");
+			writeFileSync(join(c.runDir, "worktrees", "worker-1", "draft"), "unlanded");
+			const log = await wake(runCheck);
+			expect(log).toContain("passed");
+			expect(((await c.finish("ok")) as FinishRefusal).refused).toContain("judgment");
+			expect(await wake(verdict("E-99"))).toContain("Cite exactly");
+			expect(await wake(verdict("E-1"), verdict("E-1", "gaps"))).toContain("gaps");
+			expect((await c.finishCheck()).join()).toContain("gaps");
+			const dirty = await wake(
+				{ tool: "bash", args: { command: "echo dirty >> judgment-*/workspace/probe.cjs" } },
+				verdict("E-1"),
+			);
+			expect(dirty).toContain("Candidate input changed");
+			await wake(verdict("E-1"));
+			c.setCoordinatorBusy(true);
+			const r = (await c.finish("summary")) as RunResults;
+			expect(r).toMatchObject({
+				completion: { status: "complete", revision: { commit: head }, gaps: [] },
+				verification: { judgment: { current: true, attemptIds: ["E-1"] } },
+			});
+			expect(r.worktrees.kept.length).toBeGreaterThan(0);
+			const before = JSON.stringify(r.verification);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 1 });
+			const saved = JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8"));
+			expect(JSON.stringify(saved.verification)).toBe(before);
+			expect(existsSync(join(c.runDir, saved.verification.checks[0].latest.stdout))).toBe(true);
+		}, 90000);
+		it("reopens on a failed same-source rerun and cannot revive old judgments after ref loss", async () => {
+			const marker = join(mkdtempSync(join(tmpdir(), "marker-")), "fail");
+			const { c, cwd, head, wake } = await checked(
+				"git",
+				`if(require('fs').existsSync(${JSON.stringify(marker)}))process.exit(1)`,
+			);
+			await wake(runCheck, verdict("E-1"));
+			expect(await c.finishCheck()).toEqual([]);
+			writeFileSync(marker, "fail");
+			await wake(runCheck);
+			expect((await c.finishCheck()).join()).toMatch(/failed.*judgment/);
+			rmSync(marker);
+			await wake(runCheck, verdict("E-3"));
+			expect(await c.finishCheck()).toEqual([]);
+			const ref = `refs/heads/${c.branch}`;
+			execFileSync("git", ["update-ref", "-d", ref], { cwd });
+			expect((await c.finishCheck()).join()).toContain("delivery/source");
+			execFileSync("git", ["update-ref", ref, head!], { cwd });
+			expect((await c.finishCheck()).join()).toContain("stale");
+			c.finalRound();
+			expect(await c.finish("done")).toMatchObject({ outcome: "done", completion: { status: "incomplete" } });
+		}, 90000);
+		it("checks unborn Git, then rechecks after acceptance when delivery changes during shutdown", async () => {
+			const { c, cwd, wake } = await checked("unborn");
+			await wake(runCheck, verdict("E-1"));
+			expect(await c.finishCheck()).toEqual([]);
+			let newHead = "";
+			c.board.subscribe((e) => {
+				if (e.from === "coordinator" && e.kind === "result") newHead = landFile(cwd, c.branch, "late", "late");
+			});
+			const result = (await c.finish("verified")) as RunResults;
+			expect(result).toMatchObject({
+				branch: { commit: newHead },
+				completion: { status: "incomplete" },
+				verification: { checks: [{ state: "stale" }] },
+			});
+		}, 60000);
+		it.each([true, false])(
+			"reconciles worker copies, ignoring only nonmanifest skips: skip worker=%s",
+			async (skip) => {
+				const { c, cwd, worker, file, wake } = await checked("folder");
+				await wake(runCheck, verdict("E-1"));
+				expect(await c.finishCheck()).toEqual([]);
+				chmodSync(file, 0o755);
+				expect((await c.finishCheck()).join()).toContain("stale");
+				writeFileSync(file, "console.log('new')");
+				await wake(runCheck, verdict("E-2"));
+				writeFileSync(join(worker, "generated.pyc"), "cache");
+				const output = join(cwd, "swarm-output", c.runId, "worker-1");
+				mkdirSync(output, { recursive: true });
+				cpSync(join(worker, "generated.pyc"), join(output, "generated.pyc"));
+				if (skip) cpSync(file, join(output, "probe.cjs"));
+				const r = (await c.finish("ok")) as RunResults;
+				expect(r.completion?.status).toBe(skip ? "incomplete" : "complete");
+				expect(r.output?.skipped).toContain("worker-1/generated.pyc");
+				expect(r.completion?.gaps.some((g) => g.id === "export")).toBe(skip);
+			},
+			60000,
+		);
+		it("fails closed on shared layout, startup failure and budget exhaustion", async () => {
+			const cwd = repo();
+			const invalid = plan();
+			invalid.checks = [check];
+			invalid.members[1]!.workspace.kind = "shared";
+			const blocked = controller(cwd, {}, [], undefined, undefined, { plan: invalid });
+			await expect(blocked.start()).rejects.toThrow(/shared/);
+			expect(execFileSync("git", ["branch", "--list", blocked.branch], { cwd, encoding: "utf8" })).toBe("");
+			const checkedPlan = { ...plan(), checks: [check] };
+			const failed = track(
+				new SwarmController({
+					cwd,
+					plan: checkedPlan,
+					policy: DEFAULT_POLICY,
+					pi: { command: "missing-swarm-bin", args: [] },
+					memberExtension: MEMBER_EXT,
+				}),
+			);
+			await expect(failed.start()).rejects.toThrow(/Could not start/);
+			expect(failed.results).toMatchObject({
+				outcome: "failed",
+				completion: { status: "incomplete" },
+				verification: { checks: [{ state: "not_run" }] },
+			});
+			const held = controller(cwd, { budgetUsd: 0.000001 }, [], undefined, undefined, { plan: checkedPlan });
+			await held.start();
+			await until(() => !!held.results);
+			expect(held.results).toMatchObject({ outcome: "stopped", completion: { status: "incomplete" } });
+			expect(held.results?.cannotGoOn?.missing.join()).toContain("probe");
+		}, 60000);
+		it("keeps a current verdict across replacement, then refuses stale evidence on a new commit", async () => {
+			const { c, cwd, wake } = await checked();
+			await wake(runCheck, verdict("E-1"));
+			await c.replace("verifier");
+			await until(() => parked(c, "verifier"));
+			expect(await c.finishCheck()).toEqual([]);
+			landFile(cwd, c.branch, "later", "updated");
+			expect((await c.finishCheck()).join()).toContain("stale");
+			await c.finish("try");
+			await c.finish("try");
+			await c.finish("try");
+			expect(c.results).toMatchObject({ outcome: "stopped", completion: { status: "incomplete" } });
+		}, 60000);
+		it("fences role, generation, expired and spoofed IPC, and cancels an in-flight attempt on replacement", async () => {
+			const { c } = await checked("git", "setTimeout(()=>{},10000)");
+			const state = c as unknown as {
+				server: { path: string };
+				members: Map<string, { capability: string; admitted?: number }>;
+			};
+			const client = (name: string, token?: string) => new BoardClient(state.server.path, name, token);
+			const token = state.members.get("verifier")!.capability;
+			const old = client("verifier", token);
+			const spoofed = client("verifier", state.members.get("worker-1")!.capability);
+			const worker = client("worker-1", state.members.get("worker-1")!.capability);
+			try {
+				await expect(old.request({ op: "read" })).rejects.toThrow(/expired/);
+				hook = (r) => (r.step === 0 ? { tool: "read_board", delayMs: 2000 } : { tool: "swarm_wait" });
+				c.wake("verifier");
+				c.wake("worker-1");
+				await until(() => !!state.members.get("verifier")!.admitted && !!state.members.get("worker-1")!.admitted);
+				const request = { op: "run_verification_check" as const, nonce: "a".repeat(32), checkId: "probe" };
+				await expect(spoofed.request({ op: "park" })).rejects.toThrow(/Unauthorized/);
+				await expect(worker.request(request)).rejects.toThrow(/Verifier only/);
+				await expect(old.request({ ...request, checkId: "unknown" })).rejects.toThrow(/Unknown/);
+				const job = old.request(request);
+				await until(() => existsSync(join(c.runDir, "evidence.jsonl")));
+				await c.replace("verifier");
+				expect(await job).toMatchObject({ data: { status: "cancelled", eligible: false } });
+				await expect(old.request(request)).rejects.toThrow(/expired/);
+				expect(await c.stop()).toMatchObject({ completion: { status: "incomplete" } });
+			} finally {
+				old.close();
+				worker.close();
+				spoofed.close();
+			}
+		}, 60000);
+	});
 
 	it("outside a repository, members work in their own folders, and the run collects them without overwriting", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));

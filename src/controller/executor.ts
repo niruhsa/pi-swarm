@@ -68,6 +68,10 @@ export class Scope {
 	private deadline: number;
 	private timer: NodeJS.Timeout;
 	private abort = new AbortController();
+	private finish!: () => void;
+	readonly finished = new Promise<void>((resolve) => {
+		this.finish = resolve;
+	});
 	cause?: "timed_out" | "cancelled";
 	unsafe = false;
 
@@ -88,12 +92,14 @@ export class Scope {
 
 	close() {
 		clearTimeout(this.timer);
+		this.finish();
 	}
 	get reason(): string | undefined {
 		return this.abort.signal.reason?.message;
 	}
 
 	check() {
+		if (this.unsafe) throw new Error("Cannot confirm process termination");
 		if (performance.now() >= this.deadline) this.cancel("attempt deadline", "timed_out");
 		try {
 			this.guard?.();

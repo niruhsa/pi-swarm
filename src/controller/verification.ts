@@ -86,12 +86,7 @@ export function nodeSummary(text: string): Counts | undefined {
 		number,
 		number,
 	];
-	if (
-		tests !== pass + fail + cancelled + skipped + todo ||
-		plan > tests + suites ||
-		(!plan && tests) ||
-		(!suites && plan !== tests)
-	)
+	if (tests !== pass + fail + cancelled + skipped + todo || plan > tests + suites || (!plan && (tests || suites)))
 		return;
 	return { tests, pass, fail, cancelled, skipped, todo };
 }
@@ -112,7 +107,7 @@ class Capture {
 		this.previous = text.slice(-8);
 	}
 	counts() {
-		if (!this.head.toString().startsWith("TAP version 13\n") || this.summaries !== 1) return;
+		if (!/^TAP version 13\r?\n/.test(this.head.toString()) || this.summaries !== 1) return;
 		return nodeSummary(this.tail.toString());
 	}
 	bytes() {
@@ -160,7 +155,10 @@ export class Verification {
 		const checks = normalizeChecks([...this.checks, input]);
 		const next = checks.at(-1)!;
 		if (next.required) throw new Error("Live amendments cannot add run-wide checks");
-		return () => this.definitions.set(next.id, next);
+		return () => {
+			if (this.definitions.has(next.id) || this.definitions.size >= 16) throw new Error("Check addition superseded");
+			this.definitions.set(next.id, next);
+		};
 	}
 	get busy() {
 		return !!this.active;
@@ -222,11 +220,7 @@ export class Verification {
 			throw new Error("Attempt limit reached for this check");
 		const start = performance.now();
 		const scope = new Scope(Math.min(check.timeoutMs, admission.remainingMs ?? Infinity), admission.guard);
-		let resolve!: () => void;
-		const done = new Promise<void>((res) => {
-			resolve = res;
-		});
-		this.active = { admission, scope, done };
+		this.active = { admission, scope, done: scope.finished };
 		try {
 			const candidate = await this.provider.ready(scope);
 			scope.check();
@@ -258,8 +252,22 @@ export class Verification {
 			try {
 				this.persist("start", r);
 				mkdirSync(join(this.runDir, "evidence", r.attemptId), { recursive: true, mode: 0o700 });
-				await scope.wait(mkdir(root, { mode: 0o700 }));
-				allocated = true;
+				scope.check();
+				const creation = mkdir(root, { mode: 0o700 });
+				try {
+					await scope.wait(creation);
+					allocated = true;
+				} catch (err) {
+					// A filesystem callback can arrive after cancellation. Never launch from it.
+					if (scope.cause)
+						void creation
+							.then(
+								() => rm(root, { recursive: true, force: true }),
+								() => {},
+							)
+							.catch(() => this.warn(`Retained private check directory: ${root}`));
+					throw err;
+				}
 				const workspace = await this.provider.materialize(candidate, root, scope);
 				const run = async (command: Command, stage: "setup" | "check") => {
 					r.effectiveCwd = await effectiveCwd(workspace, check.cwd, scope);
@@ -319,10 +327,10 @@ export class Verification {
 				await this.provider.ready(scope, r.revision);
 				scope.check();
 			} catch (err) {
-				r.stale = true;
+				if (!scope.cause) r.stale = true;
 				r.reason ??= message(err);
 			}
-			if (scope.cause && !scope.unsafe) {
+			if (scope.cause && !scope.unsafe && !r.retained) {
 				r.status = scope.cause;
 				r.reason = scope.reason;
 			}
@@ -343,7 +351,6 @@ export class Verification {
 			scope.close();
 			if (scope.unsafe) this.unsafe = true;
 			this.active = undefined;
-			resolve();
 		}
 	}
 }

@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { describe, expect, it } from "vitest";
 import { COORDINATOR_POSTS_PER_TURN } from "../src/controller/controller.ts";
 import { COORDINATOR_WAITS_PER_TURN } from "../src/index.ts";
@@ -228,6 +229,128 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 		}
 	}, 120_000);
 });
+
+it.skipIf(process.platform === "win32")(
+	"approves a saved sum plan, runs real Node TAP and finishes from controller evidence",
+	async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-sum-"));
+		const git = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
+		git("init", "-q", "-b", "main");
+		git("config", "user.email", "t@example.com");
+		git("config", "user.name", "t");
+		git("commit", "--allow-empty", "-qm", "init");
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+		const plan = JSON.parse(readFileSync(resolve("docs/smoke-plan.json"), "utf8"));
+		plan.checks = [
+			{ id: "sum-tests", required: true, result: "node-test-tap", argv: ["node", "--test", "--test-reporter=tap"] },
+		];
+		plan.members[2].brief = "Check sum on normal and negative inputs.";
+		plan.verification = { passed: true };
+		plan.policy = { maxActiveTurns: 99 };
+		writeFileSync(join(cwd, "saved.json"), JSON.stringify(plan));
+		const stub = new StubModel((r) => {
+			if (r.member === "coordinator")
+				return r.lastUser.includes("Verification sufficient") && !r.step
+					? { tool: "swarm_finish", args: { summary: "Sum tested" } }
+					: { text: "Standing by." };
+			if (!r.step) return { tool: "read_board" };
+			if (r.member === "verifier") {
+				if (r.step === 1) return { tool: "run_verification_check", args: { checkId: "sum-tests" } };
+				if (r.step === 2)
+					return {
+						tool: "submit_verification",
+						args: {
+							revision: /\d+:[a-f0-9]{40}/.exec(JSON.stringify(r.messages.at(-1)))?.[0] ?? "missing",
+							attemptIds: ["E-1"],
+							verdict: "sufficient",
+							note: "2 + 3 and -1 + 1 covered",
+						},
+					};
+			} else if (!r.turn && r.step === 1) {
+				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+				const impl = r.member === "impl";
+				const file = impl ? "sum.mjs" : "sum.test.mjs";
+				const contents = impl
+					? "export function sum(a,b){return a+b;}"
+					: `import test from "node:test";import assert from "node:assert/strict";import {sum} from "./sum.mjs";test("sum",()=>{assert.equal(sum(2,3),5);assert.equal(sum(-1,1),0)})`;
+				return {
+					tool: "bash",
+					args: {
+						command: `git rebase ${branch} && echo '${contents}' > ${file} && git add ${file} && git commit -qm landed && git push -q . HEAD:${branch}`,
+					},
+				};
+			}
+			return { tool: "swarm_wait" };
+		});
+		const url = await stub.start();
+		const child = spawn(
+			process.execPath,
+			[
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-extensions",
+				"-e",
+				resolve("src/index.ts"),
+				"--provider",
+				"huggingface",
+				"--model",
+				"Qwen/Qwen3.8-27B:wafer",
+			],
+			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(mkdtempSync(join(tmpdir(), "swarm-home-")), url) } },
+		);
+		const send = (o: unknown) => child.stdin.write(`${JSON.stringify(o)}\n`);
+		let card = "",
+			approved = false,
+			stderr = "";
+		child.stderr.on("data", (s) => {
+			stderr += s;
+		});
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			const rec = JSON.parse(line);
+			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
+			if (rec.type === "extension_ui_request" && rec.method === "select") {
+				approved =
+					card.includes("sum-tests") && card.includes("--test-reporter=tap") && !existsSync(join(cwd, ".pi", "swarms"));
+				send({ type: "extension_ui_response", id: rec.id, value: rec.options[0] });
+			}
+		});
+		try {
+			send({ id: "1", type: "prompt", message: "/swarm plan saved.json" });
+			const dir = join(cwd, ".pi", "swarms");
+			const end = Date.now() + 35000;
+			for (;;) {
+				const run = existsSync(dir) ? readdirSync(dir).find((n) => n.startsWith("smoke-")) : undefined;
+				if (run && existsSync(join(dir, run, "results.json"))) {
+					const read = (name: string) => JSON.parse(readFileSync(join(dir, run, name), "utf8"));
+					expect(approved).toBe(true);
+					expect(read("plan.json")).not.toHaveProperty("verification");
+					expect(read("results.json")).toMatchObject({
+						policy: { maxActiveTurns: 1 },
+						completion: { status: "complete" },
+						verification: {
+							checks: [{ latest: { attemptId: "E-1", counts: { pass: 1 } }, eligible: true }],
+							judgment: { current: true },
+						},
+					});
+					break;
+				}
+				if (Date.now() > end || child.exitCode !== null)
+					throw new Error(
+						`No checked results; ${stderr.slice(-500)} ${JSON.stringify(stub.requests.map((r) => [r.member, r.step, r.messages.at(-1)])).slice(-3000)}`,
+					);
+				await new Promise((res) => setTimeout(res, 100));
+			}
+		} finally {
+			child.stdin.end();
+			child.kill("SIGTERM");
+			await stub.stop();
+		}
+	},
+	60000,
+);
 
 // The loop from a real run: swarm_finish is refused (no sign-off), and the coordinator, mid-turn,
 // keeps calling tools. The verifier cannot answer while the coordinator holds the only turn, so

@@ -2,6 +2,7 @@
 // folder of its own, and at the end of the run the folders are copied into the project.
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	constants,
 	copyFileSync,
 	existsSync,
@@ -99,9 +100,10 @@ const filesUnder = (dir: string, rel: string): string[] =>
  * not copied. `to` must not lie under a symbolic link below `root` (the project folder); when it
  * does, nothing is copied.
  */
-export function collectFolder(from: string, to: string, root: string): Collected {
+export function collectFolder(from: string, to: string, root: string, preserveMode = false): Collected {
 	const out: Collected = { copied: [], skipped: [], failed: [] };
 	if (!existsSync(from)) return out;
+	if (preserveMode && !lstatSync(from).isDirectory()) throw new Error("Expected regular worker directory");
 	const rel = relative(root, to);
 	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new Error(`${to} is not inside ${root}`);
 	// No symbolic link (or file) may stand where the output folder or one of its parents goes.
@@ -133,6 +135,7 @@ export function collectFolder(from: string, to: string, root: string): Collected
 				try {
 					mkdirSync(dst, { recursive: true });
 					copyFileSync(s, d, constants.COPYFILE_EXCL);
+					if (preserveMode) chmodSync(d, lstatSync(s).mode & 0o777);
 					out.copied.push(r);
 				} catch (err) {
 					// Only a name taken in the output folder is a conflict; anything else is a failed copy.

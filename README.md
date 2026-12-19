@@ -52,6 +52,18 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 | `/swarm stop [@member]`    | Stops the run, or one member; the board and branches are kept   |
 | `alt+w`                    | Hides or shows the tray                                         |
 
+## Approved verification checks
+
+On macOS and Linux, add `checks` to a plan before approval to require controller-observed execution. For example, add this field to a **copy** of [the smoke plan](docs/smoke-plan.json) and open it with `/swarm plan <file.json>`:
+
+```json
+"checks": [{"id":"sum-tests","required":true,"argv":["node","--test","--test-reporter=tap"],"result":"node-test-tap","timeoutMs":30000}]
+```
+
+Review every argument, including any setup command. **Checks execute project code, including workers’ changes, with your OS privileges.** Private copies are not sandboxes. Commands and logs in `.pi/swarms/<run-id>/` can contain sensitive information. Checked Git plans require worker worktrees, not shared checkouts. Outside Git, only regular worker inputs are checked; conflicting paths or missed exports prevent completion.
+
+The verifier must also assess coverage on that revision. A passing test alone, a Bash call or a confident post cannot finish a checked run. Read `results.json` → `completion` for disposition and gaps, not `outcome: "done"` or a merge suggestion. Plans without checks keep the legacy sign-off behavior. See [check contracts and limits](docs/swarm-md.md#approved-checks).
+
 ## Learn more
 
 - [Quickstart](docs/quickstart-llama-cpp-mac.md): a first swarm on a 32 GB Mac in four steps.

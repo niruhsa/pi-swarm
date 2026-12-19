@@ -48,6 +48,28 @@ Placeholders, written `{{name}}`:
 | `finish`                             | The coordinator's rule for `swarm_finish` (see below)                                          |
 | `finish_now`                         | What the coordinator does on a sign-off: finish now, or in a timed run not yet (see below)     |
 
+## Approved checks
+
+`checks` is an optional top-level plan field, **not** a policy setting. Review the card and use **Inspect approved commands** for a paged view. Start approves exact argument arrays for this run only. Opening a saved `plan.json` restores definitions, not policy, approvals, receipts or verdicts. Omitted or empty checks use legacy sign-off (described under Settings).
+
+```json
+{
+	"id": "sum-tests",
+	"required": true,
+	"cwd": ".",
+	"argv": ["node", "--test", "--test-reporter=tap"],
+	"result": "node-test-tap",
+	"timeoutMs": 30000
+}
+```
+
+- Include one verifier and at least one required check. Up to 16 unique lowercase kebab-case IDs (48 characters), eight attempts each. `cwd` defaults to `.` and must be relative without traversal. `timeoutMs` defaults to 120000; maximum 600000 including preparation and setup, bounded by final grace. Each argv has 1–64 nonblank strings (2048 characters each, 8192 total). No shell expansion, automatic install or retries. Optional `setupArgv` (for example `["npm","ci"]`) runs separately in the same fresh copy. Setup failure is an infrastructure gap.
+- Use `node-test-tap` for the Node test reporter shown above. Its final counts distinguish `passed`, `failed`, `no_tests` and `skipped` (even one skip or TODO). Invalid reports and cancelled tests cannot pass. `exit-code` is for non-test probes, type checks and builds, not an adapter for arbitrary test runners. It records no test counts. Other outcomes include `timed_out`, `cancelled` and `infra_error`. Optional checks may remain `not_run`.
+- Supported hosts: macOS and Linux with POSIX process groups. Git requires worktree workers and a read-only verifier, including on a snapshot base. Checks use independent repositories detached at the landed team commit. No uncommitted work, implicit LFS downloads, submodules or symbolic links. Outside Git the input is a merge of nonempty worker folders, keyed by owner, path, bytes and execute bits. Generated inputs (`node_modules`, `.git`, `.venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.pyc`, `.DS_Store`) are excluded. Resolve conflicting files, directory/file or case collisions before retrying. A worker input skipped during non-overwriting export blocks completion even if identical. Other exports, including verifier notes, are not covered.
+- `evidence: verifier` and `evidence: coordinator` (also `(no git)`) replace the legacy verifier role and coordinator wake. The controller also supplies approved IDs and finish instructions independently of overrides. The verifier uses `run_verification_check({checkId})`, investigates the real program in a separate pinned workspace, then calls `submit_verification({revision, attemptIds, verdict, note})` with `revision.token`, latest required receipts, `sufficient` or `gaps`, and actual cases, gaps and limitations. Communicate the handoff on the board. Neither Bash nor posts count as evidence. A new revision or observed loss of the source requires fresh checks; a rerun supersedes earlier evidence even if it fails. Request another handoff for a fresh workspace; change approved commands only by starting a new run.
+- **Checks run project code with your OS privileges, including code changed by workers.** The controller uses a minimal environment, private home and temp, closed stdin and best-effort process-group cleanup, not a sandbox or hermetic dependency isolation. Review untrusted programs before approval. Protect `plan.json`, `evidence.jsonl`, bounded head/tail logs under `evidence/`, session transcripts and `results.json`: commands, paths and output may be sensitive.
+- `results.json` → `verification` records latest receipts, eligibility and judgment. Only `completion.status` describes final readiness; inspect `completion.gaps` by source, ID, reason and responsible members. A blocker or timed final round can end a run despite gaps; stopping, failure or delivery drift cannot count as complete. `outcome` records lifecycle only. Review actual delivery before merging; later edits are outside the claim.
+
 ## Settings
 
 Put settings in `.pi/swarm.json` in your project, or in `~/.pi/agent/swarm.json` for every project; the project's file wins. For example:

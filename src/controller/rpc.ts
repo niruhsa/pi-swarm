@@ -142,8 +142,22 @@ export class RpcChild {
 		proc.stdin.end();
 		proc.kill("SIGTERM");
 		const t = setTimeout(() => proc.kill("SIGKILL"), graceMs);
-		await this.exitPromise;
+		let reap: NodeJS.Timeout | undefined;
+		await Promise.race([
+			this.exitPromise,
+			new Promise<void>((resolve) => {
+				reap = setTimeout(resolve, graceMs + 1000);
+			}),
+		]);
 		clearTimeout(t);
+		clearTimeout(reap);
+		if (!this.exited) {
+			proc.stdout.destroy();
+			proc.stderr.destroy();
+			proc.stdin.destroy();
+			proc.unref();
+			throw new Error("Could not confirm Pi termination");
+		}
 	}
 
 	recentStderr(): string {
