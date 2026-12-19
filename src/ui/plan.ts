@@ -2,7 +2,7 @@
 
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { SwarmPolicy } from "../policy.ts";
-import { fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
+import { type AcceptanceCriterion, fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
 import { routeLabel } from "./model.ts";
 
@@ -48,6 +48,24 @@ export interface PlanCardOptions {
 // Printable ASCII JSON keeps whitespace, escapes and argument boundaries visible even across wraps.
 const literal = (value: unknown) =>
 	JSON.stringify(value).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+export function criterionText(c: AcceptanceCriterion) {
+	return [
+		`${c.id} · @${c.owner} · ${c.mandatory ? "required" : "optional"} · ${c.expected}`,
+		`Verify: ${c.verification.procedure}`,
+		`Checks: ${c.verification.checkIds.join(", ")}`,
+	];
+}
+
+export function criterionLines(plan: SwarmPlan, width: number): string[] {
+	if (!plan.criteria)
+		return plan.checks?.length
+			? wrapTextWithAnsi("Unstructured: checks and standalone verifier judgment only.", width)
+			: [];
+	return ["Acceptance criteria · pending", ...plan.criteria.flatMap(criterionText)].flatMap((line) =>
+		wrapTextWithAnsi(line, Math.max(1, width)),
+	);
+}
 
 export function checkLines(plan: SwarmPlan, width: number): string[] {
 	if (!plan.checks?.length) return [];
@@ -139,7 +157,7 @@ export function planLines(
 			);
 		});
 	}
-	return [...lines.map((l) => clip(l, width)), ...checkLines(plan, width)];
+	return [...lines.map((l) => clip(l, width)), ...criterionLines(plan, width), ...checkLines(plan, width)];
 }
 
 export function startChoices(plan: SwarmPlan): string[] {
@@ -149,6 +167,7 @@ export function startChoices(plan: SwarmPlan): string[] {
 	return [
 		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
+		...(plan.criteria ? ["Edit a criterion"] : []),
 		...(plan.checks?.length ? ["Inspect approved commands"] : []),
 		// Without git there are no worktrees to switch from; without a commit, no checkout to share.
 		...(plan.noGit || plan.snapshot || plan.checks?.length

@@ -408,6 +408,60 @@ describe("extension wiring", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"shows edited criteria before approval and strips saved runtime facts",
+		async () => {
+			for (const action of ["cancel", "abort", "saved", "start"]) {
+				const f = fakePi();
+				const row = {
+					id: "AC-7",
+					owner: "worker-1",
+					expected: "sum is five",
+					mandatory: true,
+					verification: { procedure: "observe result", checkIds: ["sum"] },
+				};
+				const input = {
+					...f.planArgs(),
+					checks: [{ id: "sum", result: "exit-code", required: false, argv: ["node", "sum.mjs"] }],
+					criteria: [{ ...row, waiver: { reason: "fake" }, status: "verified", criterionRevision: 10 }],
+					acceptance: { criteriaVersion: 9 },
+				};
+				expect(savedPlanInput(input).criteria).toEqual([row]);
+				Object.assign(f.ctx.ui, {
+					editor: async (_title: string, value: string) =>
+						JSON.stringify({ ...JSON.parse(value), expected: "five returned" }),
+				});
+				const abort = new AbortController();
+				let edit = true;
+				f.answer((choices) => {
+					expect(f.seen.opts).toBeUndefined();
+					if (choices.includes("AC-7")) return "AC-7";
+					expect(choices.join()).not.toContain("shared checkout");
+					const card = action === "saved" ? f.messages.at(-1)?.content : f.card();
+					expect(card).toContain("AC-7 · @worker-1 · required");
+					expect(card).toContain(edit ? "sum is five" : "five returned");
+					expect(card).not.toContain("fake");
+					if (edit) {
+						edit = false;
+						return "Edit a criterion";
+					}
+					if (action === "abort") abort.abort();
+					return action === "start" || action === "abort" ? choices[0] : "Cancel";
+				});
+				if (action === "saved") {
+					writeFileSync(join(f.ctx.cwd, "criteria.json"), JSON.stringify(input));
+					await f.commands.get("swarm")!.handler("plan criteria.json", f.ctx);
+				} else {
+					const result = f.tools.get("swarm_plan")!.execute("1", input, abort.signal, (r) => f.updates.push(r), f.ctx);
+					if (action === "start") await expect(result).rejects.toThrow(/criteria not enabled/);
+					else await result;
+				}
+				expect(f.selects).toHaveLength(3);
+				expect(f.seen.opts).toBeUndefined();
+			}
+		},
+	);
+
 	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {
 		const f = fakePi();
 		const r = await f.swarmPlan();

@@ -207,6 +207,62 @@ describe("board rules", () => {
 	});
 });
 
+describe("structured criteria", () => {
+	const row = {
+		owner: "worker-a",
+		mandatory: true,
+		expected: "2 + 3 is 5",
+		verification: { procedure: "Compare output", checkIds: ["sum"] },
+	};
+	const input: PlanInput = {
+		id: "add",
+		goal: "addition",
+		members: [
+			{ id: "Worker A", role: "worker", brief: "add" },
+			{ id: "v", role: "verifier", brief: "verify" },
+		],
+		checks: [{ id: "sum", argv: ["node", "sum.mjs"], required: false, result: "exit-code" }],
+		criteria: [row],
+	};
+	it("allocates above imported IDs after roster normalization; only bound checks need not be global", () => {
+		const plan = buildPlan({ ...input, criteria: [row, { ...row, id: "AC-7" }, row] }, MODEL);
+		expect(plan.criteria?.map((c) => c.id)).toEqual(["AC-8", "AC-7", "AC-9"]);
+		expect(Object.isFrozen(plan.criteria?.[0]?.verification.checkIds)).toBe(true);
+		expect(() => buildPlan({ ...input, criteria: undefined }, MODEL)).toThrow(/run-wide/);
+		expect(() => buildPlan({ ...input, checks: [] }, MODEL)).toThrow(/criteria/);
+		expect(() => buildPlan({ ...input, members: input.members.slice(0, 1) }, MODEL)).toThrow(/one verifier/);
+	});
+	it("rejects malformed rows, unknown links, non-workers and duplicate IDs without fallback", () => {
+		for (const criteria of [
+			null,
+			[],
+			[null],
+			Array(33).fill(row),
+			[
+				{ ...row, id: "AC-1" },
+				{ ...row, id: "AC-1" },
+			],
+			...[
+				{ id: "AC-01" },
+				{ id: "AC-0" },
+				{ id: "AC--1" },
+				{ id: "AC-1\n" },
+				{ id: 1 },
+				{ owner: "v" },
+				{ owner: "missing" },
+				{ mandatory: 1 },
+				{ mandatory: undefined },
+				{ expected: " " },
+				{ expected: "a".repeat(1001) },
+				{ verification: null },
+				{ verification: { procedure: " ", checkIds: ["sum"] } },
+				...[[], ["other"], ["sum", "sum"]].map((checkIds) => ({ verification: { procedure: "run", checkIds } })),
+			].map((p) => [{ ...row, ...p }]),
+		])
+			expect(() => buildPlan({ ...input, criteria } as PlanInput, MODEL)).toThrow(/criteria|AC-1/);
+	});
+});
+
 describe("repo-relative paths", () => {
 	const model = {
 		provider: "p",

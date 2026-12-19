@@ -173,7 +173,16 @@ export interface CheckDefinition {
 	timeoutMs: number;
 }
 
+export interface AcceptanceCriterion {
+	readonly id: string;
+	readonly owner: MemberId;
+	readonly expected: string;
+	readonly mandatory: boolean;
+	readonly verification: { readonly procedure: string; readonly checkIds: readonly string[] };
+}
+
 export interface SwarmPlan {
+	criteria?: readonly AcceptanceCriterion[];
 	checks?: readonly Readonly<CheckDefinition>[];
 	id: string;
 	goal: string;

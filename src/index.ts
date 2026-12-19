@@ -43,7 +43,7 @@ import {
 import { BoardView } from "./ui/board.ts";
 import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
-import { checkLines, planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
+import { checkLines, criterionLines, planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
 import { statusText, trayLines } from "./ui/tray.ts";
 import { TriageView } from "./ui/triage.ts";
 
@@ -570,15 +570,33 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			let plan = initial;
 			for (;;) {
 				if (stale()) return;
-				plan = preflight(plan);
+				plan = preflight(plan, false);
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
 				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
 				const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
 				if (stale() || !choice || !choices.includes(choice)) return;
 				if (choice.startsWith("Start  ·")) return { plan: preflight(plan), cardId };
+				if (choice === "Edit a criterion" && plan.criteria) {
+					const id = await ctx.ui.select(
+						"Edit which criterion?",
+						plan.criteria.map((c) => c.id),
+					);
+					const current = plan.criteria.find((c) => c.id === id);
+					if (!current || stale()) continue;
+					const value = await ctx.ui.editor(`Edit ${id} (JSON; keep ID)`, JSON.stringify(current, null, 2));
+					if (!value?.trim() || stale()) continue;
+					try {
+						const edited = JSON.parse(value);
+						if (edited?.id !== id) throw new Error(`Keep the criterion ID ${id}`);
+						plan = preflight({ ...plan, criteria: plan.criteria.map((c) => (c.id === id ? edited : c)) }, false);
+					} catch (err) {
+						ctx.ui.notify(`Criterion unchanged: ${(err as Error).message}`, "error");
+					}
+					continue;
+				}
 				if (choice === "Inspect approved commands") {
-					const rows = checkLines(plan, 32);
+					const rows = [...criterionLines(plan, 32), ...checkLines(plan, 32)];
 					let at = 0;
 					while (!stale()) {
 						const action = await ctx.ui.select(rows.slice(at, at + 6).join("\n"), [
@@ -749,6 +767,31 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
 				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				criteria: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								id: Type.Optional(Type.String({ pattern: "^AC-[1-9][0-9]{0,11}$" })),
+								owner: Type.String({ minLength: 1, maxLength: 32, description: "Canonical worker ID" }),
+								expected: Type.String({ minLength: 1, maxLength: 1000 }),
+								mandatory: Type.Boolean(),
+								verification: Type.Object(
+									{
+										procedure: Type.String({ minLength: 1, maxLength: 1000 }),
+										checkIds: Type.Array(Type.String({ maxLength: 48 }), {
+											minItems: 1,
+											maxItems: 16,
+											uniqueItems: true,
+										}),
+									},
+									{ additionalProperties: false },
+								),
+							},
+							{ additionalProperties: false },
+						),
+						{ minItems: 1, maxItems: 32 },
+					),
+				),
 				checks: Type.Optional(
 					Type.Array(
 						Type.Object(

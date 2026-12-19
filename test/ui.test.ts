@@ -106,6 +106,32 @@ describe("screen text", () => {
 			expect(card).toContain(text);
 		expect(startChoices(plan).join()).not.toContain("shared checkout");
 		expect(toggleWorkspaces(plan)).toBe(plan);
+		expect(card).toContain("Unstructured");
+		plan.criteria = [
+			{
+				id: "AC-2",
+				owner: "worker-1",
+				mandatory: false,
+				expected: `use the correct ${"x".repeat(106)} output`,
+				verification: { checkIds: ["x"], procedure: `Compare ${"測試".repeat(60)} end` },
+			},
+		];
+		const rows = planLines(plainKit, plan, policy, { expanded: false, started: false }, 29);
+		expect(rows.every((l) => visibleWidth(l) <= 29)).toBe(true);
+		const narrow = rows.join("");
+		for (const value of [
+			"pending",
+			"AC-2",
+			"@worker-1",
+			"optional",
+			"x".repeat(106),
+			"測試".repeat(60),
+			"end",
+			"Checks: x",
+		])
+			expect(narrow).toContain(value);
+		expect(startChoices(plan)).toContain("Edit a criterion");
+		expect(planLines(plainKit, plan, policy, { expanded: false, started: true }, 40)).toHaveLength(1);
 	});
 
 	it("plan collapses to one line after start", () => {

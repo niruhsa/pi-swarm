@@ -1,5 +1,5 @@
 // Turning the coordinator's swarm_plan call into a SwarmPlan bound to the session's model.
-import type { CheckDefinition, HostedModel, PlanMember, SwarmPlan } from "./types.ts";
+import type { AcceptanceCriterion, CheckDefinition, HostedModel, PlanMember, SwarmPlan } from "./types.ts";
 
 /** The parts of Pi's model object the swarm needs. */
 export interface SessionModel {
@@ -13,7 +13,10 @@ export interface SessionModel {
 export type CheckInput = Omit<CheckDefinition, "cwd" | "timeoutMs"> &
 	Partial<Pick<CheckDefinition, "cwd" | "timeoutMs">>;
 
+export type CriterionInput = Omit<AcceptanceCriterion, "id"> & { id?: string };
+
 export interface PlanInput {
+	criteria?: readonly CriterionInput[];
 	checks?: readonly CheckInput[];
 	id: string;
 	goal: string;
@@ -21,7 +24,7 @@ export interface PlanInput {
 }
 
 const checkFields = new Set(["id", "required", "argv", "setupArgv", "cwd", "result", "timeoutMs"]);
-const printable = (s: unknown, max: number): s is string =>
+export const printable = (s: unknown, max: number): s is string =>
 	typeof s === "string" && s.length <= max && s.trim().length > 0 && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(s);
 
 /** All input paths, including future amendments, use this validator. Never coerce commands. */
@@ -68,10 +71,79 @@ export function normalizeChecks(raw: unknown): readonly Readonly<CheckDefinition
 	);
 }
 
+export const criterionId = /^AC-[1-9][0-9]{0,11}$/;
+export const MAX_CRITERIA = 32;
+
+function nextNumber(rows: readonly CriterionInput[]) {
+	return 1 + Math.max(0, ...rows.map((c) => (c.id ? Number(c.id.slice(3)) : 0)));
+}
+
+export const nextCriterionId = (rows: readonly CriterionInput[]) => `AC-${nextNumber(rows)}`;
+
+/** Allocate above all imported IDs. Project definitions only, even for saved rows with runtime fields. */
+export function normalizeCriteria(
+	raw: unknown,
+	members: readonly PlanMember[],
+	checks: readonly CheckDefinition[],
+): readonly AcceptanceCriterion[] {
+	if (!Array.isArray(raw) || !raw.length || raw.length > MAX_CRITERIA)
+		throw new Error(`criteria must contain 1–${MAX_CRITERIA} definitions`);
+	if (!checks.length) throw new Error("criteria require approved checks");
+	const ids = new Set<string>();
+	for (const [i, c] of raw.entries()) {
+		if (!c || typeof c !== "object" || Array.isArray(c)) throw new Error(`criteria[${i}] must be an object`);
+		if (c.id === undefined) continue;
+		if (typeof c.id !== "string" || !criterionId.test(c.id) || ids.has(c.id))
+			throw new Error(`criteria[${i}]: invalid or duplicate id (expected AC-1, AC-2, …)`);
+		ids.add(c.id);
+	}
+	let next = nextNumber(raw);
+	return Object.freeze(
+		raw.map((c: CriterionInput) => {
+			const id = c.id ?? `AC-${next++}`;
+			if (!criterionId.test(id)) throw new Error("criteria: ID range exhausted");
+			const { owner, expected, mandatory } = c;
+			if (!members.some((m) => m.role === "worker" && m.id === owner))
+				throw new Error(`${id}: owner must be a worker ID`);
+			if (!printable(expected, 1000)) throw new Error(`${id}: expected must be 1–1000 printable characters`);
+			if (typeof mandatory !== "boolean") throw new Error(`${id}: mandatory must be boolean`);
+			const { procedure, checkIds } = c.verification ?? {};
+			if (!printable(procedure, 1000))
+				throw new Error(`${id}: verification.procedure must be 1–1000 printable characters`);
+			if (
+				!Array.isArray(checkIds) ||
+				!checkIds.length ||
+				checkIds.length > checks.length ||
+				new Set(checkIds).size !== checkIds.length ||
+				!Array.from(checkIds).every((key) => checks.some((check) => check.id === key))
+			)
+				throw new Error(`${id}: verification.checkIds must name distinct approved checks`);
+			return Object.freeze({
+				id,
+				owner,
+				mandatory,
+				expected: expected.trim(),
+				verification: Object.freeze({ procedure: procedure.trim(), checkIds: Object.freeze([...checkIds]) }),
+			});
+		}),
+	);
+}
+
 function rejectInactive(input: object) {
-	for (const key of ["criteria", "reviewer", "review", "tasks"]) {
+	for (const key of ["reviewer", "review", "tasks"]) {
 		if (Object.hasOwn(input, key)) throw new Error(`${key} is not supported yet`);
 	}
+}
+
+function savedCriteria(rows: readonly CriterionInput[]) {
+	if (!Array.isArray(rows) || rows.length > MAX_CRITERIA) throw new Error("Invalid criteria array");
+	return rows.map((c: CriterionInput) => ({
+		id: c?.id,
+		owner: c?.owner,
+		expected: c?.expected,
+		mandatory: c?.mandatory,
+		verification: { procedure: c?.verification?.procedure, checkIds: c?.verification?.checkIds },
+	}));
 }
 
 /** Definitions only. Never restore policy, approvals, results or member sessions from disk. */
@@ -83,6 +155,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 		id: raw.id,
 		goal: raw.goal,
 		checks: raw.checks,
+		...(raw.criteria !== undefined ? { criteria: savedCriteria(raw.criteria) } : {}),
 		members: raw.members
 			.filter((m) => !["coordinator", "monitor"].includes(m.role))
 			.map((m) => {
@@ -101,6 +174,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 }
 
 export const EVIDENCE_ENABLED = true;
+export const CRITERIA_ENABLED = false;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
@@ -109,11 +183,16 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	if (plan.members.some((m) => !["worker", "verifier", "coordinator", "monitor"].includes(m.role)))
 		throw new Error("Unsupported member role");
 	const checks = normalizeChecks(plan.checks);
+	if (plan.criteria !== undefined) {
+		plan.criteria = normalizeCriteria(plan.criteria, plan.members, checks);
+		if (starting && !CRITERIA_ENABLED) throw new Error("Structured criteria not enabled yet");
+	}
 	if (!checks.length) return plan;
 	if (starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
 	if (starting && !["linux", "darwin"].includes(process.platform))
 		throw new Error("Evidence checks require POSIX process groups on Linux or macOS");
-	if (!checks.some((c) => c.required)) throw new Error("Evidence needs at least one run-wide required check");
+	if (!plan.criteria && !checks.some((c) => c.required))
+		throw new Error("Evidence needs at least one run-wide required check");
 	if (!plan.members.some((m) => m.role === "worker") || plan.members.filter((m) => m.role === "verifier").length !== 1)
 		throw new Error("Checks require workers and exactly one verifier");
 	if (
@@ -229,6 +308,7 @@ export function buildPlan(
 		{
 			id,
 			...(checks.length ? { checks } : {}),
+			...(input.criteria !== undefined ? { criteria: normalizeCriteria(input.criteria, members, checks) } : {}),
 			goal: input.goal.trim(),
 			model,
 			members,
