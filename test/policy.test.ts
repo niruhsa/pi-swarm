@@ -84,3 +84,21 @@ describe("policy", () => {
 		expect(warnings).toHaveLength(1);
 	});
 });
+
+it("merges whole role references and fails closed on invalid roles or options", () => {
+	const worker = { provider: "A", id: "Org/Worker:pin" };
+	const reviewer = { provider: "B", id: "review" };
+	const personal = applyPolicy(DEFAULT_POLICY, { roleModels: { worker, reviewer: worker } }, "personal", () => {});
+	const project = applyPolicy(personal, { roleModels: { reviewer } }, "project", () => {});
+	expect(project.roleModels).toEqual({ worker, reviewer });
+	for (const roleModels of [
+		{ monitor: worker },
+		{ worker: { id: "partial" } },
+		{ worker: { ...worker, apiKey: "x" } },
+		...["", "--flag", "a\nb", " x"].map((id) => ({ worker: { ...worker, id } })),
+	]) {
+		const warnings: string[] = [];
+		expect(applyPolicy(personal, { roleModels }, "project", (m) => warnings.push(m)).routingError).toBeTruthy();
+		expect(warnings).toHaveLength(1);
+	}
+});

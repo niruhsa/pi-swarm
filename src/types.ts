@@ -116,7 +116,31 @@ export interface BoardEntry {
 	wake?: MemberId[];
 }
 
-/** The single model binding every member shares. */
+export type ModelRole = Exclude<MemberRole, "monitor">;
+export type RouteKey = ModelRole | "workerEscalation";
+export interface ModelRef {
+	provider: string;
+	id: string;
+}
+export interface RouteView extends HostedModel {
+	exposure: "local" | "hosted" | "unknown";
+	priceKnown: boolean;
+}
+export type Routes = Partial<Record<RouteKey, RouteView>>;
+export const routeKeys: readonly string[] = ["coordinator", "worker", "reviewer", "verifier", "workerEscalation"];
+export function validModelRef(value: unknown): value is ModelRef {
+	if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2) return false;
+	const { provider, id } = value as ModelRef;
+	return [provider, id].every(
+		(s) =>
+			typeof s === "string" &&
+			s.length > 0 &&
+			s.trim() === s &&
+			!s.startsWith("-") &&
+			!/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(s),
+	);
+}
+
 export interface HostedModel {
 	/** Pi provider id, e.g. `llamacpp`. */
 	provider: string;
@@ -200,6 +224,8 @@ export interface SwarmPlan {
 	id: string;
 	goal: string;
 	model: HostedModel;
+	models?: Routes;
+	budgetUsd?: number;
 	members: PlanMember[];
 	boardPath: string;
 	estimatedCostUsd?: number;

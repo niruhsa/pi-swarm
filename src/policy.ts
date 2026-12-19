@@ -4,7 +4,10 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { type ModelRef, type RouteKey, routeKeys, validModelRef } from "./types.ts";
 export interface SwarmPolicy {
+	roleModels?: Partial<Record<RouteKey, ModelRef>>;
+	routingError?: string;
 	/**
 	 * Who merges verified branches. `user`: the coordinator proposes the merge and the
 	 * user runs it. `coordinator`: the coordinator merges after the user approves.
@@ -97,7 +100,17 @@ export function applyPolicy(base: SwarmPolicy, raw: unknown, source: string, war
 	const out: SwarmPolicy = { ...base };
 	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
 		const key = k as keyof SwarmPolicy;
-		if (key in ENUMS) {
+		if (key === "roleModels") {
+			if (
+				!v ||
+				typeof v !== "object" ||
+				Array.isArray(v) ||
+				Object.entries(v).some(([role, ref]) => !routeKeys.includes(role) || !validModelRef(ref))
+			) {
+				out.routingError = `${source}: invalid roleModels (expected role names and exact provider/id pairs)`;
+				warn(out.routingError);
+			} else out.roleModels = { ...out.roleModels, ...v };
+		} else if (Object.hasOwn(ENUMS, key)) {
 			if (typeof v === "string" && ENUMS[key]?.includes(v)) (out as unknown as Record<string, unknown>)[key] = v;
 			else warn(`${source}: ${k} must be one of ${ENUMS[key]?.join(", ")}`);
 		} else if (key === "maxActiveTurns") {

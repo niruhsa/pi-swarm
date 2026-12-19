@@ -2,12 +2,15 @@
 import {
 	type AcceptanceCriterion,
 	type CheckDefinition,
+	fullModelId,
 	type HostedModel,
 	isSpawnedRole,
 	type PlanMember,
+	routeKeys,
 	type SpawnedRole,
 	type SwarmPlan,
 	type TaskDefinition,
+	validModelRef,
 } from "./types.ts";
 
 /** The parts of Pi's model object the swarm needs. */
@@ -259,6 +262,37 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	const plan = structuredClone(input);
 	if (plan.members.some((m) => !isSpawnedRole(m) && m.role !== "coordinator" && m.role !== "monitor"))
 		throw new Error("Unsupported member role");
+	if (plan.models !== undefined) {
+		const routes = plan.models;
+		if (
+			!routes ||
+			typeof routes !== "object" ||
+			Array.isArray(routes) ||
+			plan.members.some((m) => m.role !== "monitor" && !routes[m.role])
+		)
+			throw new Error("Missing role model");
+		for (const [role, r] of Object.entries(routes)) {
+			if (
+				!routeKeys.includes(role) ||
+				!plan.members.some((m) => m.role === (role === "workerEscalation" ? "worker" : role)) ||
+				!r ||
+				!validModelRef({ provider: r.provider, id: fullModelId(r) }) ||
+				!["local", "hosted", "unknown"].includes(r.exposure) ||
+				typeof r.priceKnown !== "boolean" ||
+				!printable(r.route, 2048) ||
+				![r.contextWindow, r.maxOutputTokens, r.price?.input, r.price?.output].every(
+					(n) => Number.isFinite(n) && n >= 0,
+				)
+			)
+				throw new Error("Invalid route projection");
+		}
+		if (
+			!routes.coordinator ||
+			fullModelId(routes.coordinator) !== fullModelId(plan.model) ||
+			routes.coordinator.provider !== plan.model.provider
+		)
+			throw new Error("Coordinator model mismatch");
+	}
 	const checks = normalizeChecks(plan.checks);
 	if (plan.criteria !== undefined) {
 		plan.criteria = normalizeCriteria(plan.criteria, plan.members, checks);
