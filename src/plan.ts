@@ -2,6 +2,7 @@
 import {
 	type AcceptanceCriterion,
 	type CheckDefinition,
+	type FileAccess,
 	type HostedModel,
 	isSpawnedRole,
 	type PlanMember,
@@ -153,19 +154,48 @@ export function taskPath(value: unknown): string {
 	return parts.join("/");
 }
 
+export function hasFileAccess(plan: SwarmPlan): boolean {
+	return !!plan.tasks?.some((t) => t.fileAccess?.length);
+}
+
+function normalizeAccess(entries: readonly FileAccess[]) {
+	if (!Array.isArray(entries) || !entries.length || entries.length > 32)
+		throw new Error("Expected 1–32 fileAccess entries");
+	const paths = new Set<string>();
+	return Object.freeze(
+		Array.from(entries, (entry: FileAccess) => {
+			if (
+				!entry ||
+				typeof entry !== "object" ||
+				Array.isArray(entry) ||
+				Object.keys(entry).length !== 2 ||
+				!Object.hasOwn(entry, "mode") ||
+				!Object.hasOwn(entry, "path") ||
+				!["exclusive", "shared", "read-only"].includes(entry.mode)
+			)
+				throw new Error("Invalid fileAccess entry");
+			const path = taskPath(entry.path);
+			if (paths.has(path)) throw new Error("Duplicate fileAccess path");
+			paths.add(path);
+			return Object.freeze({ path, mode: entry.mode });
+		}),
+	);
+}
+
 function taskDefinitions(raw: unknown, saved = false): TaskDefinition[] {
 	if (!Array.isArray(raw) || !raw.length || raw.length > 64) throw new Error("tasks must contain 1–64 definitions");
 	return Array.from(raw, (t: TaskDefinition, i) => {
 		if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error(`Invalid tasks[${i}]`);
-		const { id, description, owner, dependsOn, softDependsOn, files, criteria } = t;
+		const { id, description, owner, dependsOn, softDependsOn, files, fileAccess, criteria } = t;
 		if (
 			!saved &&
 			Object.keys(t).some(
-				(k) => !["id", "description", "owner", "dependsOn", "softDependsOn", "files", "criteria"].includes(k),
+				(k) =>
+					!["id", "description", "owner", "dependsOn", "softDependsOn", "files", "fileAccess", "criteria"].includes(k),
 			)
 		)
 			throw new Error(`Unknown field in tasks[${i}]`);
-		return { id, description, owner, dependsOn, softDependsOn, files, criteria };
+		return { id, description, owner, dependsOn, softDependsOn, files, fileAccess, criteria };
 	});
 }
 
@@ -186,7 +216,7 @@ function normalizeTasks(raw: unknown, plan: SwarmPlan) {
 	const tasks = taskDefinitions(raw);
 	const ids = new Set(tasks.map((t) => t.id));
 	if (ids.size !== tasks.length) throw new Error("Duplicate task ID");
-	const rows = tasks.map(({ id, description, owner, dependsOn, softDependsOn, files, criteria }) => {
+	const rows = tasks.map(({ id, description, owner, dependsOn, softDependsOn, files, fileAccess, criteria }) => {
 		if (typeof id !== "string" || !taskId.test(id)) throw new Error("Expected task ID T-1, T-2, …");
 		if (!printable(description, 500)) throw new Error(`${id}: expected 1–500 printable characters`);
 		if (owner !== undefined && !plan.members.some((m) => m.id === owner && m.role !== "monitor"))
@@ -237,6 +267,7 @@ function normalizeTasks(raw: unknown, plan: SwarmPlan) {
 			...(hard ? { dependsOn: hard } : {}),
 			...(soft ? { softDependsOn: soft } : {}),
 			...(files !== undefined ? { files: refs(files, "files", () => true) } : {}),
+			...(fileAccess !== undefined ? { fileAccess: normalizeAccess(fileAccess) } : {}),
 			...(criteria !== undefined
 				? { criteria: refs(criteria, "criteria", (c) => !!plan.criteria?.some((a) => a.id === c)) }
 				: {}),

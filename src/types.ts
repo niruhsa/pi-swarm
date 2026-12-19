@@ -190,6 +190,7 @@ export interface SoftDependency {
 	readonly checkIds: readonly string[];
 }
 
+export type FileAccess = Readonly<{ path: string; mode: "exclusive" | "shared" | "read-only" }>;
 export interface TaskDefinition {
 	readonly id: string;
 	readonly description: string;
@@ -197,6 +198,7 @@ export interface TaskDefinition {
 	readonly dependsOn?: readonly string[];
 	readonly softDependsOn?: readonly SoftDependency[];
 	readonly files?: readonly string[];
+	readonly fileAccess?: readonly FileAccess[];
 	readonly criteria?: readonly string[];
 }
 

@@ -141,6 +141,47 @@ The verifier uses `run_verification_check` for affected soft edges and linked cr
 
 Automatic wakes use the usual turn slots, deadlines and budget. The controller alerts the coordinator about ready unassigned or unavailable work. Assign it or replace the owner. Each command attempt, including a diagnostic run, counts toward the eight-attempt limit per check. If exhausted, preserve the logs, end with the specific blocker and start a newly approved run after correcting the cause.
 
+### Advisory file ownership
+
+To opt in, add `fileAccess` to at least one task. Each declaration has one exact, case-sensitive relative path and one mode. Use 1–32 entries per task. The controller normalizes separators and redundant `.` components and rejects traversal or duplicate paths. Existing `files` labels stay informational. For example, use these tasks with the members in the [smoke plan](smoke-plan.json).
+
+```json
+[
+	{
+		"id": "T-1",
+		"owner": "impl",
+		"description": "Implement sum",
+		"fileAccess": [{ "path": "sum.mjs", "mode": "exclusive" }, { "path": "package.json", "mode": "shared" }]
+	},
+	{
+		"id": "T-2",
+		"owner": "tests",
+		"description": "Test sum",
+		"fileAccess": [
+			{ "path": "sum.mjs", "mode": "read-only" },
+			{ "path": "sum.test.mjs", "mode": "exclusive" },
+			{ "path": "package.json", "mode": "shared" }
+		]
+	}
+]
+```
+
+The first active writer gets the grant. If that writer requested shared access, all shared writers hold it together. Readers can coexist with either. A conflicting claim succeeds and appears in `list_tasks` with status `conflict`. Blocking retains priority. Submission releases it, and reopening or a scoped gap gives the task fresh priority. A handoff to another worker keeps permanent assignments and cancels temporary ones. Stopping and replacing the same worker preserves unexpired reservations. A non-worker holds no grants.
+
+| Tool                                                                                   | Use                                                                                                                                                                                                     |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reserve_file({id, expectedVersion, path, minutes, note})`                             | An active worker reserves a free, undeclared path exclusively for 1–30 whole minutes. Zero cancels it. The coordinator can cancel for an unavailable owner.                                             |
+| `grant_file({id, expectedVersion, path, toTask, expectedTargetVersion, action, note})` | The permanent holder or coordinator can `transfer` that task's interest or `share` with another active worker task. Read-only targets and temporary sources are ineligible. Both versions advance once. |
+| `check_files({})`                                                                      | Workers preview committed Git changes or their folder changes since the last successful submission. An unavailable or incomplete observation cannot establish a clean diff.                             |
+
+After both initial claims, `impl` can call `reserve_file({id:"T-1", expectedVersion:2, path:"notes.md", minutes:10, note:"Write integration notes"})`. If `impl` needs to take over the tests, it can call `request_help({id:"T-1", to:"tests", reason:"Transfer sum.test.mjs from T-2 to T-1 for the integration case"})`. The holder can then call `grant_file({id:"T-2", expectedVersion:2, path:"sum.test.mjs", toTask:"T-1", expectedTargetVersion:3, action:"transfer", note:"Integration case moves to impl"})`. List current versions first. For a proposed edit, describe the change and leave it to the holder. Decline or follow up on the board. Prose never grants access.
+
+Rebase onto the team branch, commit, then call `check_files({})` before pushing so there is time to negotiate. On POSIX the pinned wrapper checks again immediately before `git push [-q|--quiet] . HEAD:<team>`, also accepting `HEAD:refs/heads/<team>`. Bash shows the warning after the command returns. Refs and assignments can still change after observation. Windows, absolute Git paths, aliases, nested repositories, other refspecs and missing wrappers can bypass this automatic check. Shared or mixed Git checkouts have no attributable preview. Dirty files are outside the commit comparison. Both sides of renames count.
+
+Folder previews include additions, edits, execute bits and deletions. The controller checks again on submission and before export. Shared grants never resolve conflicting output bytes. Reported overlap uses validated worker manifests or exact landed commits cited on submission. Drafts and missing Git hints provide no attribution. Coverage is limited to 4,096 paths per worker, with at most 20 warning lines per preview. Reports do not prove authorship.
+
+All grants and warnings are advisory. They never move files, relax workspace or Git guards, block a push, submission, export or finish, or count as evidence. Review unavailable previews manually. Reusing a saved plan starts fresh.
+
 ## Settings
 
 Put settings in `.pi/swarm.json` in your project, or in `~/.pi/agent/swarm.json` for every project; the project's file wins. For example:

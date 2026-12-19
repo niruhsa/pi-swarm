@@ -18,6 +18,7 @@ import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
 	buildPlan,
+	hasFileAccess,
 	hostedModelFrom,
 	type PlanInput,
 	planningPrompt,
@@ -28,7 +29,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import { registerTaskTools, taskGuideFor, taskTools } from "./task-tools.ts";
+import { enabledTaskTools, fileAccessGuide, registerTaskTools, taskGuideFor, taskTools } from "./task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -777,7 +778,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					...pi.getActiveTools(),
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
-					...(plan.tasks && running() ? taskTools : []),
+					...(plan.tasks && running() ? enabledTaskTools(hasFileAccess(plan)) : []),
 					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);
@@ -793,6 +794,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
 				...(plan.tasks ? [taskGuideFor(plan)] : []),
+				...(hasFileAccess(plan) ? [fileAccessGuide(true, !!plan.noGit)] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				...(plan.members.some((m) => m.role === "reviewer")
 					? [
@@ -856,6 +858,22 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 									),
 								),
 								files: Type.Optional(Type.Array(Type.String({ maxLength: 256 }), { maxItems: 32 })),
+								fileAccess: Type.Optional(
+									Type.Array(
+										Type.Object(
+											{
+												path: Type.String({ minLength: 1, maxLength: 256 }),
+												mode: Type.Union([
+													Type.Literal("exclusive"),
+													Type.Literal("shared"),
+													Type.Literal("read-only"),
+												]),
+											},
+											{ additionalProperties: false },
+										),
+										{ minItems: 1, maxItems: 32 },
+									),
+								),
 								criteria: Type.Optional(Type.Array(Type.String({ maxLength: 15 }), { maxItems: 32 })),
 							},
 							{ additionalProperties: false },

@@ -1837,6 +1837,297 @@ describe("SwarmController with real Pi children", () => {
 			note: "parser in src; finish tests with @verifier",
 		} as const;
 		const snapshot = (c: SwarmController) => JSON.parse(readFileSync(join(c.runDir, "tasks.json"), "utf8"));
+		async function accessTeam(mode: "git" | "folder" | "shared") {
+			const p = mode === "folder" ? folderPlan() : plan();
+			if (mode === "shared") p.members[1]!.workspace = { kind: "shared" };
+			p.members.splice(2, 0, { ...p.members[1]!, id: "worker-2" });
+			p.tasks = ["worker-1", "worker-2"].map((owner, i) => ({
+				id: `T-${i + 1}`,
+				owner,
+				description: "edit",
+				fileAccess: [
+					{ path: "package.json", mode: "shared" },
+					...(i ? [] : [{ path: "protected", mode: "exclusive" as const }]),
+				],
+			}));
+			const cwd = mode === "folder" ? mkdtempSync(join(tmpdir(), "swarm-access-")) : repo();
+			const c = controller(cwd, { maxActiveTurns: 3 }, [], undefined, undefined, { plan: p });
+			let release!: () => void;
+			const waiting = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const active = new Set<string>();
+			hook = (r) => {
+				if (!r.step && r.member !== "verifier") {
+					active.add(r.member);
+					return { tool: "read_board", waitFor: waiting };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => active.size === 2);
+			const state = c as unknown as {
+				server: { path: string };
+				members: Map<string, { capability: string; previewCapability?: string }>;
+			};
+			const client = (id: string) => new BoardClient(state.server.path, id, state.members.get(id)!.capability);
+			const a = client("worker-1"),
+				b = client("worker-2");
+			for (const [i, worker] of [a, b].entries()) {
+				const id = `T-${i + 1}`;
+				await worker.request({ op: "claim_task", id, expectedVersion: 1 });
+				await worker.request({ op: "update_task", action: "start", id, expectedVersion: 2 });
+			}
+			const file = (worker: number, path: string) =>
+				join(c.runDir, mode === "folder" ? "folders" : "worktrees", `worker-${worker}`, path);
+			return {
+				c,
+				cwd,
+				a,
+				b,
+				file,
+				state,
+				close: () => {
+					release();
+					a.close();
+					b.close();
+				},
+			};
+		}
+		it("checks worker manifests without advancing the baseline on failure or hiding shared collisions", async () => {
+			const { c, a, b, file, close } = await accessTeam("folder");
+			try {
+				const check = { op: "check_files" } as const;
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.system).toContain("check_files");
+				const submit = { op: "complete_task", id: "T-2", expectedVersion: 3, note: "output" } as const;
+				writeFileSync(file(1, "package.json"), "{}");
+				writeFileSync(file(2, "package.json"), "{}");
+				writeFileSync(file(2, "protected"), "edit");
+				const before = c.board.entries.length;
+				await expect(b.request({ ...check, paths: ["bad"] } as typeof check)).rejects.toThrow(/Invalid/);
+				await expect(b.request(check)).resolves.toEqual({ data: { warnings: [expect.stringContaining("protected")] } });
+				expect(c.board.entries.length).toBe(before);
+				expect(snapshot(c).serial).toBe(4);
+				await expect(b.request({ ...submit, expectedVersion: 1 })).rejects.toThrow();
+				const store = join(c.runDir, "tasks.json");
+				renameSync(store, `${store}.old`);
+				mkdirSync(store);
+				try {
+					await expect(b.request(submit)).rejects.toThrow();
+				} finally {
+					rmSync(store, { recursive: true });
+					renameSync(`${store}.old`, store);
+				}
+				expect(snapshot(c).serial).toBe(4);
+				await expect(b.request(submit)).resolves.toMatchObject({
+					data: { warnings: [expect.stringContaining("protected")], row: { state: "review" } },
+				});
+				await expect(b.request(check)).resolves.toEqual({ data: { warnings: [] } });
+				renameSync(file(1, "."), `${file(1, ".")}.old`);
+				try {
+					await expect(b.request(check)).resolves.toMatchObject({ data: { unavailable: expect.any(String) } });
+				} finally {
+					renameSync(`${file(1, ".")}.old`, file(1, "."));
+				}
+				writeFileSync(file(1, "package.json"), "different");
+				await expect(a.request(check)).resolves.toMatchObject({
+					data: { unavailable: expect.stringContaining("Conflicting") },
+				});
+				writeFileSync(file(2, "protected"), "unsent");
+			} finally {
+				close();
+			}
+			const result = await c.stop();
+			expect(result.output?.copied).toContain(join("worker-2", "protected"));
+			expect(
+				c.board.entries.some((e) => e.text.includes("protected") && e.text.includes("Conflicting") && !e.to.length),
+			).toBe(true);
+		}, 60000);
+		it("warns on sequential reported Git overlap after release, excluding shared files and drafts", async () => {
+			const { c, cwd, a, b, file, close } = await accessTeam("git");
+			try {
+				const commit = landFile(cwd, c.branch, "reported", "first");
+				const shared = landFile(cwd, c.branch, "package.json", "first");
+				const git = (i: number, ...args: string[]) =>
+					execFileSync("git", args, { cwd: file(i, "."), encoding: "utf8" }).trim();
+				writeFileSync(file(1, "draft"), "draft");
+				git(1, "add", "draft");
+				git(1, "commit", "-qm", "draft");
+				await a.request({
+					op: "complete_task",
+					id: "T-1",
+					expectedVersion: 3,
+					note: "landed",
+					contributions: [commit, shared, git(1, "rev-parse", "HEAD")],
+				});
+				git(2, "rebase", "-q", c.branch);
+				for (const path of ["reported", "draft", "package.json"]) writeFileSync(file(2, path), "next");
+				git(2, "add", ".");
+				git(2, "commit", "-qm", "new");
+				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({
+					data: { base: shared, head: git(2, "rev-parse", "HEAD"), warnings: [expect.stringContaining("reported")] },
+				});
+				c.setCoordinatorBusy(true);
+				await c.task({ op: "update_task", id: "T-1", action: "reopen", expectedVersion: 4, note: "recheck" });
+				await a.request({ op: "update_task", id: "T-1", action: "resume", expectedVersion: 5 });
+				await a.request({ op: "complete_task", id: "T-1", expectedVersion: 6, note: "revised handoff, no references" });
+				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({ data: { warnings: [] } });
+				const wrapper = join(c.runDir, "bin", "git");
+				renameSync(wrapper, `${wrapper}.old`);
+				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({
+					data: { unavailable: expect.stringContaining("wrapper") },
+				});
+				await expect(
+					b.request({ op: "complete_task", id: "T-2", expectedVersion: 3, note: "no hints" }),
+				).resolves.toMatchObject({
+					data: { row: { state: "review" }, unavailable: expect.stringContaining("No landed") },
+				});
+			} finally {
+				close();
+			}
+		}, 60000);
+		it("limits the wrapper credential to live previews and rotates it on replacement", async () => {
+			const { c, state, close } = await accessTeam("git");
+			const m = state.members.get("worker-1")!;
+			const token = m.previewCapability;
+			const client = new BoardClient(state.server.path, "worker-1", token);
+			try {
+				expect(token).toMatch(/^[0-9a-f]{64}$/);
+				expect(token).not.toBe(m.capability);
+				expect(state.members.get("verifier")?.previewCapability).toBeUndefined();
+				await expect(client.request({ op: "check_files" })).resolves.toMatchObject({
+					data: { warnings: [], base: expect.any(String), head: expect.any(String) },
+				});
+				await expect(client.request({ op: "read" })).rejects.toThrow(/expired/);
+				await expect(client.request({ op: "post", draft: { text: "forged" } })).rejects.toThrow(/expired/);
+				await expect(
+					client.request({ op: "reserve_file", id: "T-1", path: "x", minutes: 5, note: "forged", expectedVersion: 3 }),
+				).rejects.toThrow(/expired/);
+				const replacing = c.replace("worker-1");
+				await expect(client.request({ op: "check_files" })).rejects.toThrow(/expired/);
+				await replacing;
+				expect(m.previewCapability).toMatch(/^[0-9a-f]{64}$/);
+				expect(m.previewCapability).not.toBe(token);
+				await expect(client.request({ op: "check_files" })).rejects.toThrow(/expired/);
+				expect(snapshot(c).serial).toBe(4);
+			} finally {
+				client.close();
+				close();
+			}
+		}, 60000);
+		it("grants atomically, keeps both owners, and refuses a replacement in progress", async () => {
+			const { c, a, b, file, close } = await accessTeam("folder");
+			try {
+				const req = {
+					op: "grant_file",
+					id: "T-1",
+					expectedVersion: 3,
+					path: "protected",
+					toTask: "T-2",
+					expectedTargetVersion: 3,
+					action: "share",
+					note: "joint edit",
+				} as const;
+				const count = c.board.entries.length;
+				await expect(a.request(req)).resolves.toMatchObject({
+					data: {
+						rows: [
+							{ version: 4, owner: "worker-1" },
+							{ version: 4, owner: "worker-2" },
+						],
+					},
+				});
+				expect(c.board.entries).toHaveLength(count + 1);
+				expect(c.board.entries.at(-1)?.to).toEqual(["worker-2"]);
+				writeFileSync(file(1, "protected"), "joint");
+				writeFileSync(file(2, "protected"), "joint");
+				await expect(b.request({ op: "check_files" })).resolves.toEqual({ data: { warnings: [] } });
+				const replacing = c.replace("worker-2");
+				await expect(
+					a.request({ ...req, action: "transfer", expectedVersion: 4, expectedTargetVersion: 4 }),
+				).rejects.toThrow(/available/);
+				await replacing;
+				expect(snapshot(c).serial).toBe(5);
+			} finally {
+				close();
+			}
+		}, 60000);
+		it("reports unavailable observations for shared workspaces", async () => {
+			const { b, close } = await accessTeam("shared");
+			try {
+				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({
+					data: { unavailable: expect.stringContaining("unversioned") },
+				});
+			} finally {
+				close();
+			}
+		}, 60000);
+		it("reserves only for opted-in workers and rejects forged IPC", async () => {
+			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, {
+				plan: { ...plan(), tasks: [{ ...tasks[0]!, fileAccess: [{ path: "a", mode: "shared" }] }] },
+			});
+			let release!: () => void;
+			const waiting = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const waitingMembers = new Set<string>();
+			hook = (r) => {
+				if (!r.step) {
+					waitingMembers.add(r.member);
+					return { tool: "read_board", waitFor: waiting };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => waitingMembers.size === 2);
+			const state = c as unknown as { server: { path: string }; members: Map<string, { capability: string }> };
+			const client = (id: string) => new BoardClient(state.server.path, id, state.members.get(id)!.capability);
+			const worker = client("worker-1"),
+				verifier = client("verifier");
+			try {
+				await worker.request({ op: "claim_task", id: "T-1", expectedVersion: 1 });
+				const req = {
+					op: "reserve_file",
+					id: "T-1",
+					expectedVersion: 2,
+					path: "b",
+					minutes: 1,
+					note: "update",
+				} as const;
+				await expect(verifier.request(req)).rejects.toThrow(/worker/);
+				await expect(worker.request({ ...req, actor: "worker-1" } as typeof req)).rejects.toThrow(/Invalid/);
+				const before = c.board.entries.length;
+				for (const id of ["verifier", "worker-1"]) {
+					const offered = stub.requests.findLast((r) => r.member === id)!.tools.map((t) => t.name);
+					for (const tool of ["reserve_file", "grant_file"]) expect(offered.includes(tool)).toBe(id === "worker-1");
+				}
+				const file = join(c.runDir, "tasks.json");
+				renameSync(c.runDir, `${c.runDir}.old`);
+				try {
+					await expect(worker.request(req)).rejects.toThrow();
+				} finally {
+					renameSync(`${c.runDir}.old`, c.runDir);
+				}
+				expect(JSON.parse(readFileSync(file, "utf8")).serial).toBe(1);
+				expect(c.board.entries).toHaveLength(before);
+				await expect(worker.request(req)).resolves.toMatchObject({ data: { rows: [{ version: 3 }] } });
+				expect(c.board.entries).toHaveLength(before + 1);
+				expect(snapshot(c).serial).toBe(2);
+				vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+					throw new Error("no notice");
+				});
+				const cancel = { ...req, minutes: 0, expectedVersion: 3 };
+				await expect(worker.request(cancel)).resolves.toMatchObject({
+					data: { warning: expect.stringContaining("notification failed") },
+				});
+				await expect(worker.request(cancel)).rejects.toThrow();
+				expect(snapshot(c).serial).toBe(3);
+			} finally {
+				release();
+				worker.close();
+				verifier.close();
+			}
+		}, 60000);
 		it("two real child claims compete once; reads leave board cursors untouched and result posts cannot change rows", async () => {
 			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, { plan: { ...plan(), tasks } });
 			let release!: () => void;
@@ -1883,7 +2174,12 @@ describe("SwarmController with real Pi children", () => {
 					[],
 					undefined,
 					undefined,
-					{ plan: { ...(folder ? folderPlan() : plan()), tasks } },
+					{
+						plan: {
+							...(folder ? folderPlan() : plan()),
+							tasks: [{ ...tasks[0]!, fileAccess: [{ path: "partial.txt", mode: "exclusive" }] }],
+						},
+					},
 				);
 				hook = (r) => (!r.step ? { tool: "read_board" } : { tool: "swarm_wait" });
 				await c.start();
@@ -1907,6 +2203,7 @@ describe("SwarmController with real Pi children", () => {
 				c.setCoordinatorBusy(false);
 				await until(() => parked(c, "worker-1") && c.idle());
 				expect(stub.requests.findLast((r) => r.member === "worker-1")?.lastUser).toContain("T-1 v2 claimed");
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.lastUser).toContain("partial.txt");
 				try {
 					await expect(
 						client.request({ op: "update_task", action: "start", id: "T-1", expectedVersion: 2 }),

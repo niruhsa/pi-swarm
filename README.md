@@ -103,6 +103,8 @@ Ask for explicit tasks, or add this field to a **copy** of the [structured plan]
 ]
 ```
 
+The `files` entries are labels. For advisory ownership, add `"fileAccess": [{"path":"sum.mjs","mode":"exclusive"}]` to a task. Workers can also declare shared paths such as `package.json`, mark inputs read-only, reserve a path briefly or arrange a transfer. After rebasing and committing, use `check_files({})` before pushing. Supported team pushes check again automatically and still run Git. See the [two-task example, negotiation steps and coverage limits](docs/swarm-md.md#advisory-file-ownership).
+
 Open `/swarm board` (`Alt+S`) and press **Tab** twice (Posts → Roster → Tasks). Use **↑/↓** or **k/j** to select a task, **Enter** to expand its details and **Esc** to collapse or close. This read-only view shows live owners, blockers and submissions without waking anyone, then keeps the final state after the run.
 
 Ask the coordinator to use `list_tasks` for history and evidence. An assignment reserves the first claim. By default, submission unblocks dependent work before verification and you mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.

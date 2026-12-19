@@ -1,11 +1,15 @@
 // Members' git is pinned to their worktree (GIT_DIR, GIT_WORK_TREE). The git wrapper first on
 // their PATH keeps that pin everywhere except inside a repository nested in the worktree or the
 // scratch folder (a submodule, a test's own repository), and for git init and git clone.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { BoardServer } from "../src/board/socket.ts";
 import { findGit, gitWrapper } from "../src/controller/git.ts";
 
 const plain = (cwd: string, ...a: string[]) =>
@@ -106,4 +110,86 @@ describe.skipIf(process.platform === "win32")("the members' git wrapper", () => 
 		// The worktree's branch did not move.
 		expect(plain(wt, "rev-parse", "HEAD")).toBe(wtHead);
 	});
+	it("checks the new commit before exec and preserves Git status and stdin", async () => {
+		const team = "swarm/run/main";
+		plain(root, "branch", team, wtHead);
+		let observedTeam = "",
+			observedHead = "",
+			calls = 0;
+		const token = "a".repeat(64);
+		const server = new BoardServer((id, req, capability) => {
+			if (id !== "worker-1" || capability !== token || req.op !== "check_files") throw new Error("unexpected frame");
+			calls++;
+			observedTeam = plain(root, "rev-parse", team);
+			observedHead = plain(wt, "rev-parse", "HEAD");
+			return { data: { base: observedTeam, head: observedHead, warnings: ["overlap on src/p.ts"] } };
+		});
+		const socket = await server.listen();
+		const env = {
+			...member,
+			PI_SWARM_SOCKET: socket,
+			PI_SWARM_MEMBER: "worker-1",
+			PI_SWARM_PREVIEW_CAPABILITY: token,
+			PI_SWARM_PREVIEW_CLIENT: resolve("src/controller/push-preview.mjs"),
+			PI_SWARM_PREVIEW_NODE: process.execPath,
+			PI_SWARM_TEAM_BRANCH: team,
+		};
+		const run = (cmd: string, cwd = wt, variables = env) =>
+			promisify(execFile)("sh", ["-c", cmd], { cwd, env: variables, timeout: 9000 });
+		try {
+			const { stderr, stdout } =
+				await run(`mkdir -p src && echo test > src/p.ts && git add src/p.ts && git commit -qm work && { git push -q . HEAD:${team} && cat; } <<EOF_DATA
+untouched
+EOF_DATA`);
+			expect(observedTeam).toBe(wtHead);
+			expect(observedHead).toBe(plain(wt, "rev-parse", "HEAD"));
+			expect(stderr).toContain("src/p.ts");
+			expect(stdout).toContain("untouched");
+			expect(plain(root, "rev-parse", team)).toBe(observedHead);
+			await run(`git push --quiet . HEAD:refs/heads/${team}`);
+			expect(calls).toBe(2);
+			await run(`git push -q . HEAD:refs/heads/${team}`, join(wt, "vendor", "lib"));
+			await run("git push -q . HEAD:swarm/run/other");
+			expect(calls).toBe(2);
+			const broken = await run(`git push . HEAD:${team}`, wt, { ...env, PI_SWARM_SOCKET: `${socket}.missing` });
+			expect(broken.stderr).toMatch(/preview unavailable/i);
+			plain(wt, "checkout", "--detach", "-q", wtHead);
+			await expect(run(`git push -q . HEAD:${team}`)).rejects.toMatchObject({
+				code: 1,
+				stderr: expect.stringContaining("rejected"),
+			});
+		} finally {
+			await server.close();
+		}
+	}, 30000);
+	it.each(["oversized", "invalid", "late"])(
+		"fails open on a %s preview reply",
+		async (kind) => {
+			const socket = join(tmpdir(), `swarm-malformed-${randomUUID().slice(0, 8)}.sock`);
+			const server = createServer((s) => {
+				s.on("error", () => {});
+				s.once("data", () => {
+					if (kind === "invalid") s.end('{"ok":true,"id":1,"result":{"data":{"warnings":"bad"}}}\n');
+					if (kind === "oversized") s.end("x".repeat(70000));
+				});
+			});
+			await new Promise<void>((ok, fail) => server.once("error", fail).listen(socket, ok));
+			try {
+				const { stderr } = await promisify(execFile)(process.execPath, [resolve("src/controller/push-preview.mjs")], {
+					timeout: 5000,
+					env: {
+						...process.env,
+						PI_SWARM_MEMBER: "dev",
+						PI_SWARM_PREVIEW_CAPABILITY: "a".repeat(64),
+						PI_SWARM_SOCKET: socket,
+					},
+				});
+				expect(stderr).toMatch(/preview unavailable/i);
+				expect(stderr.length).toBeLessThan(200);
+			} finally {
+				server.close();
+			}
+		},
+		8000,
+	);
 });

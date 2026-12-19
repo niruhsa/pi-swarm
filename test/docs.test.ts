@@ -273,3 +273,14 @@ it("scheduled smoke plan builds with real integration checks in Git and folder m
 		expect(plan.checks?.[0]?.required).toBe(true);
 	}
 });
+
+it("builds the documented advisory ownership example", () => {
+	const text = read("docs/swarm-md.md").split("### Advisory file ownership")[1]!;
+	const tasks = JSON.parse(text.split("```json")[1]!.split("```")[0]!);
+	const plan = buildPlan(
+		{ ...JSON.parse(read("docs/smoke-plan.json")), tasks },
+		hostedModelFrom({ id: MAC, provider: "llamacpp" }),
+	);
+	expect(plan.tasks).toEqual(tasks);
+	expect(tasks).toHaveLength(2);
+});

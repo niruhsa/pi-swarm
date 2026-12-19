@@ -2,15 +2,17 @@
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { printable, validateTaskOwner } from "../plan.ts";
+import { hasFileAccess, printable, taskPath, validateTaskOwner } from "../plan.ts";
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
+import { type Access, type Holding, holdings, liveAccess } from "./ownership.ts";
 import type { Finding } from "./review.ts";
 import type { ScheduleRow } from "./scheduling.ts";
 import type { InputRef } from "./task-delivery.ts";
 
-type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
+export type AccessMutation = Extract<TaskOperation, { op: "reserve_file" | "grant_file" }>;
+type Mutation = Exclude<Extract<TaskOperation, { expectedVersion: number }>, AccessMutation>;
 type Filter = Extract<TaskOperation, { op: "list_tasks" }>;
 export interface Contribution {
 	value: string;
@@ -50,6 +52,7 @@ interface Change {
 	gapIds?: string[];
 }
 interface Row extends TaskDefinition {
+	access?: Access[];
 	owner?: string;
 	version: number;
 	state: TaskState;
@@ -205,10 +208,12 @@ export class TaskRegistry {
 		private dir: string,
 		private plan: SwarmPlan,
 		private available: (id: string) => boolean,
+		private clock: () => number = Date.now,
 	) {
 		const rows = plan.tasks!.map(
 			(t): Row => ({
 				...t,
+				...(t.fileAccess ? { access: t.fileAccess.map((a) => ({ ...a })) } : {}),
 				state: "todo",
 				version: 1,
 				history: [],
@@ -232,7 +237,31 @@ export class TaskRegistry {
 			throw err;
 		}
 	}
-	private publish(next: State) {
+	holdings(): Holding[] {
+		return holdings(this.state.rows, this.clock());
+	}
+	private active(row: Row) {
+		return (
+			row.state !== "todo" &&
+			!submitted(row.state) &&
+			this.plan.members.some((m) => m.id === row.owner && m.role === "worker")
+		);
+	}
+	// Derive ranks once, from the final rows of a real publication. Never during projection.
+	private stage(rows: Row[], serial: number, now: number) {
+		return rows.map((row, i) => {
+			if (!row.access) return row;
+			const active = this.active(row);
+			const sameOwner = row.owner === this.state.rows[i]!.owner;
+			const access = liveAccess(row.access, now).flatMap((a) => {
+				if (a.expiresAt !== undefined && (!active || !sameOwner)) return [];
+				return active ? [{ ...a, rank: a.rank ?? serial }] : [{ path: a.path, mode: a.mode }];
+			});
+			return { ...row, access };
+		});
+	}
+	private publish(next: State, now = this.clock()) {
+		if (hasFileAccess(this.plan)) next = { ...next, rows: this.stage(next.rows, next.serial, now) };
 		const file = join(this.dir, "tasks.json");
 		const tmp = `${file}.${randomUUID()}.tmp`;
 		try {
@@ -307,7 +336,12 @@ export class TaskRegistry {
 				{ assessmentId: id, criterionId, criterionRevision, kind, revision, attemptIds, current: a.assessmentCurrent },
 			];
 		});
-		return { ...row, ...(results?.length ? { results } : {}), ...this.status(row, delivery, rows) };
+		return {
+			...row,
+			...(row.access ? { access: liveAccess(row.access, this.clock()) } : {}),
+			...(results?.length ? { results } : {}),
+			...this.status(row, delivery, rows),
+		};
 	}
 	private status(row: Row, delivery: Delivery, rows: Row[]) {
 		return {
@@ -369,6 +403,9 @@ export class TaskRegistry {
 			serial: this.serial,
 			...delivery,
 			gap: this.failure,
+			...(hasFileAccess(this.plan)
+				? { holdings: this.holdings().filter((h) => rows.some((r) => r.id === h.taskId)) }
+				: {}),
 			rows: rows.map((row) => this.view(row, facts ?? {}, all)),
 		});
 	}
@@ -419,6 +456,74 @@ export class TaskRegistry {
 			key: `${actor}:${row.id}:${row.version}`,
 			text: `${row.id} v${row.version} help: ${reason(req.reason)}`,
 		};
+	}
+	changeAccess(actor: string, req: AccessMutation): { rows: Row[]; holdings: Holding[] } {
+		if (!hasFileAccess(this.plan)) throw new Error("File access disabled");
+		this.eligible(actor);
+		const now = this.clock();
+		const source = this.get(req.id);
+		const coordinator = actor === "coordinator";
+		if (!this.active(source) || (!coordinator && actor !== source.owner) || source.version !== req.expectedVersion)
+			throw new Error("Expected active worker task, current version and owner or coordinator");
+		const path = taskPath(req.path);
+		const note = reason(req.note);
+		const serial = this.serial + 1;
+		const current = holdings(this.state.rows, now).filter((h) => h.path === path && h.status === "held");
+		const updates: Row[] = [];
+		const access = liveAccess(source.access ?? [], now);
+		const entry = access.find((a) => a.path === path);
+		const without = access.filter((a) => a.path !== path);
+		if (req.op === "reserve_file") {
+			const minutes = req.minutes;
+			if (!Number.isInteger(minutes) || minutes < 0 || minutes > 30) throw new Error("Expected 0–30 whole minutes");
+			if (minutes === 0) {
+				if (!entry?.expiresAt || (coordinator && this.available(source.owner!)))
+					throw new Error("Only cancel your live reservation or recover one for an unavailable worker");
+			} else {
+				if (coordinator || entry || current.length || access.length >= 32)
+					throw new Error("Worker must reserve a free new path within the task limit");
+				without.push({ path, mode: "exclusive", expiresAt: now + minutes * 60000, rank: serial });
+			}
+			updates.push(
+				changed(
+					source,
+					{ access: without },
+					actor,
+					`${minutes ? "reserve" : "cancel"} ${JSON.stringify(path)} (${minutes} min) · ${note}`,
+				),
+			);
+		} else {
+			const target = this.get(req.toTask);
+			if (
+				target === source ||
+				!this.active(target) ||
+				!this.available(target.owner!) ||
+				target.version !== req.expectedTargetVersion
+			)
+				throw new Error("Expected a different active task with an available worker and current target version");
+			if (!entry || entry.expiresAt !== undefined || !current.some((h) => h.taskId === source.id))
+				throw new Error("Only a permanent holder can grant access");
+			const other = liveAccess(target.access ?? [], now);
+			const prior = other.find((a) => a.path === path);
+			if (prior?.mode === "read-only" || prior?.expiresAt !== undefined || (!prior && other.length >= 32))
+				throw new Error("Ineligible target path or task limit reached");
+			const share = req.action === "share";
+			if (share) without.push({ ...entry, mode: "shared" });
+			const received = other.filter((a) => a.path !== path);
+			received.push({ path, mode: share ? "shared" : entry.mode, rank: share ? (prior?.rank ?? serial) : entry.rank });
+			const history = (peer: Row) => `${req.action} ${JSON.stringify(path)} with ${peer.id} · ${note}`;
+			updates.push(
+				changed(source, { access: without }, actor, history(target)),
+				changed(target, { access: received }, actor, history(source)),
+			);
+		}
+		const rows = this.state.rows.map((r) => updates.find((u) => u.id === r.id) ?? r);
+		const proposed = holdings(rows, now).filter((h) => h.path === path);
+		const held = (id: string) => proposed.some((h) => h.taskId === id && h.status === "held");
+		if (req.op === "grant_file" && (!held(req.toTask) || held(req.id) !== (req.action === "share")))
+			throw new Error("Conflicting file grant");
+		this.publish({ ...this.state, serial, rows }, now);
+		return structuredClone({ rows: updates.map((u) => this.get(u.id)), holdings: proposed });
 	}
 	mutate(
 		actor: string,
@@ -510,6 +615,6 @@ export class TaskRegistry {
 		const staged = changed(row, patch, actor, note);
 		const next = patch.submission ? reconcile(staged, delivery) : staged;
 		this.publish({ ...this.state, serial: this.serial + 1, rows: this.state.rows.map((r) => (r === row ? next : r)) });
-		return structuredClone(this.view(next, delivery));
+		return structuredClone(this.view(this.get(row.id), delivery));
 	}
 }

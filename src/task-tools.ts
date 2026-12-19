@@ -9,6 +9,7 @@ const id = Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" });
 const member = Type.String({ minLength: 1, maxLength: 32 });
 const note = Type.String({ minLength: 1, maxLength: 500, pattern: "\\S" });
 const versioned = { id, expectedVersion: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) };
+const path = Type.String({ minLength: 1, maxLength: 256 });
 const states = [
 	"todo",
 	"claimed",
@@ -21,11 +22,24 @@ const states = [
 ] as const;
 export type TaskState = (typeof states)[number];
 export const taskParameters = {
+	check_files: Type.Object({}, strict),
 	list_tasks: Type.Object(
 		{
 			id: Type.Optional(id),
 			owner: Type.Optional(member),
 			state: Type.Optional(Type.Union(states.map((s) => Type.Literal(s)))),
+		},
+		strict,
+	),
+	reserve_file: Type.Object({ ...versioned, path, minutes: Type.Integer({ minimum: 0, maximum: 30 }), note }, strict),
+	grant_file: Type.Object(
+		{
+			...versioned,
+			path,
+			toTask: id,
+			expectedTargetVersion: versioned.expectedVersion,
+			action: Type.Union([Type.Literal("transfer"), Type.Literal("share")]),
+			note,
 		},
 		strict,
 	),
@@ -58,6 +72,11 @@ export const taskParameters = {
 };
 export type TaskTool = keyof typeof taskParameters;
 export const taskTools = Object.keys(taskParameters) as TaskTool[];
+export function enabledTaskTools(fileAccess: boolean, worker = false) {
+	return taskTools.filter((op) =>
+		op === "check_files" ? worker && fileAccess : fileAccess || (op !== "reserve_file" && op !== "grant_file"),
+	);
+}
 export type TaskOperation = { [K in TaskTool]: { op: K } & Type.Static<(typeof taskParameters)[K]> }[TaskTool];
 export const taskOperation = Type.Unsafe<TaskOperation>(
 	Type.Union(taskTools.map((op) => Type.Object({ op: Type.Literal(op), ...taskParameters[op].properties }, strict))),
@@ -73,7 +92,32 @@ export function taskGuideFor(plan: SwarmPlan): string {
 		? "Scheduled tasks take precedence over generic board instructions. Use list_tasks for current versions. Claim todo with claim_task before update_task start. Wait for hard dependencies. Use only approved soft mocks until real inputs arrive. Cite landed full commit IDs or your own output paths in complete_task. Handoffs wake owners automatically. Verification requires fresh real checks and judgment. If blocked, request help or park with swarm_wait. Do not poll."
 		: taskGuide;
 }
+
+export function fileAccessGuide(coordinator: boolean, folder: boolean) {
+	const coordination =
+		"File access is advisory. Use list_tasks for current holders, conflicts and versions. Ask via request_help({id, to, reason}) on your own task, naming the holder, both task IDs, path and requested transfer, sharing or concrete edit. Leave proposed edits to the holder. Decline or follow up on the board. Only grant_file by a permanent holder or coordinator changes sharing or transfers access. No files move.";
+	if (coordinator)
+		return (
+			coordination +
+			" Workers can reserve_file for 1–30 minutes. Cancel for an unavailable owner with zero. Ask workers to check_files before " +
+			(folder ? "submission." : "pushing.")
+		);
+	return (
+		coordination +
+		" Use reserve_file for 1–30 minutes on a free path, zero to cancel. " +
+		(folder
+			? "Call check_files before submission to review your folder changes."
+			: "After rebase and commit, call check_files before pushing so you can negotiate first. Supported team pushes check again, but automatic warnings appear in Bash output after the command returns.")
+	);
+}
+
 const descriptions: Record<TaskTool, string> = {
+	check_files:
+		"Preview advisory overlap in committed changes after rebase and commit, before pushing, or in changes to your worker folder since submission.",
+	reserve_file:
+		"Reserve a free relative path exclusively on your active task for 1–30 minutes. Zero cancels it. Coordinator can cancel for an unavailable worker.",
+	grant_file:
+		"Transfer or share a permanent file grant between active worker tasks at both current versions. Only the holder or coordinator can grant.",
 	list_tasks:
 		"Read current tasks, versions, dependencies, blockers and result references without reading the board. Filter owner by member ID or mine.",
 	claim_task:
@@ -96,8 +140,9 @@ export function registerTaskTools(
 	pi: ExtensionAPI,
 	coordinator: boolean,
 	execute: (req: TaskOperation) => Promise<TaskReply>,
+	fileAccess = coordinator,
 ) {
-	for (const op of taskTools)
+	for (const op of enabledTaskTools(fileAccess, !coordinator))
 		pi.registerTool({
 			name: op,
 			label: op.replaceAll("_", " "),

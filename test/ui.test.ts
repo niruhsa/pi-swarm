@@ -219,15 +219,27 @@ describe("plan card", () => {
 				owner: "worker-1",
 				description: "x".repeat(100),
 				files: ["lib/long-file-name.ts"],
+				fileAccess: [{ path: "src/p.ts", mode: "exclusive" as const }],
 				criteria: ["AC-1"],
 				dependsOn: ["T-2"],
 			},
 		];
+		tasks.push({ ...tasks[0]!, id: "T-2" });
 		const p = toggleWorkspaces({ ...fixturePlan(), tasks });
 		expect(p.tasks).toEqual(tasks);
 		const rows = planLines(plainKit, p, policy, { started: false, expanded: false }, 32);
 		expect(rows.every((l) => visibleWidth(l) <= 32)).toBe(true);
-		for (const label of ["T-10", "@worker-1", "x".repeat(100), "lib/long-file-name.ts", "AC-1", "T-2"])
+		for (const label of [
+			"exclusive",
+			"src/p.ts",
+			"Possible overlap",
+			"T-10",
+			"@worker-1",
+			"x".repeat(100),
+			"lib/long-file-name.ts",
+			"AC-1",
+			"T-2",
+		])
 			expect(rows.join("")).toContain(label);
 		expect(planLines(plainKit, p, policy, { started: true, expanded: false }, 80)).toHaveLength(1);
 	});
