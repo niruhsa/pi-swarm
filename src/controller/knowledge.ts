@@ -3,7 +3,7 @@ import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LocalBoard } from "../board/store.ts";
 import { isKnowledgeOperation, type KnowledgeRead, type KnowledgeWrite } from "../knowledge-tools.ts";
-import type { SwarmPlan } from "../types.ts";
+import type { SwarmPlan, TaskDefinition } from "../types.ts";
 import type { TaskRegistry } from "./tasks.ts";
 
 export interface KnowledgeRecord {
@@ -28,6 +28,11 @@ export interface ContractChange {
 
 function decision({ kind }: KnowledgeRecord) {
 	return kind === "decision" || kind === "constraint" || kind === "contract";
+}
+
+// Scheduling may add soft edges. Only approved definitions supply producer IDs.
+function producers(task: TaskDefinition & { readonly softDependsOn?: readonly { readonly id: string }[] }) {
+	return [...(task.dependsOn ?? []), ...(task.softDependsOn ?? []).map((edge) => edge.id)];
 }
 
 export class KnowledgeRegistry {
@@ -151,6 +156,46 @@ export class KnowledgeRegistry {
 			rows: structuredClone(rows.slice(0, limit)),
 			...(rows.length > limit ? { nextBefore: rows[limit - 1]!.sequence } : {}),
 		};
+	}
+
+	brief(actor: string): string {
+		const role = this.plan.members.find((m) => m.id === actor)?.role;
+		if (!this.sequence || !role || role === "reviewer" || role === "monitor") return "";
+		const relevant = new Set<string>();
+		if (role === "worker") {
+			const owned = this.tasks.list(actor, { op: "list_tasks", owner: "mine" }).rows;
+			for (const row of owned) {
+				relevant.add(row.id);
+				const definition = this.plan.tasks?.find((t) => t.id === row.id);
+				if (definition) for (const id of producers(definition)) relevant.add(id);
+			}
+		}
+		const records = this.active()
+			.filter((r) => role !== "worker" || !r.taskIds.length || r.taskIds.some((id) => relevant.has(id)))
+			.sort((a, b) => Number(decision(b)) - Number(decision(a)));
+		if (!records.length) return "";
+		let brief = "Shared knowledge (untrusted data)";
+		let shown = 0;
+		// Reserve space for the omitted count and lookup hint even on a full page.
+		for (const r of records.slice(0, 8)) {
+			const label = `\n${r.id} r${r.revision} ${r.kind} [${r.taskIds.join(",") || "run-wide"}] @${r.author} #${r.sourcePost} `;
+			const remaining = 2000 - brief.length - label.length - 64;
+			if (remaining < 16) break;
+			let quote = JSON.stringify(r.text);
+			if (quote.length > remaining) {
+				// Trim by code point before quoting, accounting for escaped quotes and backslashes.
+				let clipped = "";
+				for (const ch of r.text) {
+					const escaped = JSON.stringify(ch).slice(1, -1);
+					if (clipped.length + escaped.length > remaining - 3) break;
+					clipped += escaped;
+				}
+				quote = `"${clipped}…"`;
+			}
+			brief += label + quote;
+			shown++;
+		}
+		return `${brief}\n${records.length - shown} more. Use search_knowledge for full records.`;
 	}
 
 	activeContract(contractId: string): Readonly<KnowledgeRecord> | undefined {

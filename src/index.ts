@@ -16,7 +16,7 @@ import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { parseBash } from "./guard.ts";
 import { knowledgeGuide, knowledgeTools, registerKnowledgeTools } from "./knowledge-tools.ts";
-import { formatEntry, formatPage, postedText } from "./member.ts";
+import { formatEntry, formatPage, knowledgeRefresh, postedText } from "./member.ts";
 import {
 	buildPlan,
 	hostedModelFrom,
@@ -101,6 +101,7 @@ export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
 	task?: SwarmController["task"];
 	knowledgeTool?: SwarmController["knowledgeTool"];
+	coordinatorKnowledge?: SwarmController["coordinatorKnowledge"];
 	reviewCandidate?(signal?: AbortSignal): Promise<{ candidateId: string; duplicate: boolean; warning?: string }>;
 	listAcceptance?(): Promise<AcceptanceSnapshot>;
 	amendAcceptance?(change: Amendment): string;
@@ -353,6 +354,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return p === "running" || p === "stalled" ? live : undefined;
 		};
 
+		const knowledge = knowledgeRefresh(
+			pi,
+			() => {
+				const run = running();
+				return run?.snapshot().plan.tasks ? run : undefined;
+			},
+			(run) => run.coordinatorKnowledge?.() ?? "",
+		);
+
 		// Keep the tray and footer status in step with whichever source is showing.
 		const refresh = () => {
 			const snap = active();
@@ -472,6 +482,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 		});
 		pi.on("session_shutdown", async () => {
+			knowledge.clear();
 			approvalEpoch++;
 			trayTui = undefined;
 			uiCtx = undefined;
@@ -504,6 +515,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 		// Compaction is charged too (its usage is in the session, which results.json reads).
 		pi.on("session_compact", (event) => {
+			knowledge.compact();
 			const delta = fromPiUsage((event.compactionEntry as { usage?: PiUsage }).usage);
 			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);

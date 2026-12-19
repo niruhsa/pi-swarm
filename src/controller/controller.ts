@@ -1591,6 +1591,10 @@ export class SwarmController implements SwarmSource {
 
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
+		if (req.op === "knowledge_brief") {
+			if (!this.knowledge) throw new Error("Shared knowledge not enabled");
+			return { data: { brief: this.knowledge.brief(m.plan.id) } };
+		}
 		if (isKnowledgeOperation(req)) {
 			if (m.plan.role === "reviewer") {
 				if ("text" in req) throw new Error("Reviewer cannot write shared knowledge");
@@ -1728,7 +1732,12 @@ export class SwarmController implements SwarmSource {
 		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
-			if (req.op === "list_tasks" || req.op === "read_decisions" || req.op === "search_knowledge")
+			if (
+				req.op === "knowledge_brief" ||
+				req.op === "list_tasks" ||
+				req.op === "read_decisions" ||
+				req.op === "search_knowledge"
+			)
 				return this.operation(m, req, guard);
 			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
@@ -1778,12 +1787,13 @@ export class SwarmController implements SwarmSource {
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
-			const note = this.isLane(m)
+			const assignment = this.isLane(m)
 				? this.review!.wake(m.bound!)
 				: guard && m.plan.role === "verifier" && this.lane
 					? await this.prepareLane(m, guard)
 					: this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
 			guard?.();
+			const note = [assignment, this.knowledge?.brief(member)].filter(Boolean).join("\n\n");
 			this.board.markRead(member, unread.at(-1)!);
 			return note ? { parked: false, unread: entries, note } : { parked: false, unread: entries };
 		}
@@ -1924,6 +1934,10 @@ export class SwarmController implements SwarmSource {
 		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars()) + this.criteriaBrief();
 	}
 
+	coordinatorKnowledge(): string {
+		return this.live() ? (this.knowledge?.brief("coordinator") ?? "") : "";
+	}
+
 	/**
 	 * SWARM.md's `wake: coordinator`, sent with the board posts that wake the coordinator: the finish
 	 * rule and the next action. Empty when a project switches the section off.
@@ -1932,7 +1946,8 @@ export class SwarmController implements SwarmSource {
 		const wake = section(this.prompts, "wake: coordinator", this.coordinatorVars()) ?? "";
 		return (
 			(this.verification && !wake.includes(this.finishRule()) ? `${wake} ${this.finishRule()}` : wake) +
-			this.criteriaBrief()
+			this.criteriaBrief() +
+			this.knowledgeNote("coordinator")
 		);
 	}
 
@@ -2338,8 +2353,13 @@ export class SwarmController implements SwarmSource {
 		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}Use list_tasks for full details; do not reclaim owned work.`;
 	}
 
+	private knowledgeNote(actor: string) {
+		const brief = this.knowledge?.brief(actor);
+		return brief ? `\n\n${brief}` : "";
+	}
+
 	private wakeMessage(m: Member, latest?: Followed): string {
-		if (m.bound) return this.review!.wake(m.bound) + this.taskBrief(m);
+		if (m.bound) return this.review!.wake(m.bound) + this.taskBrief(m) + this.knowledgeNote(m.plan.id);
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
@@ -2352,6 +2372,7 @@ export class SwarmController implements SwarmSource {
 			wake,
 			m.plan.role === "worker" ? this.criteriaBrief(m) : "",
 			this.taskBrief(m),
+			this.knowledge?.brief(m.plan.id),
 		]
 			.filter(Boolean)
 			.join("\n\n");
@@ -2710,7 +2731,7 @@ export class SwarmController implements SwarmSource {
 		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 		await m.child.send({
 			type: "steer",
-			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}`,
+			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}${this.knowledgeNote(id)}`,
 		});
 		guard?.();
 		if (guard) this.assertBound(m);

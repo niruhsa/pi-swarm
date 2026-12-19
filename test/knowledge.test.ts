@@ -12,7 +12,7 @@ const dirs: string[] = [];
 afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(dependsOn?: string[]) {
 	const dir = mkdtempSync(join(tmpdir(), "swarm-knowledge-"));
 	dirs.push(dir);
 	const plan = buildPlan(
@@ -26,7 +26,7 @@ function fixture() {
 			],
 			tasks: [
 				{ id: "T-1", description: "parser", owner: "dev" },
-				{ id: "T-2", description: "docs", owner: "other" },
+				{ id: "T-2", description: "docs", owner: "other", dependsOn },
 			],
 		},
 		fixturePlan().model,
@@ -56,6 +56,39 @@ const discovery = {
 };
 const revision = { ...contract, taskIds: ["T-1", "T-2"], supersede: { id: "K-1", expectedRevision: 1 } };
 describe("shared knowledge", () => {
+	it("uses approved hard and structural soft producers with current ownership", () => {
+		for (const soft of [false, true]) {
+			const { registry, plan, tasks } = fixture(soft ? undefined : ["T-1"]);
+			if (soft) {
+				const consumer = { ...plan.tasks![1]!, softDependsOn: [{ id: "T-1", contract: "parse", checkIds: ["probe"] }] };
+				plan.tasks = [plan.tasks![0]!, consumer];
+			}
+			expect(registry.brief("other")).toBe("");
+			registry.commit("dev", contract);
+			registry.commit("dev", { ...contract, text: "current parser", supersede: revision.supersede });
+			expect(registry.brief("other")).toContain("K-1 r2");
+			expect(registry.brief("other")).not.toContain(contract.text);
+			tasks.mutate("coordinator", { op: "handoff_task", id: "T-2", to: "dev", expectedVersion: 1, note: "transfer" });
+			expect(registry.brief("other")).toBe("");
+			expect(registry.brief("qa")).toContain("current parser");
+			expect(registry.brief("unknown")).toBe("");
+		}
+	});
+	it("bounds untrusted Unicode and prioritizes decisions over newer observations", () => {
+		const { registry } = fixture();
+		registry.commit("dev", contract);
+		for (let i = 0; i < 10; i++) registry.commit("dev", { ...discovery, text: String(i) + "🙂".repeat(499) });
+		const brief = registry.brief("dev");
+		expect(brief.length).toBeLessThanOrEqual(2000);
+		expect(brief).not.toMatch(/\p{Cs}/u);
+		expect(brief).toMatch(/untrusted/i);
+		expect(brief).toContain('"parse → []"');
+		expect(brief).toContain("@dev");
+		expect(brief).toContain("#1");
+		expect(brief.indexOf("K-1 r1")).toBeLessThan(brief.indexOf("K-11 r1"));
+		expect(brief.match(/K-\d+ r1/g)!.length).toBeLessThanOrEqual(8);
+		expect(brief).toMatch(/\d+ (more|omitted).*search_knowledge/);
+	});
 	it("keeps one chain across competing edits, lost replies and detached reads", async () => {
 		const { registry, board, file } = fixture();
 		const first = registry.commit("dev", contract);
