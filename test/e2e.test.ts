@@ -1016,6 +1016,205 @@ it.skipIf(process.platform === "win32")(
 	120000,
 );
 
+it.skipIf(process.platform === "win32")(
+	"corrections repair and independently verify a CLI through real Pi tools",
+	async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-correction-"));
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+		git("init", "-q", "-b", "main");
+		git("config", "user.name", "t");
+		git("config", "user.email", "t@example.org");
+		git("commit", "-q", "--allow-empty", "-m", "base");
+		const initial = git("rev-parse", "HEAD");
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+		const saved = readFileSync(resolve("docs/correction-smoke-plan.json"), "utf8");
+		writeFileSync(join(cwd, "parser.json"), saved);
+		const stub = new StubModel((r) => {
+			const { member, step, turn, lastUser } = r;
+			if (member === "coordinator") {
+				if (!step && lastUser.includes("BUG-1 closed"))
+					return { tool: "swarm_finish", args: { summary: "Checked both CLI cases" } };
+				return { text: "Standing by." };
+			}
+			if (!step) return { tool: "read_board" };
+			const latest = () => JSON.parse(String(r.messages.at(-1)?.content ?? "{}"));
+			if (member === "impl") {
+				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+				const push = `git commit -qm parser && git push -q . HEAD:${branch}`;
+				if (!turn && step === 1)
+					return {
+						tool: "bash",
+						args: {
+							command: `echo 'console.log(JSON.stringify(process.argv[2].split(",")))' > parse.cjs && git add parse.cjs && ${push}`,
+						},
+					};
+				if (turn && step === 1) return { tool: "bash", args: { command: 'node parse.cjs ""' } };
+				if (turn && step === 2)
+					return {
+						tool: "bash",
+						args: {
+							command: `echo 'const assert = require("node:assert/strict");assert.deepEqual(JSON.parse(require("node:child_process").execFileSync(process.execPath,["parse.cjs",""])),[]);' > empty.test.cjs && echo 'const s=process.argv[2];console.log(JSON.stringify(s ? s.split(",") : []))' > parse.cjs && node empty.test.cjs && git add parse.cjs empty.test.cjs && ${push}`,
+						},
+					};
+				if (turn && step === 3) return { tool: "list_corrections", args: { id: "BUG-1" } };
+				if (turn && step === 4)
+					return {
+						tool: "submit_fix",
+						args: {
+							id: "BUG-1",
+							expectedVersion: latest().issues[0].version,
+							reproduced: "Empty argument produced one empty field",
+							regression: "empty.test.cjs checks an empty array",
+							summary: "Landed empty input handling",
+						},
+					};
+			} else {
+				const revision = /revision.token=(\d+:[a-f0-9]+)/.exec(lastUser)?.[1];
+				if (step === 1) return { tool: "run_verification_check", args: { checkId: "empty" } };
+				if (!turn && step === 2)
+					return {
+						tool: "classify_failure",
+						args: {
+							attemptId: latest().attemptId,
+							binding: { criterionId: "AC-1", criterionRevision: 1 },
+							kind: "implementation",
+							actual: "Empty input produced one empty string instead of []",
+						},
+					};
+				if (turn && step === 2) return { tool: "run_verification_check", args: { checkId: "ordinary" } };
+				if (turn && step === 3)
+					return {
+						tool: "report_acceptance",
+						args: {
+							criterionId: "AC-1",
+							expectedCriterionRevision: 1,
+							revision,
+							kind: "verified",
+							attemptIds: ["E-2", "E-3"],
+							note: "Empty input gave [] and a,b gave two fields",
+						},
+					};
+				if (turn && step === 4) return { tool: "list_corrections", args: { id: "BUG-1" } };
+				if (turn && step === 5)
+					return {
+						tool: "close_correction",
+						args: {
+							id: "BUG-1",
+							expectedVersion: latest().issues[0].version,
+							attemptIds: ["E-2", "E-3"],
+							revision,
+							note: "Both outputs match",
+						},
+					};
+			}
+			return { tool: "swarm_wait" };
+		});
+		const url = await stub.start();
+		const child = spawn(
+			process.execPath,
+			[
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-extensions",
+				"-e",
+				resolve("src/index.ts"),
+				"--provider",
+				"huggingface",
+				"--model",
+				"Qwen/Qwen3.8-27B:wafer",
+			],
+			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(mkdtempSync(join(tmpdir(), "correction-home-")), url) } },
+		);
+		const send = (o: unknown) => child.stdin.write(`${JSON.stringify(o)}\n`);
+		let card = "",
+			approved = false,
+			stderr = "";
+		let prompt: { id: string; options: string[] } | undefined;
+		child.stderr.on("data", (s) => {
+			stderr += s;
+		});
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			const rec = JSON.parse(line);
+			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
+			if (rec.type === "extension_ui_request") {
+				const loopback = new URL(url).hostname === "127.0.0.1" && JSON.stringify(rec).includes(new URL(url).host);
+				if (rec.method === "confirm") send({ type: "extension_ui_response", id: rec.id, confirmed: loopback });
+				if (rec.method === "select") {
+					if (rec.options.some((s: string) => s.startsWith("Start  ·"))) prompt = rec;
+					else
+						send({
+							type: "extension_ui_response",
+							id: rec.id,
+							value: loopback ? rec.options.find((s: string) => /^allow once/i.test(s)) : undefined,
+						});
+				}
+			}
+			if (prompt && card) {
+				approved = ["2 repair attempts", "empty", "ordinary", "AC-1"].every((t) =>
+					card.replaceAll("\n", "").includes(t),
+				);
+				send({
+					type: "extension_ui_response",
+					id: prompt.id,
+					value: approved ? prompt.options.find((s) => s.startsWith("Start  ·")) : "Cancel",
+				});
+				prompt = undefined;
+			}
+		});
+		try {
+			send({ id: "1", type: "prompt", message: "/swarm plan parser.json" });
+			const dir = join(cwd, ".pi", "swarms");
+			const deadline = Date.now() + 45000;
+			while (Date.now() < deadline && child.exitCode === null) {
+				const run = existsSync(dir) && readdirSync(dir).find((name) => name.startsWith("correct-parser-"));
+				if (run && existsSync(join(dir, run, "results.json"))) {
+					const read = (name: string) => readFileSync(join(dir, run, name), "utf8");
+					const result = JSON.parse(read("results.json"));
+					expect(approved).toBe(true);
+					expect(result.members.impl.wakes).toBe(2);
+					expect(result.completion.status).toBe("complete");
+					expect(result.corrections.issues).toMatchObject([
+						{ id: "BUG-1", repairs: 1, stage: "closed", closure: { attemptIds: ["E-2", "E-3"] } },
+					]);
+					const history = JSON.parse(read("corrections.json")).history;
+					expect(history).toEqual(result.corrections.history);
+					const receipts = read("evidence.jsonl")
+						.trim()
+						.split("\n")
+						.map((s) => JSON.parse(s))
+						.filter((r) => r.event === "terminal");
+					expect(receipts.map((r) => [r.checkId, r.status])).toEqual([
+						["empty", "failed"],
+						["empty", "passed"],
+						["ordinary", "passed"],
+					]);
+					expect(result.corrections.issues[0].failedAt).toEqual(receipts[0].revision);
+					expect(result.corrections.issues[0].closure.revision).toEqual(receipts[2].revision);
+					expect(git("rev-parse", "HEAD")).toBe(initial);
+					const source = git("show", `${result.branch.commit}:parse.cjs`);
+					const cli = (input: string) =>
+						JSON.parse(execFileSync(process.execPath, ["-e", source, "parse.cjs", input], { encoding: "utf8" }));
+					expect(cli("")).toEqual([]);
+					expect(cli("x,y")).toEqual(["x", "y"]);
+					return;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			}
+			throw new Error(
+				`Correction run stalled (approved=${approved}): ${stderr.slice(-400)} ${JSON.stringify(stub.requests.map((r) => [r.member, r.step, r.messages.at(-1)])).slice(-2600)}`,
+			);
+		} finally {
+			child.stdin.end();
+			child.kill("SIGTERM");
+			await stub.stop();
+		}
+	},
+	60000,
+);
+
 // The loop from a real run: swarm_finish is refused (no sign-off), and the coordinator, mid-turn,
 // keeps calling tools. The verifier cannot answer while the coordinator holds the only turn, so
 // unless the coordinator's turn ends, it never does. Each shape is what the coordinator sends in

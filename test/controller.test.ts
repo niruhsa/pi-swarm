@@ -1196,8 +1196,8 @@ describe("SwarmController with real Pi children", () => {
 			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
 			const seen = starts();
 			const held = new Set<string>();
-			const host: SwarmController & { holdTaskForCorrection?(id: string): boolean } = c;
-			host.holdTaskForCorrection = (id) => held.has(id);
+			const hold = vi.spyOn(c, "holdTaskForCorrection");
+			hold.mockImplementation((id) => held.has(id));
 			hook = () => ({ tool: "swarm_wait" });
 			try {
 				c.setCoordinatorBusy(true);
@@ -1212,19 +1212,19 @@ describe("SwarmController with real Pi children", () => {
 				await until(() => parked(c, "old"));
 				expect(seen()).toEqual(["new", "old"]);
 			} finally {
-				delete host.holdTaskForCorrection;
+				hold.mockRestore();
 			}
 		}, 60000);
 		it("scheduled holds are rechecked before admission without suppressing ordinary mentions", async () => {
 			const p = scheduled(["api", "web", "verifier"], [[], [1], [2]]);
 			const c = controller(root(), { maxActiveTurns: 1 }, [], undefined, undefined, { plan: p });
 			const seen = starts();
-			const host: SwarmController & { holdTaskForCorrection?(id: string): boolean } = c;
+			const hold = vi.spyOn(c, "holdTaskForCorrection");
 			hook = (r) => (r.member === "web" ? (actions("T-2")[r.step] ?? { tool: "swarm_wait" }) : { tool: "swarm_wait" });
 			try {
 				c.setCoordinatorBusy(true);
 				await c.start();
-				host.holdTaskForCorrection = (id) => id === "T-1";
+				hold.mockImplementation((id) => id === "T-1");
 				c.post({ text: "@web question" });
 				c.setCoordinatorBusy(false);
 				await until(() => parked(c, "web"));
@@ -1232,7 +1232,7 @@ describe("SwarmController with real Pi children", () => {
 				expect(c.snapshot().tasks?.rows[1]?.state).toBe("claimed");
 				expect(JSON.stringify(stub.requests.at(-1)?.messages)).toContain("Blocked by T-1");
 			} finally {
-				delete host.holdTaskForCorrection;
+				hold.mockRestore();
 			}
 		}, 60000);
 	});
@@ -3364,7 +3364,11 @@ describe("SwarmController with real Pi children", () => {
 				replies.push(JSON.stringify(r.messages.at(-1)));
 				const next = calls[r.step - 1];
 				if (!next) return { tool: "swarm_wait" };
-				if (next.tool === "submit_verification" || next.tool === "report_acceptance")
+				if (
+					next.tool === "submit_verification" ||
+					next.tool === "report_acceptance" ||
+					next.tool === "close_correction"
+				)
 					return {
 						...next,
 						args: { ...next.args, revision: /revision.token=(\d+:[a-f0-9]+)/.exec(r.lastUser)?.[1] ?? "missing" },
@@ -3387,6 +3391,659 @@ describe("SwarmController with real Pi children", () => {
 			};
 			return { c, cwd, head, worker, file, wake };
 		}
+		const binding = { criterionId: "AC-1", criterionRevision: 1 };
+		const failure = {
+			tool: "classify_failure",
+			args: { attemptId: "E-1", kind: "implementation", actual: "returns four @channel", binding },
+		};
+		const bugs = (c: SwarmController) =>
+			JSON.parse(
+				readFileSync(join(c.runDir, "corrections.json"), "utf8"),
+			) as import("../src/controller/corrections.ts").CorrectionSnapshot;
+		it.each(["unclassified", "environment", "uncertain", "implementation"])(
+			"corrections distinguish a missing service from a defect (%s)",
+			async (kind) => {
+				const { c, wake } = await checked(
+					"git",
+					kind === "environment"
+						? "console.error('service unavailable');process.exit(1)"
+						: "console.log(4);process.exit(1)",
+					{ criteria: [criterion], corrections: true, tasks: [{ ...tracked[0]!, owner: "worker-1" }] },
+				);
+				const classify = { ...failure, args: { ...failure.args, kind } };
+				const gap = {
+					tool: "report_acceptance",
+					args: { criterionId: "AC-1", expectedCriterionRevision: 1, kind: "gap", note: "service unavailable" },
+				};
+				const log = await wake(runCheck, ...(kind === "unclassified" ? [] : [classify, classify]), gap);
+				expect(log).toContain("classify_failure");
+				expect(bugs(c).observations).toMatchObject([{ kind }]);
+				expect(c.holdTaskForCorrection("T-1")).toBe(true);
+				expect(c.holdTaskForCorrection("T-2")).toBe(false);
+				const alerts = c.board.entries.filter((e) => e.text.includes("BUG-1") && e.to.includes("worker-1"));
+				expect(alerts.map((e) => e.to)).toEqual(kind === "implementation" ? [["worker-1"]] : []);
+				if (kind !== "implementation") {
+					expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(1);
+					c.board.postSync("coordinator", { text: "@worker-1 ordinary question" });
+					await until(() => c.snapshot().members.find((m) => m.id === "worker-1")!.wakes === 2);
+				}
+				waive(c);
+				expect(c.holdTaskForCorrection("T-1")).toBe(false);
+			},
+			60000,
+		);
+		it("corrections reject invented, unlinked, superseded and unbound reports", async () => {
+			const { c, wake } = await checked("folder", "process.exit(1)", { criteria: [criterion], corrections: true });
+			const log = await wake(
+				runCheck,
+				...[{ attemptId: "E-99" }, { taskId: "T-9" }, { binding: undefined }].map((p) => ({
+					...failure,
+					args: { ...failure.args, ...p },
+				})),
+				runCheck,
+				failure,
+			);
+			expect(log).toContain("Stale");
+			expect(bugs(c).issues).toEqual([]);
+			c.setCoordinatorBusy(true);
+			await expect(
+				c.correction({ op: "classify_failure", kind: "implementation", attemptId: "E-2", actual: "fake", binding }),
+			).rejects.toThrow(/verifier/i);
+		}, 60000);
+		it("corrections route ambiguous standalone checks to the coordinator", async () => {
+			const base = plan();
+			const { c, wake } = await checked("git", "process.exit(1)", {
+				members: [...base.members, { ...base.members[1]!, id: "other" }],
+				corrections: true,
+			});
+			await wake(runCheck, { ...failure, args: { ...failure.args, binding: undefined } });
+			expect(bugs(c).issues).toMatchObject([{ stage: "route", repairs: 0 }]);
+			expect(c.board.entries.find((e) => e.text.includes("BUG-1"))?.to).toEqual(["coordinator"]);
+		}, 60000);
+		const handoff = { reproduced: "four instead of five", regression: "added probe", summary: "landed fix" };
+		it.each([
+			"assign",
+			"escalated",
+			"budget",
+			"unavailable",
+			"failed",
+			"late",
+			"moved",
+			"terminal",
+			"unread",
+			"exit",
+			"reviewer-owner",
+		])(
+			"corrections cap edits across replacement and misleading repeats (%s)",
+			async (outcome) => {
+				const cwd = repo(),
+					p = reviewed(),
+					notices: string[] = [],
+					repairWakes: string[] = [];
+				p.corrections = true;
+				p.members.push({ ...p.members[1]!, id: "other" });
+				if (outcome === "assign" || outcome === "moved") p.tasks = [{ ...tracked[0]!, owner: "worker-1" }];
+				if (outcome === "reviewer-owner") p.tasks = [{ ...tracked[0]!, owner: "inspect" }];
+				const c = controller(cwd, { maxActiveTurns: 1 }, [], undefined, undefined, {
+					plan: p,
+					onNotice: (n) => notices.push(n),
+				});
+				const current = () => (existsSync(join(c.runDir, "corrections.json")) ? bugs(c).issues[0] : undefined);
+				const stage = (s: string) => current()?.stage === s;
+				const park = { tool: "swarm_wait" };
+				let attempt = 0;
+				hook = (r) => {
+					const i = current();
+					if (r.member === "inspect") {
+						if (outcome === "unread") return park;
+						if (outcome === "terminal" && r.step === 1)
+							return {
+								tool: "submit_review",
+								args: { ...reviewIds(r.lastUser), verdict: "approved", findings: [], rechecks: [] },
+							};
+						if (!r.step) return { tool: "read_review_candidate", args: reviewIds(r.lastUser) };
+						if (r.step === 1 && i?.stage === "diagnose")
+							return {
+								tool: "diagnose_correction",
+								args: { id: i.id, expectedVersion: i.version, note: "wrong fallback branch" },
+							};
+						return park;
+					}
+					if (!r.step) return { tool: "read_board" };
+					if (r.member === "verifier") {
+						if (r.step === 1) {
+							attempt++;
+							return runCheck;
+						}
+						if (r.step === 2 || r.step === 3)
+							return {
+								...failure,
+								args: { ...failure.args, attemptId: `E-${attempt}`, actual: `case ${r.step} returned four` },
+							};
+						return park;
+					}
+					if (i?.stage !== "repair" || !r.lastUser.includes("BUG-1")) return park;
+					if (r.step === 1) {
+						repairWakes.push(r.member);
+						landFile(cwd, c.branch, "probe.cjs", `// fix ${i.repairs}\nprocess.exit(1)`);
+					}
+					if (p.tasks) {
+						const t = c.snapshot().tasks!.rows[0]!;
+						const ref = { id: t.id, expectedVersion: t.version };
+						if (t.state === "todo") return { tool: "claim_task", args: ref };
+						if (["claimed", "changes_requested"].includes(t.state))
+							return { tool: "update_task", args: { ...ref, action: t.state === "claimed" ? "start" : "resume" } };
+						if (t.state === "in_progress") return { tool: "complete_task", args: { ...ref, note: "landed" } };
+					}
+					if (r.step < 6) return { tool: "submit_fix", args: { ...handoff, id: i.id, expectedVersion: i.version } };
+					return park;
+				};
+				const escalate = vi.fn(async (id: string) => {
+					if (outcome === "escalated") await c.replace(id);
+					if (outcome === "moved") {
+						await c.task({
+							op: "handoff_task",
+							id: "T-1",
+							expectedVersion: c.snapshot().tasks!.rows[0]!.version,
+							to: "other",
+							note: "transfer during escalation",
+						});
+						return "escalated";
+					}
+					if (outcome === "late") await c.stop();
+					return outcome === "late" ? "escalated" : outcome;
+				});
+				Object.defineProperty(c, "requestWorkerEscalation", {
+					configurable: true,
+					value: outcome === "assign" ? undefined : escalate,
+				});
+				try {
+					await c.start();
+					await until(() => parked(c, "worker-1") && parked(c, "other"));
+					landFile(cwd, c.branch, "probe.cjs", "process.exit(1)");
+					await c.reviewCandidate();
+					if (outcome === "reviewer-owner") {
+						await until(() => stage("route") && c.idle(), 15000, "coordinator routing");
+						expect(current()?.repairs).toBe(0);
+						expect(c.board.entries.find((e) => e.text.includes("BUG-1"))?.to).toEqual(["coordinator"]);
+						expect(repairWakes).toEqual([]);
+						return;
+					}
+					await until(() => stage("retest") && parked(c, "worker-1") && c.idle(), 15000, "first repair");
+					if (outcome === "exit") await c.stopMember("inspect");
+					await c.reviewCandidate();
+					await until(
+						() => stage("decide") && (outcome === "exit" || parked(c, "inspect")) && c.idle(),
+						15000,
+						"diagnosis",
+					);
+					if (["terminal", "unread", "exit"].includes(outcome)) {
+						expect(current()?.diagnosis).toMatch(/reviewer/i);
+						expect(c.snapshot().review?.reports).toHaveLength(outcome === "terminal" ? 2 : 0);
+						expect(c.snapshot().members.find((m) => m.id === "inspect")?.wakes).toBe(outcome === "exit" ? 1 : 2);
+						return;
+					}
+					expect(current()).toMatchObject({ repairs: 1, diagnosisUsed: true, diagnosis: "wrong fallback branch" });
+					expect(c.snapshot().review?.reports).toHaveLength(0);
+					c.setCoordinatorBusy(true);
+					const ref = { id: "BUG-1", expectedVersion: current()!.version };
+					if (outcome === "assign") {
+						await expect(
+							c.correction({ op: "route_correction", ...ref, action: "assign", to: "other" }),
+						).rejects.toThrow(/handoff_task/);
+						await c.task({
+							op: "handoff_task",
+							id: "T-1",
+							to: "other",
+							expectedVersion: c.snapshot().tasks!.rows[0]!.version,
+							note: "fix recurrence",
+						});
+						await c.correction({ op: "route_correction", ...ref, action: "assign", to: "other" });
+					} else {
+						const decision = c.correction({ op: "route_correction", ...ref, action: "escalate" });
+						if (outcome === "moved") {
+							await expect(decision).rejects.toThrow(/Stale escalation/);
+							expect(current()).toMatchObject({ repairs: 1, stage: "decide", escalation: "failed" });
+							await c.correction({
+								op: "route_correction",
+								...ref,
+								expectedVersion: current()!.version,
+								action: "ask_user",
+							});
+							expect(repairWakes).toHaveLength(1);
+							return;
+						}
+						if (outcome === "late") {
+							await expect(decision).rejects.toThrow();
+							expect(repairWakes).toHaveLength(1);
+							return;
+						}
+						await decision;
+						expect(escalate).toHaveBeenCalledExactlyOnceWith("worker-1", "BUG-1");
+						if (outcome !== "escalated") {
+							expect(current()).toMatchObject({ stage: "decide", repairs: 1 });
+							expect(repairWakes).toHaveLength(1);
+							return;
+						}
+					}
+					c.setCoordinatorBusy(false);
+					await until(() => stage("retest") && current()?.repairs === 2, 15000, "second repair");
+					await c.reviewCandidate();
+					await until(() => stage("guidance") && parked(c, "verifier"), 15000, "guidance");
+					expect(repairWakes).toEqual(["worker-1", outcome === "assign" ? "other" : "worker-1"]);
+					expect(notices.filter((n) => n.includes("BUG-1"))).toHaveLength(1);
+					const stages = bugs(c)
+						.history.map((t) => t.issue?.stage)
+						.filter((s) => s && s !== "route");
+					expect(stages.filter((s, n) => s !== stages[n - 1])).toEqual([
+						"repair",
+						"retest",
+						"diagnose",
+						"decide",
+						"repair",
+						"retest",
+						"guidance",
+					]);
+					if (outcome === "assign") {
+						await until(() => c.idle());
+						c.setCoordinatorBusy(true);
+						const retest = {
+							op: "route_correction",
+							id: "BUG-1",
+							expectedVersion: current()!.version,
+							action: "retest",
+						} as const;
+						await expect(c.correction(retest)).rejects.toThrow(/changed delivery/);
+						landFile(cwd, c.branch, "probe.cjs", "// user fix\nprocess.exit(1)");
+						await c.correction(retest);
+						c.setCoordinatorBusy(false);
+						await c.reviewCandidate();
+						await until(() => stage("guidance") && parked(c, "verifier"), 15000, "user retest");
+						expect(current()?.repairs).toBe(2);
+						expect(repairWakes).toHaveLength(2);
+						expect(notices.filter((n) => n.includes("BUG-1"))).toHaveLength(1);
+					}
+					expect(await c.stop()).toMatchObject({
+						completion: {
+							status: "incomplete",
+							gaps: expect.arrayContaining([expect.objectContaining({ source: "correction", id: "BUG-1" })]),
+						},
+						corrections: { issues: [{ stage: "guidance", repairs: 2 }] },
+					});
+				} finally {
+					Reflect.deleteProperty(c, "requestWorkerEscalation");
+				}
+			},
+			90000,
+		);
+		it.each(["deadline", "budget"])(
+			"corrections hold edits at the %s limit",
+			async (limit) => {
+				const { c, wake } = await checked(
+					"folder",
+					"process.exit(1)",
+					{ corrections: true, criteria: [criterion] },
+					{ budgetUsd: 10 },
+				);
+				const fallback = hook!;
+				let restore: (() => void) | undefined;
+				hook = (r) => {
+					if (r.member === "verifier" && r.step === 2) {
+						const spy =
+							limit === "deadline"
+								? vi.spyOn(c, "timeLeftMs").mockReturnValue(0)
+								: vi.spyOn(c, "spent").mockReturnValue(10);
+						restore = () => spy.mockRestore();
+					}
+					if (r.step === 3) restore?.();
+					return fallback(r);
+				};
+				await wake(runCheck, failure);
+				expect(bugs(c).issues).toMatchObject([
+					{ stage: "guidance", repairs: 0, guidance: expect.stringMatching(new RegExp(limit, "i")) },
+				]);
+				expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(1);
+			},
+			60000,
+		);
+		it("corrections stop dispatch at attempt eight", async () => {
+			const { c, wake } = await checked("folder", "process.exit(1)", { corrections: true });
+			await wake(...Array(8).fill(runCheck), {
+				...failure,
+				args: { ...failure.args, binding: undefined, attemptId: "E-8" },
+			});
+			expect(bugs(c).issues).toMatchObject([{ stage: "guidance", repairs: 0 }]);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(1);
+		}, 60000);
+		const checkCall = (checkId: string) => ({ tool: "run_verification_check", args: { checkId } });
+		async function corrected(kind: "git" | "unborn" | "folder", standalone = false) {
+			const checks = ["empty", "compat", "build"].map((id) => ({
+				...check,
+				id,
+				required: standalone || id === "build",
+			}));
+			const criteria = standalone
+				? undefined
+				: [{ ...criterion, verification: { ...criterion.verification, checkIds: ["empty", "compat"] } }];
+			const { c, wake, file, cwd } = await checked(
+				kind,
+				"process.exit(1)",
+				{ corrections: true, checks, criteria },
+				{ maxActiveTurns: 1 },
+			);
+			const fallback = hook!;
+			const logs: string[] = [];
+			hook = (r) => {
+				if (r.member !== "worker-1" || !r.lastUser.includes("BUG-1") || !r.step) return fallback(r);
+				logs.push(String(r.messages.at(-1)?.content));
+				if (r.step === 2) {
+					if (kind === "folder") writeFileSync(file, "console.log(5)");
+					else landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
+				}
+				if (r.step <= 2)
+					return { tool: "submit_fix", args: { ...handoff, id: "BUG-1", expectedVersion: bugs(c).issues[0]!.version } };
+				return { tool: "swarm_wait" };
+			};
+			await wake(checkCall("empty"), {
+				...failure,
+				args: { ...failure.args, binding: standalone ? undefined : binding },
+			});
+			await until(() => c.idle() && bugs(c).issues[0]?.stage === "retest", 15000, "landed handoff");
+			expect(logs.join()).toContain("changed delivery");
+			const ids = ["E-2", "E-3", "E-4"];
+			const close = (attemptIds = ids) => ({
+				tool: "close_correction",
+				args: { id: "BUG-1", expectedVersion: bugs(c).issues[0]!.version, attemptIds, note: "observed five" },
+			});
+			const proof = standalone
+				? { ...verdict("E-2"), args: { ...verdict("E-2").args, attemptIds: ids } }
+				: { ...verified(), args: { ...verified().args, attemptIds: ids.slice(0, 2) } };
+			const log = await wake(
+				checkCall("build"),
+				checkCall("empty"),
+				checkCall("compat"),
+				checkCall("build"),
+				close(),
+				proof,
+				close([...ids].reverse()),
+			);
+			expect(log).toMatch(/order/i);
+			expect(bugs(c).issues[0]?.stage).toBe("retest");
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			await until(() => c.idle());
+			c.setCoordinatorBusy(true);
+			await expect(
+				c.correction({ op: "close_correction", ...close().args, revision: bugs(c).issues[0]!.fix!.token }),
+			).rejects.toThrow(/verifier/);
+			c.setCoordinatorBusy(false);
+			await wake(close());
+			expect(bugs(c).issues[0]).toMatchObject({
+				stage: "closed",
+				repairs: 1,
+				closure: { attemptIds: ids, verifier: "verifier" },
+			});
+			return { c, wake, cwd, file, close };
+		}
+		it.each(["git", "unborn", "folder"] as const)(
+			"corrections close only with ordered live evidence (%s)",
+			async (kind) => {
+				const { c } = await corrected(kind, kind === "unborn");
+				const terminal = readFileSync(join(c.runDir, "evidence.jsonl"), "utf8")
+					.trim()
+					.split("\n")
+					.map((row) => JSON.parse(row))
+					.filter((r) => r.event === "terminal");
+				expect(terminal.map((r) => r.checkId)).toEqual(["empty", "empty", "compat", "build"]);
+				const result = (await c.finish("verified")) as RunResults;
+				expect(result.completion?.status).toBe("complete");
+				expect(result.corrections?.issues[0]).toMatchObject({
+					stage: "closed",
+					closure: { revision: result.completion?.revision, verifier: "verifier", attemptIds: ["E-2", "E-3", "E-4"] },
+				});
+			},
+			60000,
+		);
+		it("corrections preserve unrelated closure through an approved scope edit and withdraw proof on lost export", async () => {
+			const { c } = await corrected("folder");
+			const view = await c.listAcceptance();
+			c.amendAcceptance({
+				action: "add",
+				runId: c.runId,
+				serial: view.serial,
+				criteriaVersion: view.criteriaVersion,
+				criterionId: "AC-2",
+				criterionRevision: 0,
+				criterion: {
+					...criterion,
+					id: "AC-2",
+					mandatory: false,
+					verification: { ...criterion.verification, checkIds: ["empty"] },
+				},
+			});
+			expect(bugs(c).issues[0]?.stage).toBe("closed");
+			await until(() => c.idle());
+			const cwd = resolve(c.runDir, "../../..");
+			const dir = join(cwd, "swarm-output", c.runId, "worker-1");
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, "probe.cjs"), "user copy");
+			const result = (await c.finish("verified")) as RunResults;
+			expect(result.completion?.status).toBe("incomplete");
+			expect(result.completion?.gaps).toContainEqual(expect.objectContaining({ source: "correction", id: "BUG-1" }));
+		}, 60000);
+		it("corrections keep optional failures from blocking mandatory closure", async () => {
+			const checks = [
+				{ ...check, id: "optional", required: false },
+				{ ...check, id: "mandatory" },
+			];
+			const { c, wake, file } = await checked(
+				"folder",
+				"process.exit(1)",
+				{
+					corrections: true,
+					checks,
+					criteria: [
+						{ ...criterion, mandatory: false, verification: { ...criterion.verification, checkIds: ["optional"] } },
+						{ ...criterion, id: "AC-2", verification: { ...criterion.verification, checkIds: ["mandatory"] } },
+					],
+				},
+				{ maxActiveTurns: 1 },
+			);
+			const fallback = hook!;
+			hook = (r) => {
+				if (r.member !== "worker-1" || !r.step) return fallback(r);
+				if (r.step === 1) writeFileSync(file, "console.log(5)");
+				if (r.step <= 2) {
+					const issue = bugs(c).issues[r.step - 1]!;
+					return { tool: "submit_fix", args: { ...handoff, id: issue.id, expectedVersion: issue.version } };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await wake(checkCall("optional"), failure, checkCall("mandatory"), {
+				...failure,
+				args: { ...failure.args, attemptId: "E-2", binding: { ...binding, criterionId: "AC-2" } },
+			});
+			await until(() => c.idle() && bugs(c).issues.filter((i) => i.stage === "retest").length === 2);
+			await wake(checkCall("mandatory"), verified("E-3", "AC-2"), {
+				tool: "close_correction",
+				args: { id: "BUG-2", expectedVersion: bugs(c).issues[1]!.version, attemptIds: ["E-3"], note: "observed five" },
+			});
+			expect(await c.finishCheck()).toEqual([]);
+			expect(bugs(c).issues.map((i) => i.stage)).toEqual(["retest", "closed"]);
+		}, 60000);
+		it("corrections withdraw stale same-token proof, require a new closure after drift and never charge another repair", async () => {
+			const { c, wake, file, close } = await corrected("folder");
+			const v = (c as unknown as { verification: import("../src/controller/verification.ts").Verification })
+				.verification;
+			const latest = v.latest.bind(v);
+			const spy = vi
+				.spyOn(v, "latest")
+				.mockImplementation((id, b) => (id === "empty" ? { ...latest(id, b)!, stale: true } : latest(id, b)));
+			const eligible = vi.spyOn(v, "eligible").mockReturnValue(false);
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			spy.mockRestore();
+			eligible.mockRestore();
+			writeFileSync(file, "console.log(5) // unrelated");
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			const ids = ["E-5", "E-6", "E-7"];
+			await wake(
+				checkCall("empty"),
+				checkCall("compat"),
+				checkCall("build"),
+				{ ...verified(), args: { ...verified().args, attemptIds: ids.slice(0, 2) } },
+				close(ids),
+			);
+			expect(bugs(c).issues[0]).toMatchObject({ stage: "closed", repairs: 1 });
+			writeFileSync(file, "process.exit(1)");
+			await wake(checkCall("empty"));
+			expect((await c.finishCheck()).join()).toContain("correction/BUG-1");
+			expect(bugs(c).issues[0]?.repairs).toBe(1);
+		}, 60000);
+		it.each(["tasks.json", "corrections.json"])(
+			"corrections hold dispatch until %s is durable",
+			async (name) => {
+				const { c, wake } = await checked("folder", "process.exit(1)", {
+					corrections: true,
+					criteria: [criterion],
+					tasks: [{ ...tracked[0]!, owner: "worker-1" }],
+				});
+				await wake(runCheck);
+				const path = join(c.runDir, name);
+				const alerts = () => c.board.entries.filter((e) => e.text.includes("BUG-1") && e.to.includes("worker-1"));
+				renameSync(path, `${path}.old`);
+				mkdirSync(path);
+				try {
+					expect(await wake(failure)).toMatch(/not saved|save failed/);
+					expect(alerts()).toHaveLength(0);
+					if (name === "corrections.json") expect((await c.finishCheck()).join()).toContain("correction/ledger");
+				} finally {
+					rmSync(path, { recursive: true });
+					renameSync(`${path}.old`, path);
+				}
+				await wake(failure, failure);
+				expect(alerts()).toHaveLength(1);
+				expect(bugs(c).issues).toMatchObject([{ id: "BUG-1", stage: "repair", repairs: 1 }]);
+			},
+			60000,
+		);
+		it("corrections without a reviewer or escalation host leave a coordinator decision", async () => {
+			const { c, wake, file } = await checked(
+				"folder",
+				"process.exit(1)",
+				{ corrections: true, criteria: [criterion] },
+				{ maxActiveTurns: 1 },
+			);
+			const fallback = hook!;
+			hook = (r) => {
+				if (r.member === "worker-1" && r.step === 1 && r.lastUser.includes("BUG-1")) {
+					writeFileSync(file, "// attempted fix\nprocess.exit(1)");
+					return { tool: "submit_fix", args: { ...handoff, id: "BUG-1", expectedVersion: bugs(c).issues[0]!.version } };
+				}
+				return fallback(r);
+			};
+			await wake(runCheck, failure);
+			await until(() => c.idle() && bugs(c).issues[0]?.stage === "retest", 15000);
+			const log = await wake(runCheck, runCheck, { ...failure, args: { ...failure.args, attemptId: "E-2" } });
+			expect(log).toContain("Classify E-2");
+			await until(() => c.idle());
+			const current = () => bugs(c).issues[0]!;
+			expect(current()).toMatchObject({
+				stage: "decide",
+				diagnosisUsed: true,
+				diagnosis: expect.stringMatching(/reviewer/),
+			});
+			c.setCoordinatorBusy(true);
+			Object.defineProperty(c, "requestWorkerEscalation", { configurable: true, value: undefined });
+			try {
+				await c.correction({
+					op: "route_correction",
+					id: "BUG-1",
+					expectedVersion: current().version,
+					action: "escalate",
+				});
+				expect(current()).toMatchObject({ stage: "decide", repairs: 1, escalation: "unavailable" });
+				await c.correction({
+					op: "route_correction",
+					id: "BUG-1",
+					expectedVersion: current().version,
+					action: "ask_user",
+				});
+				expect(current().stage).toBe("guidance");
+			} finally {
+				Reflect.deleteProperty(c, "requestWorkerEscalation");
+				c.setCoordinatorBusy(false);
+			}
+		}, 60000);
+		it.each(["transfer", "return", "stale", "waiver", "mention"])(
+			"corrections follow the current task owner (%s)",
+			async (action) => {
+				const base = plan();
+				const { c, wake } = await checked(
+					"git",
+					"process.exit(1)",
+					{
+						criteria: [criterion],
+						corrections: true,
+						tasks: [{ ...tracked[0]!, owner: "worker-1" }],
+						members: [...base.members, { ...base.members[1]!, id: "other" }],
+					},
+					{ maxActiveTurns: 1 },
+				);
+				await until(() => parked(c, "other"));
+				const fallback = hook!;
+				const prompts: string[] = [];
+				let release!: () => void;
+				const barrier = new Promise<void>((done) => {
+					release = done;
+				});
+				hook = (r) => {
+					if (r.member === "verifier" && r.step === 3) return { ...fallback(r)!, waitFor: barrier };
+					if (!r.step && r.member !== "verifier" && r.lastUser.includes("submit_fix")) prompts.push(r.member);
+					return fallback(r);
+				};
+				const run = wake(runCheck, failure);
+				try {
+					await until(() => existsSync(join(c.runDir, "corrections.json")) && bugs(c).issues[0]?.stage === "repair");
+					c.setCoordinatorBusy(true);
+					if (action === "transfer" || action === "return") {
+						for (const to of action === "return" ? ["other", "worker-1"] : ["other"])
+							await c.task({
+								op: "handoff_task",
+								id: "T-1",
+								expectedVersion: c.snapshot().tasks!.rows[0]!.version,
+								to,
+								note: "fix empty input",
+							});
+					} else if (action === "waiver") waive(c);
+					else {
+						const v = (c as unknown as { verification: import("../src/controller/verification.ts").Verification })
+							.verification;
+						const r = v.get("E-1")!;
+						vi.spyOn(v, "latest").mockReturnValue({ ...r, stale: true });
+						if (action === "mention") c.board.postSync("coordinator", { text: "@worker-1 ordinary question" });
+					}
+				} finally {
+					release();
+					c.setCoordinatorBusy(false);
+				}
+				await run;
+				await until(() => c.idle());
+				expect(prompts).toEqual(action === "transfer" ? ["other"] : action === "return" ? ["worker-1"] : []);
+				expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(
+					action === "mention" || action === "return" ? 2 : 1,
+				);
+				expect(c.snapshot().members.find((m) => m.id === "other")?.wakes).toBe(action === "transfer" ? 2 : 1);
+			},
+			60000,
+		);
+		it("corrections stay off in default checked runs", async () => {
+			const from = stub.requests.length;
+			const { c, wake } = await checked("folder", "process.exit(1)");
+			await wake(runCheck);
+			expect(c.holdTaskForCorrection("T-1")).toBe(false);
+			expect(stub.requests.slice(from).flatMap((r) => r.tools.map((t) => t.name))).not.toContain("list_corrections");
+			expect(await c.stop()).not.toHaveProperty("corrections");
+			expect(existsSync(join(c.runDir, "corrections.json"))).toBe(false);
+		}, 60000);
 		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
 			const extra = { ...plan().members[1]!, id: "other" };
 			const scopeChanged = vi.fn(() => ["worker-1"]);

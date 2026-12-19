@@ -206,6 +206,7 @@ export interface SwarmPlan {
 	tasks?: readonly TaskDefinition[];
 	scheduling?: boolean;
 	criteria?: readonly AcceptanceCriterion[];
+	corrections?: boolean;
 	checks?: readonly Readonly<CheckDefinition>[];
 	id: string;
 	goal: string;

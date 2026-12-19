@@ -162,6 +162,22 @@ describe("approved task definitions", () => {
 	});
 });
 
+import type { Issue } from "../src/controller/corrections.ts";
+
+it("corrections reopen linked submissions once per new failure", () => {
+	const { r } = registry();
+	const id = task.id;
+	r.mutate("dev", { op: "claim_task", id, expectedVersion: 1 });
+	r.mutate("dev", { op: "update_task", id, action: "start", expectedVersion: 2 });
+	r.mutate("dev", { op: "complete_task", id, expectedVersion: 3, note: "landed" });
+	const issue = { id: "BUG-1", taskId: id, failureId: "E-1" } as Issue;
+	const facts = { corrections: [issue] };
+	expect(r.sync(facts)).toEqual(["T-1 v5 changes_requested"]);
+	r.mutate("dev", { op: "update_task", id, action: "resume", expectedVersion: 5 }, facts);
+	r.mutate("dev", { op: "complete_task", id, expectedVersion: 6, note: "fixed" }, facts);
+	expect(r.sync(facts)).toEqual([]);
+	expect(r.sync({ corrections: [{ ...issue, failureId: "E-2" }] })).toEqual(["T-1 v8 changes_requested"]);
+});
 describe("task transitions", () => {
 	it("rejects disabled operations and malformed file requests", () => {
 		const { r } = registry();

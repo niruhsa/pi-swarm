@@ -1,6 +1,7 @@
 import type { DeliveryRevision } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
 import type { Candidate } from "./candidate.ts";
+import type { CorrectionSnapshot } from "./corrections.ts";
 import type { Review } from "./review.ts";
 import type { Actor, Receipt, Verification } from "./verification.ts";
 
@@ -12,7 +13,7 @@ export interface Judgment extends Actor {
 	at: string;
 }
 export interface Gap {
-	source: "readiness" | "delivery" | "verification" | "lifecycle" | "acceptance" | "review";
+	source: "readiness" | "delivery" | "verification" | "lifecycle" | "acceptance" | "review" | "correction";
 	id: string;
 	reason: string;
 	who: string[];
@@ -35,6 +36,7 @@ export interface VerificationSummary {
 }
 export type ReviewSummary = ReturnType<Review["snapshot"]>;
 export interface Assessment {
+	corrections?: CorrectionSnapshot;
 	review?: ReviewSummary;
 	candidate?: Candidate;
 	gaps: Gap[];
@@ -71,7 +73,12 @@ export function assess(
 	verifier: string,
 	candidate: Candidate | undefined,
 	gaps: Gap[],
-	facts: { judgment?: Judgment; acceptance?: AcceptanceSnapshot; review?: ReviewSummary },
+	facts: {
+		corrections?: CorrectionSnapshot;
+		judgment?: Judgment;
+		acceptance?: AcceptanceSnapshot;
+		review?: ReviewSummary;
+	},
 ): Assessment {
 	const revision = candidate?.revision;
 	for (const g of candidate?.gaps ?? []) gaps.push({ source: "delivery", ...g });
@@ -140,6 +147,41 @@ export function assess(
 				who: verification.busy ? [] : [verifier],
 			});
 	}
+	const { corrections } = facts;
+	if (corrections) {
+		if (corrections.error)
+			gaps.push({ source: "correction", id: "ledger", reason: corrections.error, who: ["coordinator"] });
+		for (const i of corrections.issues) {
+			if (i.stage === "closed" || i.stage === "superseded") continue;
+			const row = acceptance?.rows.find((r) => r.criterion.id === i.binding?.criterionId);
+			if (i.binding && (!row || row.waiver || row.criterionRevision !== i.binding.criterionRevision)) continue;
+			if (!row?.criterion.mandatory && !verification.checks.some((c) => c.id === i.checkId && c.required)) continue;
+			gaps.push({
+				source: "correction",
+				id: i.id,
+				reason: `${i.checkId} ${i.failureId} · ${i.stage} · ${i.guidance ?? i.actual}`,
+				who: i.stage === "retest" ? [verifier] : ["coordinator"],
+			});
+		}
+		for (const g of gaps) {
+			if (g.source !== "acceptance" && g.source !== "verification") continue;
+			const row = acceptance?.rows.find((r) => r.criterion.id === g.id);
+			const investigation = corrections.observations.some((o) => {
+				const r = verification.get(o.attemptId);
+				return (
+					o.kind !== "implementation" &&
+					r &&
+					verification.latest(r.checkId, o.binding)?.attemptId === o.attemptId &&
+					(o.binding?.criterionId === g.id || r.checkId === g.id || g.id === "judgment")
+				);
+			});
+			const guidance = corrections.issues.some(
+				(i) => i.stage === "guidance" && (i.checkId === g.id || i.binding?.criterionId === g.id || g.id === "judgment"),
+			);
+			if (investigation || guidance) g.who = ["coordinator"];
+			else if (row && g.who.includes(row.criterion.owner)) g.who = ["coordinator", verifier];
+		}
+	}
 	const { review } = facts;
 	if (review) {
 		if (!review.current) for (const g of gaps) g.who = g.who.filter((id) => id !== verifier);
@@ -147,6 +189,7 @@ export function assess(
 	}
 	return {
 		candidate,
+		...(corrections ? { corrections } : {}),
 		...(review ? { review, candidateId: review.current ? review.candidateId : undefined } : {}),
 		gaps,
 		version: verification.version,
@@ -170,6 +213,7 @@ export function disposition(final: Assessment, accepted: Assessment | undefined,
 	if (accepted) {
 		if (
 			final.version !== accepted.version ||
+			final.corrections?.serial !== accepted.corrections?.serial ||
 			final.criteriaVersion !== accepted.criteriaVersion ||
 			final.acceptance?.serial !== accepted.acceptance?.serial ||
 			final.review?.serial !== accepted.review?.serial ||

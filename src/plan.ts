@@ -29,6 +29,7 @@ export interface PlanInput {
 	tasks?: readonly TaskDefinition[];
 	scheduling?: boolean;
 	criteria?: readonly CriterionInput[];
+	corrections?: boolean;
 	checks?: readonly CheckInput[];
 	id: string;
 	goal: string;
@@ -312,6 +313,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 		goal: raw.goal,
 		checks: raw.checks,
 		...(raw.scheduling !== undefined ? { scheduling: raw.scheduling } : {}),
+		...(raw.corrections !== undefined ? { corrections: raw.corrections } : {}),
 		...(raw.tasks !== undefined ? { tasks: taskDefinitions(raw.tasks, true) } : {}),
 		...(raw.criteria !== undefined ? { criteria: savedCriteria(raw.criteria) } : {}),
 		members: raw.members
@@ -343,6 +345,9 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 	if (plan.members.some((m) => !isSpawnedRole(m) && m.role !== "coordinator" && m.role !== "monitor"))
 		throw new Error("Unsupported member role");
 	const checks = normalizeChecks(plan.checks);
+	if (plan.corrections !== undefined && typeof plan.corrections !== "boolean")
+		throw new Error("corrections must be a boolean");
+	if (plan.corrections && !checks.length) throw new Error("corrections require approved checks");
 	if (plan.criteria !== undefined) {
 		plan.criteria = normalizeCriteria(plan.criteria, plan.members, checks);
 		if (starting && !CRITERIA_ENABLED) throw new Error("Structured criteria not enabled yet");
@@ -486,6 +491,7 @@ export function buildPlan(
 			id,
 			...(checks.length ? { checks } : {}),
 			...(input.scheduling !== undefined ? { scheduling: input.scheduling } : {}),
+			...(input.corrections !== undefined ? { corrections: input.corrections } : {}),
 			...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
 			...(input.criteria !== undefined ? { criteria: normalizeCriteria(input.criteria, members, checks) } : {}),
 			goal: input.goal.trim(),
@@ -586,6 +592,7 @@ export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): stri
 				]),
 		"For automatic handoffs opt in with scheduling: true and tasks. Use dependsOn for hard prerequisite task IDs. Use softDependsOn [{id,contract,checkIds}] only for agreed mocks with a worker producer and required integration checks. Keep the graph acyclic. Without scheduling, mention downstream owners manually.",
 		"By default propose criteria and checks for approval. Cover every explicit requirement and relevant regression, one observable outcome per criterion. Name its worker owner ID, concrete expected result, mandatory true or false, and specific verification procedure with approved checkIds. IDs are assigned automatically.",
+		"Only when explicitly requested, include corrections: true with approved checks for bounded repair and verifier retesting. Otherwise omit it.",
 		"Use checks {id,required,argv,result}: node-test-tap for node --test --test-reporter=tap, exit-code for non-test probes or builds. required means independently run-wide, even after a waiver. Checks run on isolated delivery, not the user's checkout. Without criteria, include at least one required check if checks are proposed.",
 		"Only when the user asks for independent review, add one separate reviewer with a review brief alongside the verifier, criteria and checks. Have workers hand integrated files, limitations and reproduction commands to @coordinator for nomination. An independent test author, if requested, is a separate tests-only worker deriving cases from the requirements, not a reviewer or verifier.",
 		"When the user asks for shared decisions or shared knowledge, propose tasks with explicit task IDs (T-1, T-2, …), descriptions and owners.",

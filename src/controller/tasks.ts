@@ -6,6 +6,7 @@ import { hasFileAccess, printable, taskPath, validateTaskOwner } from "../plan.t
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
+import type { Issue } from "./corrections.ts";
 import { type Access, type Holding, holdings, liveAccess } from "./ownership.ts";
 import type { Finding } from "./review.ts";
 import type { ScheduleRow } from "./scheduling.ts";
@@ -58,6 +59,7 @@ interface Row extends TaskDefinition {
 	state: TaskState;
 	blocker?: string;
 	scope: Record<string, number>;
+	correctionFailures?: Record<string, string>;
 	openFindings: Record<string, string>;
 	gapIds: string[];
 	staleProof?: boolean;
@@ -78,6 +80,7 @@ export interface Delivery {
 export interface TaskFacts extends Delivery {
 	acceptance?: AcceptanceSnapshot;
 	open?: readonly Finding[];
+	corrections?: readonly Issue[];
 }
 export type TaskSummary = ReturnType<TaskRegistry["summary"]>;
 export type TaskSnapshot = ReturnType<TaskRegistry["snapshot"]>;
@@ -146,10 +149,19 @@ function reconcile(row: Row, facts: TaskFacts, preview = false): Row {
 		a.assessmentCurrent && a.assessment && a.assessment.revision.token === revision?.token ? [a.assessment] : [],
 	);
 	const gapIds = current.filter((a) => a.kind === "gap").map((a) => a.id);
+	const failures = facts.corrections?.filter(
+		(i) => i.taskId === row.id && row.correctionFailures?.[i.id] !== i.failureId,
+	);
 	const defect =
+		!!failures?.length ||
 		gapIds.some((id) => !row.gapIds.includes(id)) ||
 		Object.keys(openFindings).some((id) => openFindings[id] !== row.openFindings[id]);
 	const patch: Partial<Row> = {};
+	if (failures?.length)
+		patch.correctionFailures = {
+			...row.correctionFailures,
+			...Object.fromEntries(failures.map((i) => [i.id, i.failureId])),
+		};
 	if (edited) patch.scope = scope;
 	if (defect || open.length !== Object.keys(row.openFindings).length) patch.openFindings = openFindings;
 	if (gapIds.join() !== row.gapIds.join()) patch.gapIds = gapIds;

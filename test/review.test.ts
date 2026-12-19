@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CandidateProvider } from "../src/controller/candidate.ts";
+import { type Issue, retestProof } from "../src/controller/corrections.ts";
 import { Scope } from "../src/controller/executor.ts";
 import { Review } from "../src/controller/review.ts";
+import { Verification } from "../src/controller/verification.ts";
 
 function setup() {
 	const dir = mkdtempSync(join(tmpdir(), "review-"));
@@ -25,6 +27,53 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === "win32")("review candidate", () => {
+	it("corrections cannot reuse a replaced verifier assignment on the same nomination", async () => {
+		const { dir, w, scope, provider } = setup();
+		writeFileSync(join(w, "app"), "ok");
+		const review = new Review("r", "v", dir);
+		await review.capture(
+			provider,
+			scope,
+			1,
+			[],
+			() => 1,
+			() => {},
+		);
+		const v = new Verification(
+			dir,
+			"run",
+			provider,
+			[{ id: "probe", required: true, result: "exit-code", argv: ["node", "-v"] }],
+			() => {},
+		);
+		const run = () =>
+			v.run({
+				actor: "v",
+				generation: review.current!.verifier.generation,
+				nonce: "x",
+				checkId: "probe",
+				guard: () => {},
+				capture: () => ({
+					bindings: [],
+					candidateId: review.current!.candidateId,
+					assignmentId: review.current!.verifier.assignmentId,
+				}),
+			});
+		const proof = () =>
+			retestProof(
+				[{ checkId: "probe", afterAttempt: 0 } as Issue],
+				v,
+				review.current!.revision,
+				undefined,
+				(r) => r.assignmentId === review.current!.verifier.assignmentId,
+			);
+		await run();
+		expect(proof().ids).toEqual(["E-1"]);
+		review.replace("v", 2);
+		expect(proof().ids).toEqual([]);
+		await run();
+		expect(proof().ids).toEqual(["E-2"]);
+	});
 	it("gates approval on diff pages per generation, validates locations and keeps stable IDs through rechecks", async () => {
 		const { dir, w, scope, provider } = setup();
 		const review = new Review("r", "v", dir);

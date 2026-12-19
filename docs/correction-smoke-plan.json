@@ -1,0 +1,51 @@
+{
+	"id": "correct-parser",
+	"goal": "Implement parse.cjs to print a JSON array of comma-separated fields. Empty input must give [].",
+	"corrections": true,
+	"members": [
+		{
+			"id": "impl",
+			"role": "worker",
+			"brief": "Implement parse.cjs. Land the CLI and hand it to @verifier. For a confirmed defect, reproduce the case, add a regression test and submit the landed fix."
+		},
+		{
+			"id": "verifier",
+			"role": "verifier",
+			"brief": "Run empty and ordinary against the delivered CLI. Compare both outputs to the goal, classify failures and close repairs only after ordered passes and verification."
+		}
+	],
+	"checks": [
+		{
+			"id": "empty",
+			"required": true,
+			"result": "exit-code",
+			"argv": [
+				"node",
+				"-e",
+				"require('node:assert/strict').deepEqual(JSON.parse(require('node:child_process').execFileSync(process.execPath,['parse.cjs',''])),[])"
+			]
+		},
+		{
+			"id": "ordinary",
+			"required": true,
+			"result": "exit-code",
+			"argv": [
+				"node",
+				"-e",
+				"require('node:assert/strict').deepEqual(JSON.parse(require('node:child_process').execFileSync(process.execPath,['parse.cjs','a,b'])),[\"a\", \"b\"])"
+			]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"owner": "impl",
+			"mandatory": true,
+			"expected": "parse.cjs prints [] for empty input and two fields for a,b.",
+			"verification": {
+				"procedure": "Compare the JSON arrays with [] and the two expected fields, preserving order.",
+				"checkIds": ["empty", "ordinary"]
+			}
+		}
+	]
+}

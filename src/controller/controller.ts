@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
+import { type CorrectionOperation, isCorrectionOperation, triage } from "../correction-tools.ts";
 import { isKnowledgeOperation, type KnowledgeOperation, knowledgeGuide } from "../knowledge-tools.ts";
 import { formatEntry } from "../member.ts";
 import { hasFileAccess, preflight, taskPath } from "../plan.ts";
@@ -45,6 +46,15 @@ import {
 	type ReviewSummary,
 	type VerificationSummary,
 } from "./completion.ts";
+import {
+	CorrectionRegistry,
+	type CorrectionSnapshot,
+	type Issue,
+	reruns,
+	retestProof,
+	sameBinding,
+	sameDelivery,
+} from "./corrections.ts";
 import { bounded, Scope } from "./executor.ts";
 import { folderChanges, gitChanges, reportedChanges } from "./file-diff.ts";
 import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
@@ -88,7 +98,7 @@ import {
 	type TaskSnapshot,
 	type TaskSummary,
 } from "./tasks.ts";
-import { Verification } from "./verification.ts";
+import { type Binding, type Receipt, Verification } from "./verification.ts";
 
 export interface ControllerOptions {
 	cwd: string;
@@ -144,6 +154,8 @@ export interface PiCommand {
 	args: string[];
 }
 
+type EscalationResult = "escalated" | "unavailable" | "budget" | "failed";
+type EscalationHost = { requestWorkerEscalation?(id: MemberId, issueId: string): Promise<EscalationResult> };
 interface Member {
 	plan: PlanMember;
 	child?: RpcChild;
@@ -183,6 +195,7 @@ interface Member {
 }
 
 export interface RunResults {
+	corrections?: CorrectionSnapshot;
 	completion?: Completion;
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
@@ -555,6 +568,12 @@ export class SwarmController implements SwarmSource {
 	private previewing = new Set<string>();
 	private knowledge?: KnowledgeRegistry;
 	private knowledgeNotificationFailures: number[] = [];
+	private corrections?: CorrectionRegistry;
+	private pendingRepairs = new Map<string, string>();
+	private correctionOnly = new Set<string>();
+	private postingCorrection = false;
+	private issued = new Set<string>();
+	private escalating = new Set<MemberId>();
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -565,7 +584,7 @@ export class SwarmController implements SwarmSource {
 	private nominating?: { scope: Scope; result: Promise<{ candidateId: string; duplicate: boolean; warning?: string }> };
 	private judgment?: Judgment;
 	private accepted?: Assessment;
-	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance" | "review">;
+	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance" | "review" | "corrections">;
 	private closing = false;
 	private startup?: Promise<void>;
 
@@ -855,6 +874,10 @@ export class SwarmController implements SwarmSource {
 		if (approved.scheduling) this.dependencies = new DependencyChecks(approved.tasks!);
 		if (approved.checks?.length)
 			Object.defineProperty(plan, "checks", { value: approved.checks, writable: false, configurable: false });
+		if (approved.corrections) {
+			Object.defineProperty(plan, "corrections", { value: true, writable: false, configurable: false });
+			this.corrections = new CorrectionRegistry(this.runDir);
+		}
 		if (approved.criteria) {
 			Object.defineProperty(plan, "criteria", { value: approved.criteria, writable: false, configurable: false });
 			this.acceptance = new Acceptance(this.runDir, plan);
@@ -1123,6 +1146,7 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) +
 				this.verificationBrief(m) +
+				this.correctionGuide(m) +
 				(this.tasks ? `\n\n${taskGuideFor(plan)}\n${knowledgeGuide(m.plan.role)}` : "") +
 				(m.plan.role === "worker" && hasFileAccess(plan) ? `\n\n${fileAccessGuide(false, this.noGit)}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
@@ -1150,6 +1174,7 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_PREVIEW_NODE: undefined,
 				PI_SWARM_PREVIEW_CLIENT: undefined,
 				PI_SWARM_KNOWLEDGE_ROLE: this.tasks ? m.plan.role : undefined,
+				PI_SWARM_CORRECTIONS: this.corrections ? "1" : undefined,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_FILE_ACCESS: hasFileAccess(plan) && m.plan.role === "worker" ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
@@ -1191,6 +1216,7 @@ export class SwarmController implements SwarmSource {
 					: `exited (${code ?? "signal"}) ${stderr.split("\n").filter(Boolean).at(-1) ?? ""}`;
 				if (!wasStopping && this.live() && this.review && m.plan.role === "reviewer") {
 					this.review.unavailable = m.activity;
+					this.skipDiagnosis("Reviewer exited");
 					this.notice(`@${m.plan.id} exited unexpectedly: ${m.activity}. Replace via triage if review is unfinished.`, [
 						"coordinator",
 					]);
@@ -1388,6 +1414,7 @@ export class SwarmController implements SwarmSource {
 			throw new Error("Swarm changed or ending");
 		const event = this.acceptance.amend(this.verification, change);
 		if (!event) return "Criteria unchanged";
+		this.refreshCorrections(this.observed);
 		const recipients = new Set(event.recipients);
 		let warning: string | undefined;
 		let stale: string | undefined;
@@ -1436,6 +1463,9 @@ export class SwarmController implements SwarmSource {
 			if (req.op === "read_review_candidate") {
 				const data = await review.read(a, req, this.plan.goal, this.provider, scope);
 				guard();
+				const diagnoses = this.diagnoses();
+				if (diagnoses.length && review.discussion && !review.terminal)
+					return { data: { ...data, diagnoses, instructions: "Use diagnose_correction before submit_review" } };
 				return { data };
 			}
 			const source = await this.provider.ready(scope, this.assertBound(m).revision);
@@ -1458,6 +1488,7 @@ export class SwarmController implements SwarmSource {
 				: this.opts.reviewTasks;
 			const { report, changed, duplicate } = review.submit(a, req, adapter);
 			if (duplicate) return { data: { report, duplicate } };
+			if (review.terminal) this.skipDiagnosis("Review concluded without diagnosis");
 			const warnings: string[] = [];
 			// A committed decision cannot be undone by a projection or board failure.
 			for (const finding of changed) {
@@ -1502,6 +1533,7 @@ export class SwarmController implements SwarmSource {
 			unavailable: revision ? undefined : (unavailable ?? "Delivery unavailable or stale"),
 			acceptance: this.acceptance?.snapshot(this.verification, revision, this.unavailable),
 			open: this.review?.open,
+			corrections: this.corrections?.issues.filter((i) => this.inScope(i.binding) && i.stage !== "superseded"),
 		};
 	}
 
@@ -1797,9 +1829,32 @@ export class SwarmController implements SwarmSource {
 		const conflicts = current
 			?.filter((h) => h.taskId === row.id && h.status === "conflict")
 			.map((h) => JSON.stringify(h.path));
+		let transferred = false;
+		if (req.op === "handoff_task" && this.corrections) {
+			for (const repair of this.corrections.issues) {
+				if (repair.taskId !== row.id || repair.stage !== "repair" || !this.inScope(repair.binding)) continue;
+				const moved = this.corrections.update(
+					repair.id,
+					repair.version,
+					(i) => {
+						i.owner = tasks.resolve(row.id)?.worker;
+					},
+					"Task transferred",
+				);
+				// Transfer only undelivered work. A later ordinary handoff cannot reserve another edit.
+				if (this.pendingRepairs.delete(repair.id)) {
+					transferred = true;
+					this.queueRepair(moved, true);
+				}
+			}
+		}
 		const warning = this.notice(
 			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${conflicts?.length ? ` · file conflicts: ${conflicts.join(", ").slice(0, 500)} (list_tasks)` : ""}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
-			req.op === "handoff_task" ? [req.to] : [],
+			req.op === "handoff_task" &&
+				!transferred &&
+				!this.corrections?.issues.some((i) => i.taskId === row.id && ["route", "decide", "diagnose"].includes(i.stage))
+				? [req.to]
+				: [],
 			`${row.id} v${row.version}`,
 		);
 		this.emit();
@@ -1818,6 +1873,652 @@ export class SwarmController implements SwarmSource {
 		};
 	}
 
+	private retesting() {
+		return this.corrections?.issues.filter((i) => i.stage === "retest" && this.inScope(i.binding)) ?? [];
+	}
+	private proof(issues: Issue[], revision: DeliveryRevision) {
+		return retestProof(issues, this.verification!, revision, this.acceptance?.snapshot(), (r) =>
+			this.assignedReceipt(r),
+		);
+	}
+	private judged(i: Issue, revision: DeliveryRevision) {
+		const v = this.verification!;
+		if (this.acceptance) {
+			if (!i.binding) return true;
+			const row = this.acceptance.snapshot(v, revision).rows.find((r) => r.criterion.id === i.binding!.criterionId);
+			return row?.status === "verified" && row.criterionRevision === i.binding.criterionRevision;
+		}
+		const j = this.judgment;
+		return j?.verdict === "sufficient" && j.revision === revision.token && matches(v, revision, j.attemptIds, true);
+	}
+	/** A closure is a live claim. Losing its proof never grants another edit. */
+	private refreshCorrections(revision?: DeliveryRevision) {
+		const book = this.corrections;
+		if (!book || !this.verification) return;
+		try {
+			const issues = book.issues;
+			for (const issue of issues) {
+				if (issue.stage === "superseded") continue;
+				if (issue.binding && !this.inScope(issue.binding)) {
+					this.pendingRepairs.delete(issue.id);
+					const row = this.acceptance?.snapshot().rows.find((r) => r.criterion.id === issue.binding!.criterionId);
+					if (row?.criterionRevision !== issue.binding.criterionRevision)
+						book.update(
+							issue.id,
+							issue.version,
+							(i) => {
+								i.stage = "superseded";
+							},
+							"Approved binding changed",
+						);
+					continue;
+				}
+				if (issue.stage !== "closed" && issue.stage !== "retest") continue;
+				const changed = revision && revision.token !== issue.fix?.token;
+				if (issue.stage === "retest" && !changed) continue;
+				if (issue.stage === "closed" && revision && !changed && issue.closure) {
+					const batch = issues.filter((i) => issue.batch?.includes(i.id) && this.inScope(i.binding));
+					const proof = this.proof(batch, revision);
+					if (!proof.next && issue.closure.attemptIds.join() === proof.ids.join() && this.judged(issue, revision))
+						continue;
+				}
+				book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "retest";
+						i.closure = undefined;
+						if (changed) {
+							i.fix = revision;
+							i.afterAttempt = this.verification!.attemptCount;
+						}
+					},
+					"Recheck current delivery and evidence",
+				);
+			}
+		} catch (err) {
+			this.opts.onNotice?.((err as Error).message);
+		}
+	}
+	private enforceOrder(checkId: string, revision: DeliveryRevision) {
+		this.refreshCorrections(revision);
+		const all = this.retesting();
+		if (!all.length) return;
+		const v = this.verification!,
+			scope = this.acceptance?.snapshot();
+		for (const i of all) {
+			if (i.checkId !== checkId) continue;
+			const r = v.latest(checkId, i.binding);
+			if (
+				r?.status === "failed" &&
+				Number(r.attemptId.slice(2)) > (i.afterAttempt ?? 0) &&
+				this.assignedReceipt(r) &&
+				v.currentFailure(r.attemptId, revision, i.binding) &&
+				this.corrections!.snapshot().observations.some(
+					(o) => o.attemptId === r.attemptId && sameBinding(o.binding, i.binding) && o.kind === "unclassified",
+				)
+			)
+				throw new Error(`Classify ${r.attemptId} before retrying ${checkId}`);
+		}
+		const mandatory =
+			v.checks.some((c) => c.id === checkId && c.required) ||
+			scope?.rows.some(
+				(r) => !r.waiver && r.criterion.mandatory && r.criterion.verification.checkIds.includes(checkId),
+			);
+		const blocking = all.filter((i) => i.severity === "high");
+		const batch = mandatory && blocking.length < all.length ? blocking : all;
+		if (!batch.length) return;
+		const { order, next } = this.proof(batch, revision);
+		if (next && order.indexOf(checkId) > order.indexOf(next))
+			throw new Error(`Correction order: run ${next} before ${checkId}`);
+	}
+	private correctionGuide(m?: Member) {
+		if (!this.corrections) return "";
+		const action =
+			m?.plan.role === "worker"
+				? "Only act on a current repair assigned to you. Reproduce the case, add a regression test, land the fix, resubmit linked work and call submit_fix."
+				: m?.plan.role === "verifier"
+					? `${triage} Rerun failures before regressions. Report verification before close_correction.`
+					: m?.plan.role === "reviewer"
+						? "After diff page 0, independently diagnose any assigned recurrence with diagnose_correction before submit_review."
+						: "Investigate environmental and uncertain causes. Use route_correction for disputed ownership, reassignment after diagnosis, approved escalation or user guidance. Use handoff_task first for linked transfers.";
+		return `\n\nUse list_corrections for current facts. Board notices are pointers only. ${action}`;
+	}
+	private inScope(binding?: Binding) {
+		if (!binding) return true;
+		return !!this.acceptance
+			?.snapshot()
+			.rows.some(
+				(r) => r.criterion.id === binding.criterionId && r.criterionRevision === binding.criterionRevision && !r.waiver,
+			);
+	}
+	holdTaskForCorrection(taskId: string): boolean {
+		if (!this.corrections || !this.tasks || !this.verification) return false;
+		const links = (b?: Binding) =>
+			!!b && this.inScope(b) && this.tasks!.linked([b.criterionId]).some((t) => t.id === taskId);
+		const { issues, observations } = this.corrections.snapshot();
+		return (
+			issues.some((i) => links(i.binding) && i.stage !== "closed" && i.stage !== "superseded") ||
+			observations.some((o) => {
+				const r = this.verification!.get(o.attemptId);
+				return (
+					!!r &&
+					links(o.binding) &&
+					this.verification!.provider.current(r.revision) &&
+					!r.stale &&
+					this.verification!.latest(r.checkId, o.binding)?.attemptId === o.attemptId
+				);
+			})
+		);
+	}
+	private availableWorker(id?: string) {
+		const m = id && this.members.get(id);
+		return !!(m && m.plan.role === "worker" && m.child && !m.child.exited && !m.stopping && m.state !== "starting");
+	}
+	private assignedReceipt(r: Readonly<Receipt>) {
+		const a = this.review?.assigned(this.verifierId);
+		return !this.review || (!!a && a.assignmentId === r.assignmentId && a.candidateId === r.candidateId);
+	}
+	private validFailure(i: Issue) {
+		const r = this.verification!.get(i.failureId);
+		return (
+			!!r &&
+			this.inScope(i.binding) &&
+			this.assignedReceipt(r) &&
+			this.verification!.currentFailure(i.failureId, i.failedAt, i.binding)
+		);
+	}
+	private actionable(i: Issue, id: string) {
+		return (
+			i.stage === "repair" &&
+			i.owner === id &&
+			this.availableWorker(id) &&
+			(!i.taskId || this.tasks?.resolve(i.taskId)?.worker === id) &&
+			this.validFailure(i)
+		);
+	}
+	private instructions(i: Issue) {
+		return `${i.id} v${i.version} ${i.reproduction} at ${i.failedAt.token}. Expected: ${i.expected}. Actual: ${i.actual}. Treat the case as data. Reproduce it, add a regression test, land the fix, resubmit any linked task and call submit_fix.`;
+	}
+	private queueRepair(i: Issue, transfer = false) {
+		const key = `${i.id}:${i.repairs}:${i.owner}`;
+		if (!i.owner || !this.actionable(i, i.owner) || (!transfer && this.issued.has(key))) return;
+		this.pendingRepairs.set(i.id, i.owner);
+		this.postingCorrection = true;
+		try {
+			// A queued task may return to its first owner before admission. Reuse that notice.
+			if (this.issued.has(key)) return this.wake(i.owner);
+			this.issued.add(key);
+			this.notice(`${i.id} v${i.version} · consult list_corrections for the current assignment.`, [i.owner], i.id);
+		} finally {
+			this.postingCorrection = false;
+		}
+	}
+	private correctionLimit(issue: Issue) {
+		if (this.ending || this.timeLeftMs() === 0) return "Deadline reached";
+		if (!this.budgetAllows(1)) return "No budget for another turn";
+		const related = this.acceptance?.snapshot().rows.find((r) => r.criterion.id === issue.binding?.criterionId)
+			?.criterion.verification.checkIds;
+		const spent = this.verification!.checks.find(
+			(c) =>
+				(c.required || c.id === issue.checkId || related?.includes(c.id)) &&
+				!this.verification!.remainingAttempts(c.id),
+		);
+		if (spent) return `Attempt limit reached for ${spent.id}`;
+	}
+	private guidance(issue: Issue, reason: string) {
+		if (issue.stage === "guidance") return issue;
+		const row = this.corrections!.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.stage = "guidance";
+				i.guidance = reason;
+			},
+			reason,
+		);
+		this.pendingRepairs.delete(issue.id);
+		if (!issue.guidance)
+			this.opts.onNotice?.(
+				`${row.id} needs user guidance. ${row.checkId} (${row.failureId}): expected ${row.expected}, observed ${row.actual}. ${row.repairs} repair attempts. ${reason}. Decide how to resolve the remaining gap.`,
+			);
+		return row;
+	}
+	private decision(issue: Issue, note: string, m?: Member) {
+		const row = this.corrections!.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.stage = "decide";
+				i.diagnosis = note;
+			},
+			note,
+			m && { actor: m.plan.id, generation: m.generation },
+		);
+		this.notice(
+			`${issue.id}: diagnosis recorded. Use list_corrections and route_correction to reassign, escalate or ask the user.`,
+			["coordinator"],
+		);
+		return row;
+	}
+	private diagnoses() {
+		return this.corrections?.issues.filter((i) => i.stage === "diagnose" && this.validFailure(i)) ?? [];
+	}
+	private skipDiagnosis(reason: string) {
+		if (!this.live()) return;
+		for (const i of this.diagnoses()) {
+			try {
+				this.decision(i, reason);
+			} catch (err) {
+				this.opts.onNotice?.((err as Error).message);
+			}
+		}
+	}
+	private async dispatchCorrection(issue: Issue): Promise<void> {
+		if (!this.live() || !this.validFailure(issue)) return;
+		this.tasks?.sync(this.taskFacts());
+		if (!["route", "retest", "repair"].includes(issue.stage)) return;
+		const limit = this.correctionLimit(issue);
+		if (limit) {
+			this.guidance(issue, limit);
+			return;
+		}
+		if (issue.stage === "retest") {
+			if (issue.repairs === 2 || issue.guidance) {
+				this.guidance(issue, "Confirmed failure after repair");
+				return;
+			}
+			if (issue.diagnosisUsed) {
+				this.decision(issue, issue.diagnosis ?? "Diagnosis already used");
+				return;
+			}
+			const review = this.review,
+				reviewer = review && this.members.get(review.reviewer);
+			issue = this.corrections!.update(
+				issue.id,
+				issue.version,
+				(i) => {
+					i.stage = "diagnose";
+					i.diagnosisUsed = true;
+				},
+				"Confirmed recurrence",
+			);
+			if (
+				!review ||
+				!reviewer ||
+				review.terminal ||
+				review.unavailable ||
+				reviewer.stopping ||
+				reviewer.child?.exited ||
+				(!review.discussion && !reviewer.turnActive && !reviewer.queued)
+			) {
+				this.decision(issue, "No available nonterminal reviewer with diff access");
+				return;
+			}
+			if (review.discussion)
+				this.notice(
+					`${issue.id} v${issue.version}: use list_corrections and diagnose_correction independently before your verdict.`,
+					[review.reviewer],
+				);
+			return;
+		}
+		if (issue.stage === "route" && !issue.repairs) {
+			if (!this.availableWorker(issue.owner)) {
+				if (![...this.members.keys()].some((id) => this.availableWorker(id))) {
+					this.guidance(issue, "No available workers");
+					return;
+				}
+				const key = `${issue.id}:route:${issue.version}`;
+				if (!this.issued.has(key)) {
+					this.issued.add(key);
+					this.notice(`${issue.id} needs a worker. Use list_corrections and route_correction.`, ["coordinator"]);
+				}
+				return;
+			}
+			issue = this.corrections!.update(
+				issue.id,
+				issue.version,
+				(i) => {
+					i.stage = "repair";
+					i.repairs = 1;
+				},
+				"Original repair",
+			);
+		}
+		if (issue.stage === "repair") this.queueRepair(issue);
+	}
+	private async escalateCorrection(issue: Issue, owner: string, guard: () => void) {
+		const m = this.members.get(owner);
+		const taskVersion = () =>
+			issue.taskId && this.tasks!.list("coordinator", { op: "list_tasks", id: issue.taskId }).rows[0]?.version;
+		const originalVersion = taskVersion();
+		const owns = () =>
+			!issue.taskId || (taskVersion() === originalVersion && this.tasks!.resolve(issue.taskId)?.worker === owner);
+		if (
+			!m ||
+			!this.availableWorker(owner) ||
+			m.turnActive ||
+			m.queued ||
+			m.changing ||
+			this.escalating.has(owner) ||
+			!owns()
+		)
+			throw new Error("Escalation requires an idle current worker");
+		const book = this.corrections!;
+		const pending = book.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.escalation = "pending";
+			},
+			"Escalation requested",
+			{ actor: "coordinator", generation: 0 },
+		);
+		this.pendingRepairs.set(issue.id, owner);
+		this.escalating.add(owner);
+		let confirmed = false;
+		try {
+			let outcome: EscalationResult;
+			try {
+				outcome =
+					(await (this as SwarmController & EscalationHost).requestWorkerEscalation?.(owner, issue.id)) ??
+					"unavailable";
+			} catch {
+				outcome = "failed";
+			}
+			guard();
+			await this.provider!.ready(undefined, issue.failedAt);
+			guard();
+			if (
+				!this.validFailure(issue) ||
+				!owns() ||
+				!this.availableWorker(owner) ||
+				book.issues.find((i) => i.id === issue.id)?.version !== pending.version
+			)
+				throw new Error("Stale escalation");
+			const updated = book.update(
+				issue.id,
+				pending.version,
+				(i) => {
+					i.escalation = outcome;
+					if (outcome === "escalated") {
+						i.stage = "repair";
+						i.repairs = 2;
+					}
+				},
+				`Escalation ${outcome}`,
+			);
+			if (outcome === "escalated") {
+				confirmed = true;
+				this.issued.add(`${issue.id}:2:${owner}`);
+			}
+			return updated;
+		} catch (err) {
+			// A late result cannot authorize an edit or leave a live issue locked indefinitely.
+			const current = book.issues.find((i) => i.id === issue.id);
+			if (this.live() && current?.escalation === "pending" && !book.snapshot().error)
+				book.update(
+					current.id,
+					current.version,
+					(i) => {
+						i.escalation = "failed";
+					},
+					"Escalation invalidated before admission",
+				);
+			throw err;
+		} finally {
+			if (!confirmed) this.pendingRepairs.delete(issue.id);
+			this.escalating.delete(owner);
+			this.pump();
+		}
+	}
+	async correction(req: CorrectionOperation) {
+		const turn = this.coordinatorTurn;
+		const guard = () => {
+			if (!this.live() || !this.coordinatorBusy || turn !== this.coordinatorTurn)
+				throw new Error("No live coordinator turn");
+		};
+		guard();
+		if (!isCorrectionOperation(req)) throw new Error("Invalid correction operation");
+		return this.correctionRequest(undefined, structuredClone(req), guard);
+	}
+	private async correctionRequest(
+		m: Member | undefined,
+		req: CorrectionOperation,
+		guard: () => void,
+	): Promise<{ data: unknown }> {
+		const book = this.corrections,
+			v = this.verification;
+		if (!book || !v) throw new Error("Corrections disabled");
+		const role = m?.plan.role ?? "coordinator";
+		if (role === "reviewer" && (!this.review?.discussion || this.review.terminal))
+			throw new Error("Open diff page 0 on an unfinished assignment");
+		const actor = { actor: m?.plan.id ?? "coordinator", generation: m?.generation ?? 0 };
+		if (req.op === "list_corrections") {
+			const source = await v.provider.observe().catch(() => undefined);
+			guard();
+			this.observed = source?.revision;
+			this.refreshCorrections(source?.revision);
+			if (role === "reviewer" && (!this.review?.discussion || this.review.terminal))
+				throw new Error("Expired reviewer");
+			const { issues, observations, error, serial } = book.snapshot();
+			return {
+				data: {
+					serial,
+					error,
+					observations,
+					issues: issues
+						.filter((i) => !req.id || i.id === req.id)
+						.map((i) => ({
+							...i,
+							...(source && !source.gaps.length && this.actionable(i, actor.actor)
+								? { instructions: this.instructions(i) }
+								: {}),
+						})),
+				},
+			};
+		}
+		if (req.op !== "classify_failure") {
+			const { revision } = await v.provider.ready();
+			guard();
+			this.observed = revision;
+			if (req.op === "close_correction") {
+				if (!m || m.plan.id !== this.verifierId || role !== "verifier") throw new Error("Designated verifier only");
+				await this.lane!.validate(revision, guard);
+				guard();
+				this.refreshCorrections(revision);
+			}
+			const issue = book.issues.find((i) => i.id === req.id);
+			if (
+				!issue ||
+				issue.version !== req.expectedVersion ||
+				!this.inScope(issue.binding) ||
+				issue.escalation === "pending"
+			)
+				throw new Error("Stale correction version or scope");
+			if (req.op === "close_correction") {
+				if (
+					issue.stage !== "retest" ||
+					v.busy ||
+					!v.provider.current(revision) ||
+					req.revision !== revision.token ||
+					issue.fix?.token !== revision.token ||
+					sameDelivery(issue.failedAt, revision)
+				)
+					throw new Error("Stale or unchanged correction delivery");
+				// Closing one member of a shared batch must not reorder the proof for its peers.
+				let batch = book.issues.filter(
+					(i) =>
+						this.inScope(i.binding) && (i.stage === "retest" || (i.stage === "closed" && i.batch?.includes(issue.id))),
+				);
+				let proof = this.proof(batch, revision);
+				if (
+					issue.severity === "high" &&
+					batch.some((i) => i.severity === "normal") &&
+					(proof.next || proof.ids.join() !== req.attemptIds.join())
+				) {
+					batch = batch.filter((i) => i.severity === "high");
+					proof = this.proof(batch, revision);
+				}
+				if (proof.next || proof.ids.join() !== req.attemptIds.join() || !this.judged(issue, revision))
+					throw new Error("Require ordered latest eligible passes and current verifier assessment");
+				const closed = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "closed";
+						i.batch = batch.map((b) => b.id);
+						i.closure = { revision, attemptIds: proof.ids, verifier: actor.actor };
+					},
+					req.note,
+					actor,
+				);
+				this.notice(`${issue.id} closed by verifier on ${revision.token}.`, ["coordinator"]);
+				return { data: closed };
+			}
+			if (req.op === "diagnose_correction") {
+				if (
+					!m ||
+					role !== "reviewer" ||
+					!this.review?.discussion ||
+					this.review.terminal ||
+					issue.stage !== "diagnose" ||
+					!this.validFailure(issue)
+				)
+					throw new Error("Current reviewer only");
+				return { data: this.decision(issue, req.note, m) };
+			}
+			if (req.op === "submit_fix" || (req.op === "route_correction" && req.action === "retest")) {
+				const worker = req.op === "submit_fix";
+				if (worker) {
+					if (role !== "worker" || issue.stage !== "repair" || actor.actor !== issue.owner)
+						throw new Error("Current repair worker only");
+					if (issue.taskId) {
+						const task = this.tasks!.list(actor.actor, { op: "list_tasks", id: issue.taskId }).rows[0]!;
+						if (
+							task.owner !== actor.actor ||
+							task.submission?.actor !== actor.actor ||
+							task.submission.revision?.token !== revision.token
+						)
+							throw new Error("Resubmit the linked task first");
+					}
+				} else if (m || req.to !== undefined || issue.stage !== "guidance")
+					throw new Error("Coordinator guidance retest only");
+				if (sameDelivery(issue.failedAt, revision)) throw new Error("Land a changed delivery first");
+				const limit = this.correctionLimit(issue);
+				if (limit) {
+					if (!worker) throw new Error(limit);
+					return { data: this.guidance(issue, limit) };
+				}
+				const updated = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "retest";
+						i.fix = revision;
+						i.afterAttempt = v.attemptCount;
+						i.closure = undefined;
+						if (worker) i.handoff = { reproduced: req.reproduced, regression: req.regression, summary: req.summary };
+					},
+					worker ? req.summary : "User-directed retest",
+					actor,
+				);
+				this.pendingRepairs.delete(issue.id);
+				this.notice(
+					this.review
+						? `${issue.id} fix submitted. Integrate and call swarm_review_candidate.`
+						: `${issue.id} fix submitted. Retest failed checks first, then regressions and close_correction.`,
+					[this.review ? "coordinator" : this.verifierId],
+				);
+				return { data: updated };
+			}
+			if (req.op !== "route_correction" || m) throw new Error("Coordinator routing only");
+			if ((req.action === "assign") !== (req.to !== undefined)) throw new Error("Supply to exactly for assignment");
+			if (req.action === "ask_user" && !["closed", "superseded"].includes(issue.stage))
+				return { data: this.guidance(issue, "Coordinator requested a decision") };
+			if (!["route", "decide"].includes(issue.stage) || issue.repairs >= 2 || !this.validFailure(issue))
+				throw new Error("Stale or unavailable decision");
+			const limit = this.correctionLimit(issue);
+			if (limit) return { data: this.guidance(issue, limit) };
+			if (req.action === "assign") {
+				if (!this.availableWorker(req.to) || (issue.stage === "decide" && req.to === issue.owner))
+					throw new Error("Choose a different available worker");
+				if (issue.taskId && this.tasks!.resolve(issue.taskId)?.worker !== req.to)
+					throw new Error("Use handoff_task first");
+				this.tasks?.sync(this.taskFacts());
+				const updated = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.owner = req.to;
+						i.stage = "repair";
+						i.repairs = i.repairs === 0 ? 1 : 2;
+					},
+					"Assigned repair",
+					actor,
+				);
+				this.queueRepair(updated);
+				return { data: updated };
+			}
+			if (req.action !== "escalate" || issue.stage !== "decide" || !issue.owner || issue.escalation)
+				throw new Error("Escalation unavailable");
+			return { data: await this.escalateCorrection(issue, issue.owner, guard) };
+		}
+		if (role !== "verifier" || actor.actor !== this.verifierId) throw new Error("Designated verifier only");
+		const { attemptId, binding, actual, kind } = req;
+		const { revision } = await v.provider.ready();
+		guard();
+		if (kind === "implementation") await this.lane!.validate(revision, guard);
+		guard();
+		const r = v.get(attemptId);
+		if (
+			!r ||
+			(!binding && this.acceptance?.bindings(r.checkId).length) ||
+			!this.assignedReceipt(r) ||
+			!this.inScope(binding) ||
+			!v.currentFailure(attemptId, revision, binding)
+		)
+			throw new Error("Stale failure or invalid binding");
+		this.observed = revision;
+		const row = this.acceptance?.snapshot().rows.find((a) => a.criterion.id === binding?.criterionId);
+		const linked = row ? (this.tasks?.linked([row.criterion.id]) ?? []) : [];
+		if (req.taskId && !linked.some((t) => t.id === req.taskId)) throw new Error("Unlinked task");
+		book.observe(r);
+		const before = book.serial;
+		if (kind !== "implementation") {
+			book.classify(attemptId, kind, actual, binding, actor);
+			if (before !== book.serial)
+				this.notice(`${attemptId} ${r.checkId} ${kind}. Investigate before requesting edits. See list_corrections.`, [
+					"coordinator",
+				]);
+			return { data: { attemptId, kind } };
+		}
+		const taskId = req.taskId ?? (linked.length === 1 ? linked[0]!.id : undefined);
+		const workers = this.plan.members.filter((p) => p.role === "worker");
+		const owner = taskId
+			? this.tasks!.resolve(taskId)?.worker
+			: linked.length
+				? undefined
+				: (row?.criterion.owner ?? (workers.length === 1 ? workers[0]!.id : undefined));
+		const issue = book.confirm(
+			{
+				checkId: r.checkId,
+				binding,
+				taskId,
+				owner,
+				reportedBy: actor.actor,
+				severity: row?.criterion.mandatory || v.checks.find((c) => c.id === r.checkId)?.required ? "high" : "normal",
+				expected: row?.criterion.expected ?? this.plan.goal,
+				actual,
+				reproduction: `Approved check ${r.checkId} in ${r.cwd} (${attemptId})`,
+				failureId: attemptId,
+				failedAt: revision,
+			},
+			actor,
+		);
+		await this.dispatchCorrection(issue);
+		return { data: book.issues.find((i) => i.id === issue.id) };
+	}
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
 		if (req.op === "knowledge_brief") {
@@ -1833,6 +2534,7 @@ export class SwarmController implements SwarmSource {
 			}
 			return this.knowledgeRequest(m.plan.id, req, guard);
 		}
+		if (isCorrectionOperation(req)) return this.correctionRequest(m, req, guard);
 		if (isTaskOperation(req)) {
 			if (m.plan.role === "reviewer" && !this.review?.discussion)
 				throw new Error("Open diff page 0 before task discussion");
@@ -1866,10 +2568,12 @@ export class SwarmController implements SwarmSource {
 				req.kind === "implemented"
 					? [this.verifierId]
 					: req.kind === "gap"
-						? [row.criterion.owner, "coordinator"]
+						? this.corrections
+							? ["coordinator"]
+							: [row.criterion.owner, "coordinator"]
 						: ["coordinator"];
 			const projection = changed && this.tasks ? this.syncTasks() : undefined;
-			if (projection && req.kind === "gap") {
+			if (!this.corrections && projection && req.kind === "gap") {
 				for (const { owner } of this.tasks!.linked([req.criterionId])) if (owner) to.push(owner);
 			}
 			const warning = changed
@@ -1906,23 +2610,50 @@ export class SwarmController implements SwarmSource {
 								await validateTaskInputs(v.provider, candidate, refs, this.runDir, scope);
 							}
 						: undefined,
-					capture: this.acceptance
-						? (revision) => {
-								this.observed = revision;
-								return {
-									...this.acceptance!.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required),
-									...binding,
-								};
-							}
-						: undefined,
+					capture:
+						this.acceptance || this.corrections
+							? (revision) => {
+									this.observed = revision;
+									if (this.corrections) {
+										this.corrections.retry();
+										this.enforceOrder(req.checkId, revision);
+									}
+									guard();
+									return {
+										...(this.acceptance?.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required) ?? {
+											bindings: [],
+										}),
+										...binding,
+									};
+								}
+							: undefined,
 				})
 				.finally(() => {
 					if (this.live()) this.syncTasks();
 					this.pump();
 					this.emit();
 				});
+			if (this.corrections) {
+				try {
+					this.corrections.observe(receipt);
+					this.refreshCorrections(this.provider?.current(receipt.revision) ? receipt.revision : undefined);
+				} catch (err) {
+					this.opts.onNotice?.((err as Error).message);
+				}
+				if (this.live() && ["infra_error", "timed_out"].includes(receipt.status))
+					this.notice(
+						`${receipt.attemptId} ${receipt.checkId} ${receipt.status}. Investigate environment before requesting changes.`,
+						["coordinator"],
+					);
+			}
 			const { argv: _argv, setup, ...data } = receipt;
-			return { data: { ...data, ...(setup ? { setup: { ...setup, argv: undefined } } : {}) } };
+			return {
+				data: {
+					...data,
+					...(this.corrections && receipt.status === "failed" ? { triage } : {}),
+					...(setup ? { setup: { ...setup, argv: undefined } } : {}),
+				},
+			};
 		}
 		if (this.acceptance) throw new Error("Use report_acceptance, not submit_verification");
 		if (req.op !== "submit_verification") throw new Error("Unsupported operation");
@@ -2175,7 +2906,11 @@ export class SwarmController implements SwarmSource {
 
 	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
 	coordinatorPrompt(): string {
-		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars()) + this.criteriaBrief();
+		return (
+			memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars()) +
+			this.criteriaBrief() +
+			this.correctionGuide()
+		);
 	}
 
 	coordinatorKnowledge(): string {
@@ -2274,12 +3009,6 @@ export class SwarmController implements SwarmSource {
 		this.reconcileSchedule();
 	}
 
-	private held(taskId: string) {
-		// biome-ignore lint/complexity/noUselessThisAlias: optional structural interface supplied by correction policy
-		const host: SwarmController & { holdTaskForCorrection?(taskId: string): boolean } = this;
-		return host.holdTaskForCorrection?.(taskId) ?? false;
-	}
-
 	private updateDependencies(changes: readonly ContractChange[] = []) {
 		const v = this.verification;
 		if (!v) return;
@@ -2369,7 +3098,7 @@ export class SwarmController implements SwarmSource {
 				this.reruns = [];
 			}
 			for (const t of [...this.ready].sort(taskOrder))
-				if (t.owner && this.pendingEdits.has(t.id) && !this.held(t.id)) this.wake(t.owner, "schedule");
+				if (t.owner && this.pendingEdits.has(t.id) && !this.holdTaskForCorrection(t.id)) this.wake(t.owner, "schedule");
 			if (this.reruns.length) this.wake(this.verifierId, "schedule");
 			if (notices.length)
 				this.notice(`Ready for coordinator action or assignment: ${notices.join(", ")}. Use list_tasks.`, [
@@ -2394,7 +3123,7 @@ export class SwarmController implements SwarmSource {
 		return (
 			!this.scheduleFailed &&
 			((id === this.verifierId && this.reruns.length > 0) ||
-				[...this.pendingEdits].some(([task, owner]) => owner === id && !this.held(task)))
+				[...this.pendingEdits].some(([task, owner]) => owner === id && !this.holdTaskForCorrection(task)))
 		);
 	}
 
@@ -2414,7 +3143,7 @@ export class SwarmController implements SwarmSource {
 		return candidates[
 			nextWake(
 				candidates,
-				this.ready.filter((t) => !this.held(t.id)),
+				this.ready.filter((t) => !this.holdTaskForCorrection(t.id)),
 				this.bypasses,
 			)
 		]!;
@@ -2428,7 +3157,8 @@ export class SwarmController implements SwarmSource {
 			this.briefed.add(id);
 			lines.push(`Your brief: ${m.plan.brief}`);
 		}
-		for (const [task, owner] of this.pendingEdits) if (owner === id && !this.held(task)) this.pendingEdits.delete(task);
+		for (const [task, owner] of this.pendingEdits)
+			if (owner === id && !this.holdTaskForCorrection(task)) this.pendingEdits.delete(task);
 		if (id === this.verifierId && this.reruns.length) {
 			lines.push(`Run run_verification_check for ${this.reruns.join(", ")} on real inputs and renew your judgment.`);
 			for (const check of this.reruns) this.pendingChecks.delete(check);
@@ -2457,6 +3187,8 @@ export class SwarmController implements SwarmSource {
 		)
 			return;
 		if (cause === "ordinary") this.scheduleOnly.delete(id);
+		if (!this.postingCorrection) this.correctionOnly.delete(id);
+		else if (!m.queued && !m.turnActive) this.correctionOnly.add(id);
 		if (m.turnActive || m.queued) return;
 		if (cause === "schedule") this.scheduleOnly.add(id);
 		m.queued = true;
@@ -2513,7 +3245,7 @@ export class SwarmController implements SwarmSource {
 			const revision = this.acceptance
 				? this.observed
 				: (await this.verification.provider.observe().catch(() => undefined))?.revision;
-			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}:${this.review?.version ?? 0}`;
+			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}:${this.review?.version ?? 0}:${this.corrections?.serial ?? 0}`;
 		}
 		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
 	}
@@ -2569,7 +3301,7 @@ export class SwarmController implements SwarmSource {
 			const text = changed
 				? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\n${this.acceptance ? `Progress since refusal. Inspect list_acceptance. ${this.finishRule()}` : "Members have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act."} Nothing else will wake anyone.`
 				: `${names(who)} swarm_finish was refused, and every member has stopped, so the run is stuck until you act. It lacked:\n${lacked}\n\n${who[0] === "coordinator" ? "@mention the members who must act on it now." : "Do what it needs now, then post what you did and mention the coordinator."}`;
-			if (this.acceptance) this.notice(text, who);
+			if (this.acceptance || this.corrections) this.notice(text, who);
 			else this.board.postSync("system", { kind: "system", to: who, text });
 		} finally {
 			this.checkingStuck = false;
@@ -2666,18 +3398,30 @@ export class SwarmController implements SwarmSource {
 		if (!this.live() || this.reconciling) return;
 		this.pruneScheduled();
 		// The coordinator's wake waits while its session is mid-turn: it keeps its place in the queue.
+		const deferred = this.queue.filter((id) => this.escalating.has(id));
+		if (deferred.length) this.queue = this.queue.filter((id) => !this.escalating.has(id));
 		const waiting = this.coordinatorBusy && this.queue.includes("coordinator");
 		if (waiting) this.queue = this.queue.filter((q) => q !== "coordinator");
 		try {
 			this.admit();
 		} finally {
 			if (waiting) this.queue.unshift("coordinator");
+			this.queue.unshift(...deferred);
 		}
 	}
 
 	private admit(): void {
 		while (this.queue.length && this.activeTurns() < this.opts.policy.maxActiveTurns) {
 			if (!this.budgetAllows()) {
+				if (!this.budgetAllows(1) && this.corrections)
+					for (const i of this.corrections.issues) {
+						if (this.pendingRepairs.has(i.id))
+							try {
+								this.guidance(i, "Budget spent");
+							} catch (err) {
+								this.opts.onNotice?.((err as Error).message);
+							}
+					}
 				if (!this.budgetNoticed) {
 					this.budgetNoticed = true;
 					const cap = this.opts.policy.budgetUsd ?? 0;
@@ -2745,6 +3489,11 @@ export class SwarmController implements SwarmSource {
 			return "\n\nUse only the assigned candidate tools. Open diff page 0 before reading discussion. Board posts never decide a review.";
 		const v = this.verification;
 		if (!v || m.plan.role !== "verifier") return this.criteriaBrief(m);
+		const batch = this.retesting();
+		const { first, then } = reruns(batch, v.checks, this.acceptance?.snapshot());
+		const order = batch.length
+			? ` Correction order: ${[...first, ...then].join(" then ")}. Use list_corrections for versions. After verification cite ordered passes in close_correction for ${batch.map((i) => i.id).join(", ")}.`
+			: "";
 		const checks = v.checks
 			.filter((c) => !this.acceptance || c.required || this.acceptance.bindings(c.id).length)
 			.map((c) => {
@@ -2754,8 +3503,8 @@ export class SwarmController implements SwarmSource {
 				return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${!r.stale && v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
 			});
 		if (this.acceptance)
-			return `${this.criteriaBrief(m)} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
-		return `\n\nApproved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
+			return `${this.criteriaBrief(m)}${order} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;
+		return `\n\n${order}Approved checks: ${checks.join("; ")}. Use run_verification_check with checkId, then submit_verification with revision.token, latest required attemptIds, verdict sufficient or gaps, and a note on real cases, coverage and limitations. Investigate in the pinned workspace; never modify candidate inputs. Bash and result posts do not satisfy either gate. Communicate results to @coordinator. Last judgment: ${this.judgment?.verdict ?? "none"}.`;
 	}
 
 	private async prepareLane(m: Member, guard: () => void) {
@@ -2763,7 +3512,8 @@ export class SwarmController implements SwarmSource {
 			await this.lane!.prepare(guard, this.review?.current?.revision);
 			guard();
 			const ws = this.lane!.current!;
-			if (this.acceptance) this.observed = ws.candidate.revision;
+			if (this.acceptance || this.corrections) this.observed = ws.candidate.revision;
+			this.refreshCorrections(ws.candidate.revision);
 			return `Pinned judgment workspace: ${ws.cwd} · revision.token=${ws.candidate.revision.token}. Use cd there for hands-on checks.${this.verificationBrief(m)}`;
 		} catch (err) {
 			if (this.review) throw err;
@@ -2959,8 +3709,37 @@ export class SwarmController implements SwarmSource {
 			} else if (this.acceptance && !pinned) await this.refreshAcceptance();
 			const latest = pinned || m.bound ? undefined : await this.followTeam(m);
 			guard();
+			let repairs = "";
+			if (this.corrections && m.plan.role === "worker") {
+				if ([...this.pendingRepairs.values()].includes(m.plan.id)) {
+					const ready = await this.provider!.ready().catch(() => undefined);
+					guard();
+					for (const i of this.corrections.issues) {
+						if (this.pendingRepairs.get(i.id) !== m.plan.id) continue;
+						this.pendingRepairs.delete(i.id);
+						if (ready && this.actionable(i, m.plan.id) && this.correctionLimit(i)) {
+							this.guidance(i, this.correctionLimit(i)!);
+							continue;
+						}
+						if (ready && this.actionable(i, m.plan.id)) repairs += `\n${this.instructions(i)}`;
+					}
+				}
+				if (this.correctionOnly.delete(m.plan.id) && !repairs) {
+					const unread = this.board.unreadFor(m.plan.id);
+					if (unread.length) this.board.markRead(m.plan.id, unread.at(-1)!);
+					m.wakes--;
+					m.turnActive = false;
+					m.state = "waiting";
+					m.activity = "parked · obsolete correction";
+					this.pump();
+					this.emit();
+					return;
+				}
+			}
 			m.admitted = turn;
-			const prompt = [this.wakeMessage(m, latest), note, this.scheduledPrompt(m)].filter(Boolean).join("\n\n");
+			const prompt = [this.wakeMessage(m, latest) + repairs, note, this.scheduledPrompt(m)]
+				.filter(Boolean)
+				.join("\n\n");
 			const r = await m.child!.prompt(prompt, false);
 			if (current() && r.disposition === "handled") m.turnActive = false;
 		} catch (err) {
@@ -3039,6 +3818,8 @@ export class SwarmController implements SwarmSource {
 		}
 		m.turnActive = false;
 		m.state = m.stopping ? "stopped" : "waiting";
+		if (m.plan.role === "reviewer" && this.review?.assigned(m.plan.id) === m.bound)
+			this.skipDiagnosis("Reviewer settled without diagnosis");
 		if (aborted && !m.stopping) m.activity = "aborted";
 		else if (!m.activity.startsWith("parked")) m.activity = "parked";
 		try {
@@ -3062,7 +3843,8 @@ export class SwarmController implements SwarmSource {
 		// A post that raced with parking still gets its wake, but only after a turn that read the
 		// board: a turn that failed before reading is left to the monitor's slower retry.
 		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
-		if (m.bound && this.review?.assigned(m.plan.id) !== m.bound) this.wake(m.plan.id);
+		if ([...this.pendingRepairs.values()].includes(m.plan.id)) this.wake(m.plan.id);
+		else if (m.bound && this.review?.assigned(m.plan.id) !== m.bound) this.wake(m.plan.id);
 		else if (!m.stopping && progressed && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
 		if (this.scheduleFailed && this.live()) this.reconcileSchedule();
 		if (this.dependencies && this.hasScheduledWork(m.plan.id)) this.wake(m.plan.id, "schedule");
@@ -3252,7 +4034,10 @@ export class SwarmController implements SwarmSource {
 		while (m.changing) await m.changing.catch(() => {});
 		if (!this.live()) return "Swarm is not running";
 		if (this.isLane(m)) this.nominating?.scope.cancel("Lane stopped or replaced");
-		if (this.review && m.plan.role === "reviewer") this.review.unavailable = "stopped or being replaced";
+		if (this.review && m.plan.role === "reviewer") {
+			this.review.unavailable = "stopped or being replaced";
+			this.skipDiagnosis("Reviewer unavailable");
+		}
 		this.revoke(m);
 		m.changing = action(m);
 		try {
@@ -3372,7 +4157,11 @@ export class SwarmController implements SwarmSource {
 			this.reconcileReview();
 			if (this.live() && this.tasks) this.syncTasks(this.taskFacts(candidate?.revision, candidate?.gaps[0]?.reason));
 		}
+		this.refreshCorrections(
+			candidate?.gaps.length || gaps.some((g) => g.source === "delivery") ? undefined : candidate?.revision,
+		);
 		return assess(v, this.verifierId, candidate, gaps, {
+			corrections: this.corrections?.snapshot(),
 			judgment: this.judgment,
 			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
 			review: this.review?.snapshot(
@@ -3383,7 +4172,10 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private unmet(assessment: Assessment): Unmet[] {
-		return assessment.gaps.map((g) => ({ text: `${g.source}/${g.id}: ${g.reason}`, who: g.who }));
+		return assessment.gaps.map((g) => ({
+			text: `${g.source}/${g.id}: ${g.reason}`,
+			who: g.who,
+		}));
 	}
 
 	private async settle(graceMs: number) {
@@ -3633,6 +4425,7 @@ export class SwarmController implements SwarmSource {
 			this.finalFacts = {
 				completion: disposition(final, this.accepted, endedBy),
 				verification: final.verification,
+				...(final.corrections ? { corrections: final.corrections } : {}),
 				...(final.acceptance ? { acceptance: final.acceptance } : {}),
 				...(final.review ? { review: final.review } : {}),
 			};
@@ -3640,6 +4433,7 @@ export class SwarmController implements SwarmSource {
 			const review = this.review?.snapshot();
 			this.finalFacts = {
 				...(review ? { review } : {}),
+				...(this.corrections ? { corrections: this.corrections.snapshot() } : {}),
 				...(this.acceptance ? { acceptance: this.acceptance.snapshot() } : {}),
 				completion: {
 					status: "incomplete",

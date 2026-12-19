@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { BoardClient, candidateSchema, reportSchema, reviewSchema } from "./board/socket.ts";
 import type { BoardPage } from "./board/store.ts";
 import { folderFiles } from "./controller/folders.ts";
+import { registerCorrectionTools } from "./correction-tools.ts";
 import { bashRefusal } from "./guard.ts";
 import { registerKnowledgeTools } from "./knowledge-tools.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
@@ -181,6 +182,12 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		refresh?.clear();
 		board.close();
 	});
+	if (process.env.PI_SWARM_CORRECTIONS === "1")
+		registerCorrectionTools(
+			pi,
+			reviewer ? "reviewer" : process.env.PI_SWARM_VERIFICATION ? "verifier" : "worker",
+			(req) => board.request<{ data: unknown }>(req),
+		);
 	if (reviewer) {
 		pi.registerTool({
 			name: "read_review_candidate",

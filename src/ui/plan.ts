@@ -106,6 +106,11 @@ export function checkLines(plan: SwarmPlan, width: number): string[] {
 	if (!plan.checks?.length) return [];
 	const rows = [
 		"WARNING: checks run project code, including workers' changes, with your OS privileges.",
+		...(plan.corrections
+			? [
+					"Corrections may incur extra model cost. Per issue: up to 2 repair attempts, one diagnosis by a reviewer if available, then reassignment or approved escalation for the second attempt. Requires verifier closure.",
+				]
+			: []),
 		...(plan.noGit ? [] : ["Checks require worktrees; shared checkout disabled."]),
 		...plan.checks.flatMap((c) => [
 			`check ${c.id} · required=${c.required} · ${c.result} · ${c.timeoutMs} ms`,

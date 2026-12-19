@@ -67,6 +67,12 @@ Review every argument, including any setup command. **Checks execute project cod
 
 The verifier must also assess coverage on that revision. A passing test alone, a Bash call or a confident post cannot finish a checked run. Read `results.json` → `completion` for disposition and gaps, not `outcome: "done"` or a merge suggestion. Plans without checks keep the legacy sign-off behavior. See [check contracts and limits](docs/swarm-md.md#approved-checks).
 
+### Automated corrections (optional)
+
+Try `/swarm plan docs/correction-smoke-plan.json` in a test project with the [parser example](docs/correction-smoke-plan.json). Inspect both probes and the extra model cost before Start. The plan opts in with `"corrections": true`. Omit the flag to keep ordinary verification.
+
+If the CLI returns `[""]` for empty input, the verifier compares the result with the expected `[]` and classifies the failed check. A confirmed defect goes to the current worker. A missing service or uncertain cause goes to the coordinator for investigation. After a fix, the verifier runs `empty` before `ordinary` and closes the issue with fresh evidence. Each issue allows at most two repair attempts, with one independent diagnosis if available. See [routing, limits and recovery](docs/swarm-md.md#automated-corrections).
+
 ## Structured acceptance criteria
 
 Try `/swarm plan <file.json>` with the [structured sum example](docs/structured-smoke-plan.json). Check each numbered row's owner, expected behavior, verification procedure, linked checks and required/optional flag. Edit a criterion before Start if the plan missed the intended behavior. The controller validates references, not whether the proposal covers your entire goal.
