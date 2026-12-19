@@ -238,6 +238,8 @@ export interface TaskDefinition {
 }
 
 export interface SwarmPlan {
+	/** Explanation of the fresh recommendation, never restored as a sizing instruction. */
+	sizing?: string;
 	tasks?: readonly TaskDefinition[];
 	scheduling?: boolean;
 	criteria?: readonly AcceptanceCriterion[];

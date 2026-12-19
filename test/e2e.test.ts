@@ -43,7 +43,8 @@ const script: Script = (r) => {
 						id: "e2e",
 						goal: "Add reader.py with tests",
 						members: [
-							{ id: "worker-1", role: "worker", brief: "Write reader.py; @verifier when done" },
+							{ id: "worker-1", role: "worker", outputs: ["reader.py"], brief: "Write reader.py; @verifier when done" },
+							{ id: "defaults", role: "worker", outputs: ["reader.py"], brief: "Set x to 1 in reader.py" },
 							{ id: "verifier", role: "verifier", brief: "Run the tests; sign off to @coordinator" },
 						],
 					},
@@ -202,6 +203,10 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			const r = results();
 			expect(selects).toEqual(["Start swarm e2e?"]);
 			expect(cardAtPrompt).toEqual([true]);
+			expect(card).toContain("Recommended · 1 worker + 1 verifier");
+			expect(card).toContain("Set x to 1 in reader.py");
+			expect(r.members).not.toHaveProperty("defaults");
+			expect(stub.count("defaults")).toBe(0);
 			expect(r).toMatchObject({ swarm: "e2e", outcome: "done", model: "Qwen/Qwen3.8-27B:wafer", pin: "wafer" });
 			expect(r.members["worker-1"].wakes).toBe(1);
 			expect(r.members.verifier.wakes).toBe(1);

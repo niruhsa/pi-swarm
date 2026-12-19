@@ -115,7 +115,7 @@ In your project folder, start Pi on the local model and plan as usual:
 pi --provider llamacpp --model qwen3.5-9b
 ```
 
-`/swarm <goal>` asks the model for 2–4 members. With `-np 4`, ask for two workers and a verifier in the goal. With `-np 3`, ask for two workers and no verifier. Requests beyond the slot count wait in the server's queue. Without `pi install`, load the extension for one session with `pi -e git:github.com/huggingface/pi-swarm`.
+`/swarm <goal>` [sizes the team](swarm-md.md#worker-sizing) according to the work. A small fix can use one worker and a verifier alongside the coordinator. Larger teams can share the same server slots. Set `maxActiveTurns` to fit the slots available for simultaneous requests. Requests beyond that limit queue in pi-swarm. Without `pi install`, load the extension for one session with `pi -e git:github.com/huggingface/pi-swarm`.
 
 `/swarm` commands and shortcuts work while the coordinator is busy. With a subcommand typed out in full, the first `Enter` accepts the menu's suggestion and the second runs it.
 

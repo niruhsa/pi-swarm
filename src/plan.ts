@@ -28,7 +28,14 @@ export type CheckInput = Omit<CheckDefinition, "cwd" | "timeoutMs"> &
 
 export type CriterionInput = Omit<AcceptanceCriterion, "id"> & { id?: string };
 
+export const MAX_WORKERS = 8;
+// Allow a second batch of work while bounding the number of persistent Pi processes.
+export const automaticWorkerLimit = (turns: number) => Math.min(MAX_WORKERS, 2 * turns);
+
 export interface PlanInput {
+	/** Planning hints for a fresh /swarm only. A saved plan already has its final roster. */
+	requestedWorkers?: number;
+	sizingReason?: string;
 	tasks?: readonly TaskDefinition[];
 	scheduling?: boolean;
 	criteria?: readonly CriterionInput[];
@@ -36,7 +43,13 @@ export interface PlanInput {
 	checks?: readonly CheckInput[];
 	id: string;
 	goal: string;
-	members: { id: string; role: SpawnedRole; brief: string; workspace?: "worktree" | "shared" | "readonly" }[];
+	members: {
+		id: string;
+		role: SpawnedRole;
+		brief: string;
+		workspace?: "worktree" | "shared" | "readonly";
+		outputs?: readonly string[];
+	}[];
 }
 
 const checkFields = new Set(["id", "required", "argv", "setupArgv", "cwd", "result", "timeoutMs"]);
@@ -567,6 +580,7 @@ const planExample = (git: boolean): string =>
 	JSON.stringify({
 		id: "fix-parser",
 		goal: "Return an empty array for empty input without breaking valid records.",
+		sizingReason: "The fix and both regression cases depend on the same parser behavior.",
 		checks: [
 			{ id: "parser-tests", required: true, argv: ["node", "--test", "--test-reporter=tap"], result: "node-test-tap" },
 		],
@@ -591,6 +605,7 @@ const planExample = (git: boolean): string =>
 			{
 				id: "worker-1",
 				role: "worker",
+				outputs: [git ? "src/parser.mjs" : "parser.mjs", "parser.test.mjs"],
 				brief: git
 					? "Owns src/parser.mjs and parser.test.mjs; cover both cases, land changes and @mention @verifier with the SHA."
 					: "Owns parser.mjs and parser.test.mjs in its folder; cover both cases and @mention @verifier with the files.",
@@ -605,13 +620,27 @@ const planExample = (git: boolean): string =>
 		],
 	});
 
-export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): string =>
+export const planningPrompt = (
+	goal: string,
+	opts: { git?: boolean; maxActiveTurns?: number; budgetUsd?: number } = {},
+): string =>
 	[
 		`Plan a swarm for this goal: ${goal}`,
 		"",
 		"Use at most 3 read or ls calls first, just enough to split the work. Then your reply must be one swarm_plan",
-		"tool call with a short id, the goal, and 2-4 members: workers that each own distinct files, and one verifier",
-		"that runs the committed tests and checks each requirement of the goal on the real program. Each brief names the owner's files, what done looks like, and who to @mention when finished.",
+		"tool call with a short id, the goal, one or more workers and one verifier",
+		`that runs the ${opts.git === false ? "handed-off" : "committed"} tests and checks each requirement of the goal on the real program. Each brief names the owner's files, what done looks like, and who to @mention when finished.`,
+		"Size by independent deliverables. Use one worker for a small change with its tests and docs, or a tightly coupled chain. Keep shared edits together. Add workers when substantial independent work outweighs handoff costs. For example, adapters behind a stable interface can each have their own worker.",
+		"List each worker's relative write paths in outputs. Explain the work split in sizingReason (one line, no headcounts). Overlapping outputs and serial tasks can be grouped before approval. Write self-contained briefs.",
+		`Only if the user specifies a worker count or separate assignments (including a tests-only author), match that split and set requestedWorkers to the exact number of workers, 1–${MAX_WORKERS}. Exclude verification and review. Otherwise omit requestedWorkers.`,
+		...(opts.maxActiveTurns
+			? [
+					`Automatic sizing allows up to ${automaticWorkerLimit(opts.maxActiveTurns)} workers. The concurrent turn limit is ${opts.maxActiveTurns} including the coordinator. Extra turns queue.`,
+				]
+			: []),
+		...(opts.budgetUsd
+			? [`Keep the team economical. The whole run including planning shares a $${opts.budgetUsd} budget.`]
+			: []),
 		'A plan written as text does nothing: no swarm exists until swarm_plan returns "Started swarm".',
 		`Example arguments: ${planExample(opts.git !== false)}`,
 		...(opts.git === false

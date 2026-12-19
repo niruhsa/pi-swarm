@@ -23,6 +23,7 @@ import {
 	buildPlan,
 	hasFileAccess,
 	hostedModelFrom,
+	MAX_WORKERS,
 	type PlanInput,
 	planningPrompt,
 	preflight,
@@ -31,6 +32,7 @@ import {
 	savedPlanInput,
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
+import { buildLivePlan } from "./sizing.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
 import { enabledTaskTools, fileAccessGuide, registerTaskTools, taskGuideFor, taskTools } from "./task-tools.ts";
 import {
@@ -965,12 +967,27 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				"Propose a swarm for the goal the user gave with /swarm. The user reviews the plan and starts it; members then work in parallel and hand off on a shared board.",
 			promptSnippet: "Propose a swarm plan for the user to approve",
 			promptGuidelines: [
-				"Use swarm_plan only after the user runs /swarm <goal>; call it once with every member. Propose checks and criteria by default.",
+				"Use swarm_plan only after the user runs /swarm <goal>. Propose the smallest useful set of worker briefs with distinct outputs, one verifier, checks and criteria. Explain the split in sizingReason.",
 			],
 			defaultActive: false,
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
 				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				sizingReason: Type.Optional(
+					Type.String({
+						minLength: 1,
+						maxLength: 240,
+						description: "One line explaining which work can run independently or needs one owner.",
+					}),
+				),
+				requestedWorkers: Type.Optional(
+					Type.Integer({
+						minimum: 1,
+						maximum: MAX_WORKERS,
+						description:
+							"Only for an explicit worker count or assignment in the user's goal. Must match the worker entries. Excludes verifier and reviewer.",
+					}),
+				),
 				scheduling: Type.Optional(Type.Boolean()),
 				tasks: Type.Optional(
 					Type.Array(
@@ -1074,6 +1091,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					Type.Object({
 						id: Type.String({ description: "e.g. worker-1, verifier" }),
 						role: Type.Union([Type.Literal("worker"), Type.Literal("verifier"), Type.Literal("reviewer")]),
+						outputs: Type.Optional(
+							Type.Array(Type.String({ minLength: 1, maxLength: 256 }), {
+								minItems: 1,
+								maxItems: 32,
+								description: "Worker only. Relative paths this workstream writes, used to group overlapping work.",
+							}),
+						),
 						brief: Type.String({
 							description:
 								"Owner, files (by path relative to the repository root, never absolute), success criteria, who to @mention when done",
@@ -1098,7 +1122,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				const epoch = ++approvalEpoch;
 				const plan = owner.preview(
 					await repoRelative(
-						buildPlan(params as PlanInput, owner.binding("coordinator").view, await gitState(ctx.cwd)),
+						buildLivePlan(params as PlanInput, owner.binding("coordinator").view, {
+							...(await gitState(ctx.cwd)),
+							maxActiveTurns: policy.maxActiveTurns,
+						}),
 						ctx,
 					),
 					ctx,
@@ -1546,7 +1573,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					return cleanup(owner);
 				pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
 				planning = { goal, called: false, nudged: false };
-				pi.sendUserMessage(planningPrompt(goal, { git }));
+				pi.sendUserMessage(
+					planningPrompt(goal, { git, maxActiveTurns: policy.maxActiveTurns, budgetUsd: policy.budgetUsd }),
+				);
 			} catch (err) {
 				await cleanup();
 				ctx.ui.notify((err as Error).message, "warning");

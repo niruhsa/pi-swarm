@@ -398,6 +398,73 @@ describe("extension wiring", () => {
 		expect(f.userMessages[0]).toContain("swarm_plan");
 	});
 
+	it("sizes overlapping outputs before Start and prices and approves only the combined roster", async () => {
+		const f = fakePi();
+		const goal = "Fix the parser's empty input case and preserve quoted values";
+		await f.commands.get("swarm")!.handler(goal, f.ctx);
+		f.answer((choices) => {
+			expect(f.seen.opts).toBeUndefined();
+			expect(f.confirms).toHaveLength(1);
+			expect(f.card()).toContain("Recommended · 1 worker + 1 verifier");
+			expect(f.card()).toContain("same output");
+			expect(f.card()).toContain("worker × 1");
+			expect(f.card()).toContain("empty input");
+			expect(f.card()).toContain("quoted values");
+			expect(choices[0]).toContain("spawns 2 Pi members");
+			return choices[0];
+		});
+		await f.tool("swarm_plan", {
+			id: "parser",
+			goal,
+			members: [
+				{ id: "empty", role: "worker", brief: "Handle empty input", outputs: ["src/parser.ts"] },
+				{ id: "quote", role: "worker", brief: "Preserve quoted values", outputs: ["./src/parser.ts"] },
+				{ id: "verify", role: "verifier", brief: "Check both cases from @empty and @quote." },
+			],
+		});
+		const { plan, gate } = f.seen.opts!;
+		expect(plan.members.map((m) => m.id)).toEqual(["coordinator", "empty", "verify", "monitor"]);
+		expect(plan.members[1]?.brief).toContain("Preserve quoted values");
+		expect(plan.members[2]?.brief).not.toContain("@quote");
+		expect(plan.estimatedCostUsd).toBeCloseTo(0.05784, 6);
+		expect(f.confirms).toHaveLength(2);
+		gate.assertApproved(plan);
+	});
+
+	it("keeps four independent workers in a folder and discloses the separate turn limit before cancellation", async () => {
+		const f = fakePi();
+		f.ctx.cwd = mkdtempSync(join(tmpdir(), "swarm-split-"));
+		mkdirSync(join(f.ctx.cwd, ".pi"));
+		writeFileSync(join(f.ctx.cwd, ".pi", "swarm.json"), JSON.stringify({ budgetUsd: 0.08 }));
+		const goal = "Build four standalone format converters with their own fixtures";
+		await f.commands.get("swarm")!.handler(goal, f.ctx);
+		f.answer((choices) => {
+			expect(f.card()).toContain("Recommended · 4 workers + 1 verifier");
+			expect(f.card()).toContain("Each format has its own fixtures and output.");
+			expect(f.card()).toContain("2 concurrent turns");
+			expect(f.card()).toContain("Roster estimate exceeds the budget");
+			expect(f.card()).toContain("No git repo");
+			expect(choices[0]).toContain("spawns 5 Pi members");
+			return "Cancel";
+		});
+		await f.tool("swarm_plan", {
+			id: "converters",
+			goal,
+			sizingReason: "Each format has its own fixtures and output.",
+			members: [
+				...["csv", "xml", "yaml", "toml"].map((id) => ({
+					id,
+					role: "worker",
+					brief: `Write ${id}.py with fixtures`,
+					outputs: [`${id}.py`],
+				})),
+				{ id: "verify", role: "verifier", brief: "Run all converters" },
+			],
+		});
+		expect(f.seen.opts).toBeUndefined();
+		expect(f.confirms).toHaveLength(1);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"round trips the reviewer roster, edits before approval and only activates nomination while live",
 		async () => {

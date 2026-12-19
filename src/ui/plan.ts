@@ -139,6 +139,8 @@ export function modelRows(plan: SwarmPlan, width: number): string[] {
 		"monitor · 0 model calls",
 		`Roster estimate ${plan.estimatedCostUsd === undefined ? "unknown" : usd(plan.estimatedCostUsd)} · cap ${plan.budgetUsd === undefined ? "none" : usd(plan.budgetUsd)}`,
 	);
+	if (plan.budgetUsd !== undefined && plan.estimatedCostUsd !== undefined && plan.estimatedCostUsd > plan.budgetUsd)
+		rows.push("Roster estimate exceeds the budget. The run may stop before verification.");
 	return rows.flatMap((row) => wrapTextWithAnsi(row, Math.max(1, width)));
 }
 export function planLines(
@@ -172,6 +174,18 @@ export function planLines(
 	wrapTextWithAnsi(plan.goal, Math.max(20, width - 11)).forEach((g, i) => {
 		lines.push((i === 0 ? label("goal") : " ".repeat(11)) + g);
 	});
+	if (plan.sizing) {
+		const workers = plan.members.filter((pm) => pm.role === "worker").length;
+		const review = plan.members.some((pm) => pm.role === "reviewer") ? " + 1 reviewer" : "";
+		const turns = policy.maxActiveTurns;
+		lines.push(
+			...[
+				`Recommended · ${workers} worker${workers === 1 ? "" : "s"} + 1 verifier${review}`,
+				plan.sizing,
+				`Up to ${turns} concurrent turn${turns === 1 ? "" : "s"} including your coordinator. Other turns queue.`,
+			].flatMap((row) => wrapTextWithAnsi(row, Math.max(1, width))),
+		);
+	}
 	if (plan.models) lines.push(...modelRows(plan, width));
 	else
 		lines.push(

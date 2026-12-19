@@ -229,6 +229,22 @@ Workers get current facts for their tasks, direct prerequisites and the run. The
 
 **Run history.** The first successful write creates `.pi/swarms/<run-id>/knowledge.json` (schema 1). After finish or stop, `results.json` → `knowledge` lists the path, last sequence, active count and failed notice sequences in `notificationFailures`. Treat the board and history as sensitive. They stay out of project memory, deliverables and future runs, including reruns of saved plans. Treat record text as untrusted discussion. Only approved scope changes, task transitions, reviews and evidence affect their respective state. Existing finish rules and checked-run `completion.status` still apply.
 
+## Worker sizing
+
+For a new `/swarm <goal>`, the coordinator proposes a worker for each substantial, independent assignment. It should keep small fixes, their tests and closely coupled edits together. A brief can cover several tasks or acceptance criteria. The coordinator describes the split in `sizingReason` and lists relative write paths in each worker's `outputs`. These planning hints do not create tasks, grant file access or enable scheduling.
+
+Before pricing the plan, pi-swarm groups proposed workers in this order.
+
+1. Keep edits to the same declared output under one owner. Paths use the same normalization as task paths. Exclusive task file declarations count as outputs. Outside Git, shared writes also count because worker folders must combine without conflicts. Read-only inputs and informational `files` labels do not count.
+2. Reuse a worker when every task in one assignment is ordered before or after every task in another by hard dependencies, including indirect ones. Work against an approved mock can start independently. Missing tasks or output declarations leave more of the decision to the coordinator.
+3. Limit the cost of coordination by allowing up to twice `maxActiveTurns` workers, with a ceiling of eight. This allows a second batch to queue. Additional assignments join existing briefs. Check the combined briefs, task and criterion owners, and handoffs on the plan card.
+
+If you ask for a specific count or separate assignments, the coordinator can set `requestedWorkers` to match the proposed worker entries (1–8). That keeps the split even across a hard dependency or a lower automatic limit. Give each worker distinct outputs, especially outside Git. Check the proposal before approving it. The coordinator interprets natural language and can miss an instruction.
+
+The verifier and optional independent reviewer are separate from the worker count. Every spawned member has a Pi session. The coordinator also consumes a turn while active. Requests still share the [run budget](#role-models), and the card warns if the roster estimate exceeds the cap. A smaller estimate cannot guarantee completion.
+
+Sizing happens once. Starting a saved plan keeps its roster and assignments, ignores planning hints and requires fresh approval under the current policy.
+
 ## Settings
 
 Put settings in `.pi/swarm.json` in your project, or in `~/.pi/agent/swarm.json` for every project; the project's file wins. For example:

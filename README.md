@@ -55,6 +55,19 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 
 On the board, press **Tab** to cycle through **Posts → Roster → Tasks → Code review**. The board skips Tasks when the plan has no task registry and Code review when the team has no reviewer.
 
+## How many workers?
+
+Describe the outcome in `/swarm <goal>`. The coordinator looks for work that can proceed independently. Before **Start**, check the recommended worker count, the reason for the split, the briefs and the cost. Each new plan adds one verifier. Independent review adds a separate reviewer when requested. Your session coordinates, and the monitor makes no model calls.
+
+| Example goal                                                                                             | Likely team                                                |
+| -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `/swarm Fix empty input in the parser and add a regression test.`                                        | One worker and a verifier                                  |
+| `/swarm Migrate the parser in three steps that all edit the same file.`                                  | One worker and a verifier, avoiding handoffs between steps |
+| `/swarm Build CSV, XML, TOML and YAML adapters against the existing interface, each with its own tests.` | Four workers and a verifier                                |
+| `/swarm Use two workers, one for the parser and one for independent tests. Add independent review.`      | Two workers, a verifier and a reviewer                     |
+
+By default, automatic sizing allows up to four workers. Only two turns can run at once, including the coordinator. Extra turns queue. Ask for a specific split in the goal if ownership matters. To change the team, cancel and revise the goal. The roster stays fixed after Start, and `/swarm plan <file.json>` keeps the saved roster. See [worker sizing and limits](docs/swarm-md.md#worker-sizing).
+
 ## Approved verification checks
 
 On macOS and Linux, add `checks` to a plan before approval to require controller-observed execution. For example, add this field to a **copy** of [the smoke plan](docs/smoke-plan.json) and open it with `/swarm plan <file.json>`:
