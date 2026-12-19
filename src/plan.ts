@@ -26,6 +26,7 @@ export type CriterionInput = Omit<AcceptanceCriterion, "id"> & { id?: string };
 
 export interface PlanInput {
 	tasks?: readonly TaskDefinition[];
+	scheduling?: boolean;
 	criteria?: readonly CriterionInput[];
 	checks?: readonly CheckInput[];
 	id: string;
@@ -156,21 +157,36 @@ function taskDefinitions(raw: unknown, saved = false): TaskDefinition[] {
 	if (!Array.isArray(raw) || !raw.length || raw.length > 64) throw new Error("tasks must contain 1–64 definitions");
 	return Array.from(raw, (t: TaskDefinition, i) => {
 		if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error(`Invalid tasks[${i}]`);
-		const { id, description, owner, dependsOn, files, criteria } = t;
+		const { id, description, owner, dependsOn, softDependsOn, files, criteria } = t;
 		if (
 			!saved &&
-			Object.keys(t).some((k) => !["id", "description", "owner", "dependsOn", "files", "criteria"].includes(k))
+			Object.keys(t).some(
+				(k) => !["id", "description", "owner", "dependsOn", "softDependsOn", "files", "criteria"].includes(k),
+			)
 		)
 			throw new Error(`Unknown field in tasks[${i}]`);
-		return { id, description, owner, dependsOn, files, criteria };
+		return { id, description, owner, dependsOn, softDependsOn, files, criteria };
 	});
+}
+
+export function validateTaskOwner(plan: SwarmPlan, id: string, owner?: string) {
+	if (!plan.scheduling) return;
+	const role = plan.members.find((m) => m.id === owner)?.role;
+	if (plan.tasks?.some((t) => t.softDependsOn?.some((e) => e.id === id)) && role !== "worker")
+		throw new Error(`${id}: soft producer requires a worker owner`);
+	if (
+		(role === "reviewer" || role === "verifier") &&
+		plan.members.some((m) => m.role === "reviewer") &&
+		plan.tasks?.some((t) => t.dependsOn?.includes(id))
+	)
+		throw new Error(`${id}: review lanes cannot own prerequisites`);
 }
 
 function normalizeTasks(raw: unknown, plan: SwarmPlan) {
 	const tasks = taskDefinitions(raw);
 	const ids = new Set(tasks.map((t) => t.id));
 	if (ids.size !== tasks.length) throw new Error("Duplicate task ID");
-	const rows = tasks.map(({ id, description, owner, dependsOn, files, criteria }) => {
+	const rows = tasks.map(({ id, description, owner, dependsOn, softDependsOn, files, criteria }) => {
 		if (typeof id !== "string" || !taskId.test(id)) throw new Error("Expected task ID T-1, T-2, …");
 		if (!printable(description, 500)) throw new Error(`${id}: expected 1–500 printable characters`);
 		if (owner !== undefined && !plan.members.some((m) => m.id === owner && m.role !== "monitor"))
@@ -183,18 +199,53 @@ function normalizeTasks(raw: unknown, plan: SwarmPlan) {
 				throw new Error(`${id}: invalid or duplicate ${field} reference`);
 			return Object.freeze(values as string[]);
 		};
+		const hard = refs(dependsOn, "dependsOn", (d) => d !== id && ids.has(d));
+		if (
+			softDependsOn !== undefined &&
+			(!plan.scheduling || !Array.isArray(softDependsOn) || softDependsOn.length + (hard?.length ?? 0) > 32)
+		)
+			throw new Error(`${id}: softDependsOn requires scheduling and at most 32 total dependencies`);
+		const seen = new Set(hard);
+		const soft =
+			softDependsOn &&
+			Object.freeze(
+				Array.from(softDependsOn, (edge) => {
+					if (
+						!edge ||
+						typeof edge !== "object" ||
+						Object.keys(edge).some((k) => !["id", "contract", "checkIds"].includes(k)) ||
+						!ids.has(edge.id) ||
+						edge.id === id ||
+						seen.has(edge.id) ||
+						!printable(edge.contract, 500)
+					)
+						throw new Error(`${id}: invalid soft dependency or contract`);
+					seen.add(edge.id);
+					const checkIds = refs(
+						edge.checkIds,
+						"required checks",
+						(c) => !!plan.checks?.some((check) => check.id === c && check.required),
+					);
+					if (!checkIds?.length || checkIds.length > 16) throw new Error(`${id}: expected 1–16 required checks`);
+					return Object.freeze({ id: edge.id, contract: edge.contract, checkIds });
+				}),
+			);
 		return Object.freeze({
 			id,
 			description: description.trim(),
 			...(owner !== undefined ? { owner } : {}),
-			...(dependsOn !== undefined ? { dependsOn: refs(dependsOn, "dependsOn", (d) => d !== id && ids.has(d)) } : {}),
+			...(hard ? { dependsOn: hard } : {}),
+			...(soft ? { softDependsOn: soft } : {}),
 			...(files !== undefined ? { files: refs(files, "files", () => true) } : {}),
 			...(criteria !== undefined
 				? { criteria: refs(criteria, "criteria", (c) => !!plan.criteria?.some((a) => a.id === c)) }
 				: {}),
 		});
 	});
-	const remaining = new Map(rows.map((t) => [t.id, t.dependsOn ?? []]));
+	for (const t of rows) validateTaskOwner(plan, t.id, t.owner);
+	const remaining = new Map(
+		rows.map((t) => [t.id, [...(t.dependsOn ?? []), ...(t.softDependsOn ?? []).map((e) => e.id)]]),
+	);
 	while (remaining.size) {
 		const ready = [...remaining].find(([, deps]) => deps.every((d) => !remaining.has(d)));
 		if (!ready) throw new Error("Cyclic task dependencies");
@@ -229,6 +280,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 		id: raw.id,
 		goal: raw.goal,
 		checks: raw.checks,
+		...(raw.scheduling !== undefined ? { scheduling: raw.scheduling } : {}),
 		...(raw.tasks !== undefined ? { tasks: taskDefinitions(raw.tasks, true) } : {}),
 		...(raw.criteria !== undefined ? { criteria: savedCriteria(raw.criteria) } : {}),
 		members: raw.members
@@ -270,6 +322,9 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 			throw new Error("Review requires exactly one reviewer, approved checks and criteria");
 		if (starting && !REVIEW_ENABLED) throw new Error("Independent review not enabled yet");
 	}
+	if (plan.scheduling !== undefined && typeof plan.scheduling !== "boolean")
+		throw new Error("scheduling must be boolean");
+	if (plan.scheduling && !plan.tasks) throw new Error("scheduling requires tasks");
 	if (plan.tasks !== undefined) {
 		plan.tasks = normalizeTasks(plan.tasks, plan);
 		if (starting && !TASKS_ENABLED) throw new Error("Task tracking not enabled yet");
@@ -399,6 +454,7 @@ export function buildPlan(
 		{
 			id,
 			...(checks.length ? { checks } : {}),
+			...(input.scheduling !== undefined ? { scheduling: input.scheduling } : {}),
 			...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
 			...(input.criteria !== undefined ? { criteria: normalizeCriteria(input.criteria, members, checks) } : {}),
 			goal: input.goal.trim(),

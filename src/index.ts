@@ -823,6 +823,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
 				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				scheduling: Type.Optional(Type.Boolean()),
 				tasks: Type.Optional(
 					Type.Array(
 						Type.Object(
@@ -837,6 +838,23 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 									}),
 								),
 								dependsOn: Type.Optional(Type.Array(Type.String({ maxLength: 14 }), { maxItems: 32 })),
+								softDependsOn: Type.Optional(
+									Type.Array(
+										Type.Object(
+											{
+												id: Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" }),
+												contract: Type.String({ minLength: 1, maxLength: 500 }),
+												checkIds: Type.Array(Type.String({ maxLength: 48 }), {
+													minItems: 1,
+													maxItems: 16,
+													uniqueItems: true,
+												}),
+											},
+											{ additionalProperties: false },
+										),
+										{ maxItems: 32 },
+									),
+								),
 								files: Type.Optional(Type.Array(Type.String({ maxLength: 256 }), { maxItems: 32 })),
 								criteria: Type.Optional(Type.Array(Type.String({ maxLength: 15 }), { maxItems: 32 })),
 							},

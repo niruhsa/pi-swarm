@@ -36,7 +36,60 @@ function registry() {
 	return { r, dir, read, list, unavailable };
 }
 
+const edge = { id: "T-1", contract: "parse('') returns []", checkIds: ["parse"] };
+const scheduled = {
+	...input,
+	scheduling: true,
+	checks: [{ id: "parse", required: true, result: "exit-code" as const, argv: ["node", "parse.cjs"] }],
+	tasks: [
+		{ ...task, owner: "dev" },
+		{ id: "T-2", description: "Test", softDependsOn: [edge], owner: "qa" },
+	],
+};
+const reviewed = {
+	...scheduled,
+	members: [...input.members, { id: "critic", role: "reviewer" as const, brief: "Review" }],
+	criteria: [
+		{ owner: "dev", mandatory: true, expected: "works", verification: { procedure: "parse", checkIds: ["parse"] } },
+	],
+};
 describe("approved task definitions", () => {
+	it("scheduled graph survives approval and saved-plan import", () => {
+		const saved = { ...scheduled, tasks: [scheduled.tasks[0], { ...scheduled.tasks[1], state: "done" }] };
+		const approved = buildPlan(savedPlanInput(saved), fixturePlan().model);
+		expect(approved.tasks?.[1]?.softDependsOn).toEqual([edge]);
+		expect(approved.tasks?.[1]).not.toHaveProperty("state");
+		expect(Object.isFrozen(approved.tasks?.[1]?.softDependsOn?.[0]?.checkIds)).toBe(true);
+		expect(() => preflight({ ...approved, scheduling: false }, false)).toThrow(/scheduling/);
+		expect(() => preflight({ ...approved, tasks: undefined })).toThrow();
+	});
+	it("rejects mixed cycles and malformed or unapproved soft links", () => {
+		const p = buildPlan(scheduled, fixturePlan().model);
+		const [a, b] = p.tasks as [TaskDefinition, TaskDefinition];
+		for (const tasks of [
+			[{ ...a, dependsOn: [b.id] }, b],
+			[{ ...a, softDependsOn: [{ ...edge, id: b.id }] }, b],
+			[{ ...a, owner: "qa" }, b],
+			[task, b],
+			[a, { ...b, dependsOn: [a.id] }],
+			[a, { ...b, softDependsOn: [edge, edge] }],
+			...[
+				{ id: b.id },
+				{ id: "T-3" },
+				{ contract: " " },
+				{ contract: "a".repeat(501) },
+				{ runtime: 1 },
+				{ checkIds: [] },
+				{ checkIds: ["other"] },
+				{ checkIds: ["parse", "parse"] },
+			].map((bad) => [a, { ...b, softDependsOn: [{ ...edge, ...bad }] }]),
+		])
+			expect(() => preflight({ ...p, tasks })).toThrow();
+		expect(() => preflight({ ...p, checks: p.checks!.map((c) => ({ ...c, required: false })) })).toThrow(/required/);
+		const review = buildPlan(reviewed, fixturePlan().model);
+		for (const owner of ["qa", "critic"])
+			expect(() => preflight({ ...review, tasks: [{ ...a, owner }, dependent] })).toThrow();
+	});
 	it("validates canonical roster, bounded labels, linked criteria and the whole DAG", () => {
 		for (const rows of [
 			null,

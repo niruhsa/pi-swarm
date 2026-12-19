@@ -800,6 +800,7 @@ export class SwarmController implements SwarmSource {
 		if (this.startup || this.closing) throw new Error("Swarm already started or stopped");
 		const plan = this.plan;
 		const approved = preflight(plan);
+		if (approved.scheduling) throw new Error("Scheduling dispatch not enabled yet");
 		if (approved.checks?.length)
 			Object.defineProperty(plan, "checks", { value: approved.checks, writable: false, configurable: false });
 		if (approved.criteria) {

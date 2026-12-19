@@ -71,9 +71,15 @@ export function taskLines(plan: SwarmPlan, width: number): string[] {
 	if (!plan.tasks?.length) return [];
 	return [
 		"Tasks · initial assignments reserve first claim; tracking does not gate finish",
+		...(plan.scheduling ? ["Scheduled handoffs · automatic wakes and required reruns"] : []),
 		...plan.tasks.flatMap((t) => [
 			`${t.id} · ${t.owner ? `@${t.owner}` : "unassigned"} · ${t.description}`,
-			...(t.dependsOn?.length ? [`Depends on: ${t.dependsOn.join(", ")}`] : []),
+			...(t.dependsOn?.length ? [`${plan.scheduling ? "Hard" : "Depends on"}: ${t.dependsOn.join(", ")}`] : []),
+			...(t.softDependsOn ?? []).flatMap((e) => [
+				`Soft · ${e.id} mock`,
+				e.contract,
+				`Required rerun · ${e.checkIds.join(", ")}`,
+			]),
 			...(t.files?.length ? [`Files: ${literal(t.files)}`] : []),
 			...(t.criteria?.length ? [`Criteria: ${t.criteria.join(", ")}`] : []),
 		]),

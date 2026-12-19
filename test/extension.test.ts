@@ -410,6 +410,42 @@ describe("extension wiring", () => {
 		await expect(f.tool("list_tasks", {})).rejects.toThrow(/No swarm/);
 	});
 
+	it("shows scheduled handoffs on live and saved approval and honors Cancel", async () => {
+		for (const saved of [true, false]) {
+			const f = fakePi();
+			const args = f.planArgs();
+			const input = {
+				...args,
+				scheduling: true,
+				checks: [{ id: "parse", required: true, result: "exit-code", argv: ["node", "test"] }],
+				tasks: [
+					{ id: "T-1", description: "Code", owner: args.members.find((m) => m.role === "worker")!.id },
+					{
+						id: "T-2",
+						description: "Test",
+						softDependsOn: [{ id: "T-1", contract: "empty array", checkIds: ["parse"] }],
+					},
+				],
+			};
+			let shown = false;
+			f.answer((choices) => {
+				const card = saved ? f.messages.at(-1)?.content : f.card();
+				expect(card).toContain("empty array");
+				shown = choices.includes("Inspect tasks");
+				return "Cancel";
+			});
+			const cmd = f.commands.get("swarm")!;
+			if (saved) {
+				writeFileSync(join(f.ctx.cwd, "scheduled.json"), JSON.stringify(input));
+				await cmd.handler("plan scheduled.json", f.ctx);
+			} else {
+				await cmd.handler(input.goal, f.ctx);
+				await f.tool("swarm_plan", input);
+			}
+			expect(shown).toBe(true);
+			expect(f.seen.opts).toBeUndefined();
+		}
+	});
 	it("shows task definitions before Start via both approval paths; Cancel never constructs a swarm", async () => {
 		for (const saved of [true, false]) {
 			const f = fakePi();

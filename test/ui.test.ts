@@ -6,7 +6,7 @@ import type { HostedModel } from "../src/types.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
-import { planLines, SNAPSHOT_NOTICE, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
+import { planLines, SNAPSHOT_NOTICE, startChoices, taskLines, toggleWorkspaces } from "../src/ui/plan.ts";
 import { statusText, trayLines } from "../src/ui/tray.ts";
 import { TriageView } from "../src/ui/triage.ts";
 
@@ -372,4 +372,24 @@ describe("fixtures", () => {
 			for (const m of snap.members) expect(ids.has(m.id)).toBe(true);
 		}
 	});
+});
+
+it("wraps scheduled handoffs and reruns for inspection", () => {
+	const lines = taskLines(
+		{
+			...fixturePlan(),
+			scheduling: true,
+			tasks: [
+				{
+					id: "T-3",
+					description: "Tests",
+					dependsOn: ["T-2"],
+					softDependsOn: [{ id: "T-1", contract: "parse empty input", checkIds: ["parse-test"] }],
+				},
+			],
+		},
+		32,
+	);
+	expect(lines.every((line) => visibleWidth(line) <= 32)).toBe(true);
+	for (const label of ["Hard", "Soft", "parse empty input", "parse-test"]) expect(lines.join(" ")).toContain(label);
 });
