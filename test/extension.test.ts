@@ -394,6 +394,31 @@ describe("extension wiring", () => {
 		},
 	);
 
+	it("shows task definitions before Start via both approval paths; Cancel never constructs a swarm", async () => {
+		for (const saved of [true, false]) {
+			const f = fakePi();
+			const input = {
+				...f.planArgs(),
+				tasks: [{ id: "T-1", description: "Write decoder", ...(saved ? { state: "done", version: 52 } : {}) }],
+			};
+			let shown = false;
+			f.answer((choices) => {
+				const card = saved ? f.messages.at(-1)?.content : f.card();
+				expect(card).toContain("T-1 · unassigned · Write decoder");
+				expect(f.seen.opts).toBeUndefined();
+				shown = choices.includes("Inspect tasks");
+				return "Cancel";
+			});
+			if (saved) {
+				writeFileSync(join(f.ctx.cwd, "tasks.json"), JSON.stringify(input));
+				await f.commands.get("swarm")!.handler("plan tasks.json", f.ctx);
+			} else await f.tool("swarm_plan", input);
+			expect(shown).toBe(true);
+			expect(f.seen.opts).toBeUndefined();
+			expect(f.active()).not.toContain("claim_task");
+		}
+	});
+
 	it("normalizes immutable definitions, not saved authority, and rejects malformed or unsupported plans", async () => {
 		const f = fakePi();
 		const check = { id: "sum-tests", argv: ["node", "--test"], required: true, result: "node-test-tap" as const };

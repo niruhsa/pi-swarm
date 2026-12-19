@@ -46,7 +46,7 @@ import { acceptanceLines, manageCriteria } from "./ui/acceptance.ts";
 import { BoardView } from "./ui/board.ts";
 import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
-import { checkLines, criterionLines, planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
+import { checkLines, criterionLines, planLines, startChoices, taskLines, toggleWorkspaces } from "./ui/plan.ts";
 import { statusText, trayLines } from "./ui/tray.ts";
 import { TriageView } from "./ui/triage.ts";
 
@@ -587,7 +587,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			let plan = initial;
 			for (;;) {
 				if (stale()) return;
-				plan = preflight(plan);
+				plan = preflight(plan, false);
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
 				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
@@ -612,8 +612,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					continue;
 				}
-				if (choice === "Inspect approved commands") {
-					const rows = [...criterionLines(plan, 32), ...checkLines(plan, 32)];
+				if (choice === "Inspect approved commands" || choice === "Inspect tasks") {
+					const rows =
+						choice === "Inspect tasks" ? taskLines(plan, 32) : [...criterionLines(plan, 32), ...checkLines(plan, 32)];
 					let at = 0;
 					while (!stale()) {
 						const action = await ctx.ui.select(rows.slice(at, at + 6).join("\n"), [
@@ -798,6 +799,28 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			parameters: Type.Object({
 				id: Type.String({ description: "Short kebab-case name, e.g. gguf-peek" }),
 				goal: Type.String({ description: "The goal, in one or two sentences" }),
+				tasks: Type.Optional(
+					Type.Array(
+						Type.Object(
+							{
+								id: Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" }),
+								description: Type.String({ minLength: 1, maxLength: 500 }),
+								owner: Type.Optional(
+									Type.String({
+										minLength: 1,
+										maxLength: 32,
+										description: "Canonical roster ID; reserves first claim",
+									}),
+								),
+								dependsOn: Type.Optional(Type.Array(Type.String({ maxLength: 14 }), { maxItems: 32 })),
+								files: Type.Optional(Type.Array(Type.String({ maxLength: 256 }), { maxItems: 32 })),
+								criteria: Type.Optional(Type.Array(Type.String({ maxLength: 15 }), { maxItems: 32 })),
+							},
+							{ additionalProperties: false },
+						),
+						{ minItems: 1, maxItems: 64 },
+					),
+				),
 				criteria: Type.Optional(
 					Type.Array(
 						Type.Object(

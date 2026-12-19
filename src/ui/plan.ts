@@ -67,6 +67,19 @@ export function criterionLines(plan: SwarmPlan, width: number): string[] {
 	);
 }
 
+export function taskLines(plan: SwarmPlan, width: number): string[] {
+	if (!plan.tasks?.length) return [];
+	return [
+		"Tasks · initial assignments reserve first claim; tracking does not gate finish",
+		...plan.tasks.flatMap((t) => [
+			`${t.id} · ${t.owner ? `@${t.owner}` : "unassigned"} · ${t.description}`,
+			...(t.dependsOn?.length ? [`Depends on: ${t.dependsOn.join(", ")}`] : []),
+			...(t.files?.length ? [`Files: ${literal(t.files)}`] : []),
+			...(t.criteria?.length ? [`Criteria: ${t.criteria.join(", ")}`] : []),
+		]),
+	].flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width)));
+}
+
 export function checkLines(plan: SwarmPlan, width: number): string[] {
 	if (!plan.checks?.length) return [];
 	const rows = [
@@ -164,7 +177,13 @@ export function planLines(
 				Math.max(1, width),
 			)
 		: [];
-	return [...lines.map((l) => clip(l, width)), ...review, ...criterionLines(plan, width), ...checkLines(plan, width)];
+	return [
+		...lines.map((l) => clip(l, width)),
+		...review,
+		...taskLines(plan, width),
+		...criterionLines(plan, width),
+		...checkLines(plan, width),
+	];
 }
 
 export function startChoices(plan: SwarmPlan): string[] {
@@ -175,6 +194,7 @@ export function startChoices(plan: SwarmPlan): string[] {
 		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
 		...(plan.criteria ? ["Edit a criterion"] : []),
+		...(plan.tasks?.length ? ["Inspect tasks"] : []),
 		...(plan.checks?.length ? ["Inspect approved commands"] : []),
 		// Without git there are no worktrees to switch from; without a commit, no checkout to share.
 		...(plan.noGit || plan.snapshot || plan.checks?.length

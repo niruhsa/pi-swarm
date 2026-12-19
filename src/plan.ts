@@ -7,6 +7,7 @@ import {
 	type PlanMember,
 	type SpawnedRole,
 	type SwarmPlan,
+	type TaskDefinition,
 } from "./types.ts";
 
 /** The parts of Pi's model object the swarm needs. */
@@ -24,6 +25,7 @@ export type CheckInput = Omit<CheckDefinition, "cwd" | "timeoutMs"> &
 export type CriterionInput = Omit<AcceptanceCriterion, "id"> & { id?: string };
 
 export interface PlanInput {
+	tasks?: readonly TaskDefinition[];
 	criteria?: readonly CriterionInput[];
 	checks?: readonly CheckInput[];
 	id: string;
@@ -137,8 +139,72 @@ export function normalizeCriteria(
 	);
 }
 
+export const taskId = /^T-[1-9][0-9]{0,11}$/;
+
+/** Labels only, never filesystem capabilities. Use the same portable form for output references. */
+export function taskPath(value: unknown): string {
+	if (!printable(value, 256) || /^[\\/]|:/.test(value)) throw new Error("Expected a relative task path");
+	const parts = value
+		.replaceAll("\\", "/")
+		.split("/")
+		.filter((p) => p && p !== ".");
+	if (!parts.length || parts.includes("..")) throw new Error("Invalid task path or traversal");
+	return parts.join("/");
+}
+
+function taskDefinitions(raw: unknown, saved = false): TaskDefinition[] {
+	if (!Array.isArray(raw) || !raw.length || raw.length > 64) throw new Error("tasks must contain 1–64 definitions");
+	return Array.from(raw, (t: TaskDefinition, i) => {
+		if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error(`Invalid tasks[${i}]`);
+		const { id, description, owner, dependsOn, files, criteria } = t;
+		if (
+			!saved &&
+			Object.keys(t).some((k) => !["id", "description", "owner", "dependsOn", "files", "criteria"].includes(k))
+		)
+			throw new Error(`Unknown field in tasks[${i}]`);
+		return { id, description, owner, dependsOn, files, criteria };
+	});
+}
+
+function normalizeTasks(raw: unknown, plan: SwarmPlan) {
+	const tasks = taskDefinitions(raw);
+	const ids = new Set(tasks.map((t) => t.id));
+	if (ids.size !== tasks.length) throw new Error("Duplicate task ID");
+	const rows = tasks.map(({ id, description, owner, dependsOn, files, criteria }) => {
+		if (typeof id !== "string" || !taskId.test(id)) throw new Error("Expected task ID T-1, T-2, …");
+		if (!printable(description, 500)) throw new Error(`${id}: expected 1–500 printable characters`);
+		if (owner !== undefined && !plan.members.some((m) => m.id === owner && m.role !== "monitor"))
+			throw new Error(`${id}: ineligible owner`);
+		const refs = (list: unknown, field: string, valid: (value: string) => boolean) => {
+			if (list === undefined) return undefined;
+			if (!Array.isArray(list) || list.length > 32) throw new Error(`${id}: invalid ${field} array`);
+			const values = Array.from(list, (item) => (field === "files" ? taskPath(item) : item));
+			if (new Set(values).size !== values.length || !values.every((v) => typeof v === "string" && valid(v)))
+				throw new Error(`${id}: invalid or duplicate ${field} reference`);
+			return Object.freeze(values as string[]);
+		};
+		return Object.freeze({
+			id,
+			description: description.trim(),
+			...(owner !== undefined ? { owner } : {}),
+			...(dependsOn !== undefined ? { dependsOn: refs(dependsOn, "dependsOn", (d) => d !== id && ids.has(d)) } : {}),
+			...(files !== undefined ? { files: refs(files, "files", () => true) } : {}),
+			...(criteria !== undefined
+				? { criteria: refs(criteria, "criteria", (c) => !!plan.criteria?.some((a) => a.id === c)) }
+				: {}),
+		});
+	});
+	const remaining = new Map(rows.map((t) => [t.id, t.dependsOn ?? []]));
+	while (remaining.size) {
+		const ready = [...remaining].find(([, deps]) => deps.every((d) => !remaining.has(d)));
+		if (!ready) throw new Error("Cyclic task dependencies");
+		remaining.delete(ready[0]);
+	}
+	return Object.freeze(rows);
+}
+
 function rejectInactive(input: object) {
-	for (const key of ["reviewer", "review", "tasks"]) {
+	for (const key of ["reviewer", "review"]) {
 		if (Object.hasOwn(input, key)) throw new Error(`${key} is not supported yet`);
 	}
 }
@@ -163,6 +229,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 		id: raw.id,
 		goal: raw.goal,
 		checks: raw.checks,
+		...(raw.tasks !== undefined ? { tasks: taskDefinitions(raw.tasks, true) } : {}),
 		...(raw.criteria !== undefined ? { criteria: savedCriteria(raw.criteria) } : {}),
 		members: raw.members
 			.filter((m) => !["coordinator", "monitor"].includes(m.role))
@@ -184,6 +251,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 export const EVIDENCE_ENABLED = true;
 export const CRITERIA_ENABLED = true;
 export const REVIEW_ENABLED = true;
+export const TASKS_ENABLED = false;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
@@ -202,13 +270,20 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 			throw new Error("Review requires exactly one reviewer, approved checks and criteria");
 		if (starting && !REVIEW_ENABLED) throw new Error("Independent review not enabled yet");
 	}
-	if (!checks.length) return plan;
-	if (starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
-	if (starting && !["linux", "darwin"].includes(process.platform))
+	if (plan.tasks !== undefined) {
+		plan.tasks = normalizeTasks(plan.tasks, plan);
+		if (starting && !TASKS_ENABLED) throw new Error("Task tracking not enabled yet");
+	}
+	if (!plan.tasks && !checks.length) return plan;
+	if (checks.length && starting && !EVIDENCE_ENABLED) throw new Error("Evidence checks not enabled yet");
+	if (checks.length && starting && !["linux", "darwin"].includes(process.platform))
 		throw new Error("Evidence checks require POSIX process groups on Linux or macOS");
-	if (!plan.criteria && !checks.some((c) => c.required))
+	if (checks.length && !plan.criteria && !checks.some((c) => c.required))
 		throw new Error("Evidence needs at least one run-wide required check");
-	if (!plan.members.some((m) => m.role === "worker") || plan.members.filter((m) => m.role === "verifier").length !== 1)
+	if (
+		checks.length &&
+		(!plan.members.some((m) => m.role === "worker") || plan.members.filter((m) => m.role === "verifier").length !== 1)
+	)
 		throw new Error("Checks require workers and exactly one verifier");
 	if (
 		new Set(plan.members.map((m) => m.id)).size !== plan.members.length ||
@@ -220,6 +295,7 @@ export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
 		)
 	)
 		throw new Error("Invalid or duplicate member id");
+	if (!checks.length) return plan;
 	for (const m of plan.members) {
 		const kind =
 			m.role === "coordinator"
@@ -323,6 +399,7 @@ export function buildPlan(
 		{
 			id,
 			...(checks.length ? { checks } : {}),
+			...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
 			...(input.criteria !== undefined ? { criteria: normalizeCriteria(input.criteria, members, checks) } : {}),
 			goal: input.goal.trim(),
 			model,

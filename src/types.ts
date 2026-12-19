@@ -184,7 +184,17 @@ export interface AcceptanceCriterion {
 	readonly verification: { readonly procedure: string; readonly checkIds: readonly string[] };
 }
 
+export interface TaskDefinition {
+	readonly id: string;
+	readonly description: string;
+	readonly owner?: MemberId;
+	readonly dependsOn?: readonly string[];
+	readonly files?: readonly string[];
+	readonly criteria?: readonly string[];
+}
+
 export interface SwarmPlan {
+	tasks?: readonly TaskDefinition[];
 	criteria?: readonly AcceptanceCriterion[];
 	checks?: readonly Readonly<CheckDefinition>[];
 	id: string;
