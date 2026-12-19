@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { FileReports, fileWarnings } from "../src/controller/ownership.ts";
 import { TaskRegistry } from "../src/controller/tasks.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan } from "../src/plan.ts";
@@ -194,4 +195,39 @@ it("cancels on request and handoff", () => {
 	r.changeAccess("dev", { ...reserve, expectedVersion: 4 });
 	r.mutate("dev", { op: "handoff_task", id: "T-1", expectedVersion: 5, to: "cli", note: "ready" });
 	expect(r.holdings().some((h) => h.path === "extra")).toBe(false);
+});
+
+it("warns only on incompatible edits and bounds repeated reports", () => {
+	const { r, claim } = ownershipRegistry();
+	claim("dev");
+	claim("cli");
+	const current = r.holdings();
+	expect(fileWarnings("cli", ["package.json", "unrelated", "SRC/p.ts"], current)).toEqual([]);
+	expect(fileWarnings("cli", [path, path], current)).toEqual([expect.stringContaining("T-1")]);
+	expect(fileWarnings("cli", ["docs"], current).join()).toContain("read-only");
+	expect(fileWarnings("other", ["package.json"], current).join()).toContain("shared");
+	expect(
+		fileWarnings(
+			"cli",
+			[path],
+			current.map((h) => ({ ...h, owner: "cli" })),
+		),
+	).toEqual([]);
+	const names = Array.from({ length: 25 }, (_, i) => String(i));
+	const warnings = fileWarnings("dev", names, [], new Map(names.map((name) => [name, ["cli"]])));
+	expect(warnings).toHaveLength(20);
+	expect(warnings.at(-1)).toContain("omitted");
+});
+it("bounds the report index and suppresses only negotiated overlaps", () => {
+	const index = new FileReports();
+	const names = Array.from({ length: 4097 }, (_, i) => String(i));
+	index.record("T-1", "dev", names, []);
+	expect(index.incomplete).toBe(true);
+	expect(index.preview("cli", ["0", "4096"], [])).toHaveLength(1);
+	index.agree("0", "dev", "cli");
+	expect(index.preview("cli", ["0"], [])).toEqual([]);
+	expect(index.preview("other", ["0"], [])).toHaveLength(1);
+	index.record("T-1", "dev", ["new"], []);
+	expect(index.incomplete).toBe(false);
+	expect(index.preview("other", ["0"], [])).toEqual([]);
 });

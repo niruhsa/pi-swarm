@@ -7,7 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
-import { hasFileAccess, preflight } from "../plan.ts";
+import { hasFileAccess, preflight, taskPath } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
@@ -30,7 +30,7 @@ import {
 	ZERO_USAGE,
 } from "../types.ts";
 import { Acceptance, type AcceptanceSnapshot, type Amendment, type ScopeChange } from "./acceptance.ts";
-import { type Candidate, CandidateProvider } from "./candidate.ts";
+import { type Candidate, CandidateProvider, type ManifestEntry } from "./candidate.ts";
 import {
 	type Assessment,
 	assess,
@@ -44,6 +44,7 @@ import {
 	type VerificationSummary,
 } from "./completion.ts";
 import { bounded, Scope } from "./executor.ts";
+import { folderChanges, gitChanges, reportedChanges } from "./file-diff.ts";
 import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
 	addScratchWorktree,
@@ -63,6 +64,7 @@ import {
 } from "./git.ts";
 import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
+import { FileReports } from "./ownership.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 import { taskContributions } from "./task-delivery.ts";
@@ -504,6 +506,10 @@ export class SwarmController implements SwarmSource {
 	private verification?: Verification;
 	private acceptance?: Acceptance;
 	private tasks?: TaskRegistry;
+	private previewProvider?: CandidateProvider;
+	private reports = new FileReports();
+	private baselines = new Map<string, ManifestEntry[]>();
+	private previewing = new Set<string>();
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -881,6 +887,8 @@ export class SwarmController implements SwarmSource {
 				this.runDir,
 			);
 		}
+		if (hasFileAccess(plan) && this.provider && this.noGit)
+			this.previewProvider = new CandidateProvider(this.provider.source, this.runDir);
 		if (plan.checks?.length && this.provider) {
 			const warn = (s: string) => this.opts.onNotice?.(s);
 			this.verification = new Verification(this.runDir, this.runId, this.provider, plan.checks, warn);
@@ -1428,12 +1436,83 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
+	private previewCoverage(unavailable?: string) {
+		const reason = [
+			unavailable,
+			this.reports.incomplete ? "Incomplete reported overlap coverage (4,096 paths per worker)" : undefined,
+		]
+			.filter(Boolean)
+			.join(" · ");
+		return reason ? { unavailable: reason.slice(0, 500) } : {};
+	}
+
+	private folderPreview(actor: string, candidate: Candidate) {
+		const paths = folderChanges(actor, this.baselines.get(actor) ?? [], candidate.files);
+		return {
+			warnings: this.reports.preview(actor, paths, this.tasks!.holdings()),
+			...this.previewCoverage(candidate.gaps.map((g) => g.reason).join(", ")),
+		};
+	}
+
+	private async checkFiles(actor: string, guard: () => void) {
+		const m = this.members.get(actor);
+		if (!hasFileAccess(this.plan) || m?.plan.role !== "worker")
+			throw new Error("File preview requires an opted-in worker");
+		const unavailable = (reason: string) => ({ warnings: [], unavailable: reason });
+		if (this.previewing.has(actor)) return unavailable("Preview already running");
+		this.previewing.add(actor);
+		try {
+			if (this.previewProvider) {
+				const candidate = await this.previewProvider.observe();
+				guard();
+				return this.folderPreview(actor, candidate);
+			}
+			if (!this.provider || !m.worktree) return unavailable("Shared or mixed checkout: unversioned tracking only");
+			if (!this.gitBin || !existsSync(join(this.gitBin, "git")) || !findGit(this.opts.env?.PATH ?? process.env.PATH))
+				return unavailable("Git wrapper unavailable");
+			const { base, head, paths } = await gitChanges(m.worktree.path, this.branch);
+			guard();
+			return {
+				base,
+				head,
+				warnings: this.reports.preview(actor, paths, this.tasks!.holdings()),
+				...this.previewCoverage(),
+			};
+		} catch {
+			guard();
+			return unavailable("Cannot observe a stable delivery. Check paths, rebase if needed and retry.");
+		} finally {
+			this.previewing.delete(actor);
+		}
+	}
+
+	private async previewOutputs() {
+		if (!this.previewProvider) return;
+		try {
+			const candidate = await this.previewProvider.observe();
+			for (const actor of this.previewProvider.source.workers) {
+				const { warnings, unavailable } = this.folderPreview(actor, candidate);
+				if (unavailable || warnings.length)
+					this.notice(`File preview @${actor} · ${[unavailable, ...warnings].filter(Boolean).join(" · ")}`);
+			}
+		} catch {
+			this.notice("File preview unavailable before export");
+		}
+	}
+
 	private async observeTasks(
 		actor: string,
 		guard: () => void,
 		submit: boolean,
 		refs?: string[],
-	): Promise<Delivery & { contributions?: Contribution[] }> {
+	): Promise<
+		Delivery & {
+			contributions?: Contribution[];
+			previewFiles?: ManifestEntry[];
+			previewPaths?: string[];
+			previewError?: string;
+		}
+	> {
 		const provider = this.provider;
 		if (!provider) {
 			if (refs?.length) throw new Error("No delivery for contribution references; use an unversioned note");
@@ -1450,6 +1529,23 @@ export class SwarmController implements SwarmSource {
 		guard();
 		let contributions: Contribution[] | undefined;
 		if (refs?.length) contributions = await taskContributions(provider, candidate, actor, refs, this.runDir, guard);
+		let previewFiles: ManifestEntry[] | undefined;
+		let previewPaths: string[] | undefined;
+		let previewError: string | undefined;
+		if (submit && hasFileAccess(this.plan) && this.members.get(actor)?.plan.role === "worker") {
+			try {
+				if (candidate.revision.kind === "folder") {
+					previewPaths = folderChanges(actor, this.baselines.get(actor) ?? [], candidate.files);
+					previewFiles = candidate.files.filter((f) => f.owner === actor);
+				} else {
+					const commits = contributions?.filter((c) => c.status === "delivered").map((c) => c.value);
+					if (commits?.length) previewPaths = await reportedChanges(this.root, commits);
+					else previewError = "No landed contributions cited for file preview";
+				}
+			} catch {
+				previewError = "File preview unavailable for this submission";
+			}
+		}
 		if (submit) {
 			guard();
 			const latest = await provider.observe();
@@ -1461,6 +1557,9 @@ export class SwarmController implements SwarmSource {
 			revision: candidate.revision,
 			unavailable: candidate.gaps.map((g) => g.reason).join("; ") || undefined,
 			contributions,
+			previewFiles,
+			previewPaths,
+			previewError,
 		};
 	}
 
@@ -1480,11 +1579,14 @@ export class SwarmController implements SwarmSource {
 		const tasks = this.tasks;
 		if (!tasks) throw new Error("Task tracking not enabled");
 		guard();
+		if (req.op === "check_files") return { data: await this.checkFiles(actor, guard) };
 		if (req.op === "reserve_file" || req.op === "grant_file") {
 			if (!hasFileAccess(this.plan) || (actor !== "coordinator" && this.members.get(actor)?.plan.role !== "worker"))
 				throw new Error("File operations require an opted-in worker or coordinator");
 			tasks.sync(this.taskFacts());
 			const result = tasks.changeAccess(actor, req);
+			if (req.op === "grant_file")
+				this.reports.agree(taskPath(req.path), result.rows[0]!.owner!, result.rows[1]!.owner!);
 			const to = [...new Set(result.rows.flatMap((r) => (r.owner && r.owner !== actor ? [r.owner] : [])))];
 			const subject = result.rows.map((r) => `${r.id} v${r.version}`).join(", ");
 			const warning = this.notice(`${subject} by @${actor} · ${result.rows[0]!.history.at(-1)!.note}`, to, subject);
@@ -1530,7 +1632,14 @@ export class SwarmController implements SwarmSource {
 		// No yields from the final live check through version check, durable commit and notification.
 		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
 		tasks.sync(facts);
+		const paths = delivery?.previewPaths;
+		const before = paths ? tasks.holdings() : [];
+		const warnings = paths ? this.reports.preview(actor, paths, before) : undefined;
 		const row = tasks.mutate(actor, req, facts, delivery?.contributions);
+		if (paths && delivery) {
+			if (delivery.previewFiles) this.baselines.set(actor, delivery.previewFiles);
+			if (!delivery.unavailable) this.reports.record(req.id, actor, paths, before);
+		}
 		const current = row.access ? tasks.holdings().filter((h) => row.access!.some((a) => a.path === h.path)) : undefined;
 		const conflicts = current
 			?.filter((h) => h.taskId === row.id && h.status === "conflict")
@@ -1546,7 +1655,12 @@ export class SwarmController implements SwarmSource {
 				row,
 				...(current ? { holdings: current } : {}),
 				warning,
-				...(delivery?.unavailable ? { unavailable: delivery.unavailable } : {}),
+				...(warnings ? { warnings } : {}),
+				...(delivery?.unavailable
+					? { unavailable: delivery.unavailable }
+					: warnings || delivery?.previewError
+						? this.previewCoverage(delivery?.previewError)
+						: {}),
 			},
 		};
 	}
@@ -1681,7 +1795,7 @@ export class SwarmController implements SwarmSource {
 		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
-			if (req.op === "list_tasks") return this.operation(m, req, guard);
+			if (req.op === "list_tasks" || req.op === "check_files") return this.operation(m, req, guard);
 			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
 		if (req.op === "post") {
@@ -3064,6 +3178,7 @@ export class SwarmController implements SwarmSource {
 		// A failed copy must not keep the run from ending: it is reported instead.
 		if (this.noGit) {
 			try {
+				if (this.previewProvider) await this.previewOutputs();
 				this.output = this.collectOutputs();
 			} catch (err) {
 				const dir = join(this.opts.cwd, "swarm-output", this.runId);

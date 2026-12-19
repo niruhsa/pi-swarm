@@ -20,6 +20,7 @@ const states = [
 ] as const;
 export type TaskState = (typeof states)[number];
 export const taskParameters = {
+	check_files: Type.Object({}, strict),
 	list_tasks: Type.Object(
 		{
 			id: Type.Optional(id),
@@ -69,8 +70,10 @@ export const taskParameters = {
 };
 export type TaskTool = keyof typeof taskParameters;
 export const taskTools = Object.keys(taskParameters) as TaskTool[];
-export function enabledTaskTools(fileAccess: boolean) {
-	return taskTools.filter((op) => fileAccess || (op !== "reserve_file" && op !== "grant_file"));
+export function enabledTaskTools(fileAccess: boolean, worker = false) {
+	return taskTools.filter((op) =>
+		op === "check_files" ? worker && fileAccess : fileAccess || (op !== "reserve_file" && op !== "grant_file"),
+	);
 }
 export type TaskOperation = { [K in TaskTool]: { op: K } & Type.Static<(typeof taskParameters)[K]> }[TaskTool];
 export const taskOperation = Type.Unsafe<TaskOperation>(
@@ -83,6 +86,8 @@ export function isTaskOperation(req: unknown): req is TaskOperation {
 export const taskGuide =
 	"Use list_tasks (owner: mine) for current assignments and versions. Claim before starting; use update_task to start, block or resume. complete_task submits for review, not proof or run completion. Mention downstream owners yourself; dependencies never wake them. Do not poll.";
 const descriptions: Record<TaskTool, string> = {
+	check_files:
+		"Preview advisory overlap in committed changes after rebase and commit, before pushing, or in changes to your worker folder since submission.",
 	reserve_file:
 		"Reserve a free relative path exclusively on your active task for 1–30 minutes. Zero cancels it. Coordinator can cancel for an unavailable worker.",
 	grant_file:
@@ -111,7 +116,7 @@ export function registerTaskTools(
 	execute: (req: TaskOperation) => Promise<TaskReply>,
 	fileAccess = coordinator,
 ) {
-	for (const op of enabledTaskTools(fileAccess))
+	for (const op of enabledTaskTools(fileAccess, !coordinator))
 		pi.registerTool({
 			name: op,
 			label: op.replaceAll("_", " "),
