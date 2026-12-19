@@ -25,6 +25,12 @@ The planner proposes one observable outcome per requirement or regression. Compa
 
 Only you can change scope or waive a specific requirement with a reason. An approved edit resets that row alone; changing delivered code invalidates all evidence but keeps user waivers and historical handoffs. Waivers never count as passes or excuse required checks. See [criteria and revisions](docs/swarm-md.md#structured-acceptance-criteria). Checked plans without criteria still use one standalone verifier judgment.
 
+## Scheduled handoffs
+
+By default, teammates mention the next owner. For automatic wakes, approve `scheduling: true` with [a task graph](docs/scheduled-smoke-plan.json). A hard edge waits for a usable submission. A soft edge allows work against a written interface while the producer finishes. The verifier checks the integrated delivery and renews its judgment after a producer revises the handoff.
+
+The queue favors work that clears the last blocker for the most direct dependents. An entry passed over twice gets priority. Turns and reruns still consume time and budget. Review [the handoff and recovery rules](docs/swarm-md.md#scheduled-handoffs) before approving checks.
+
 ## Independent review
 
 Request a `reviewer` in the roster only when the additional session is worth its cost. The [approval and tool contract](docs/swarm-md.md#independent-review) requires checks and structured criteria. The verifier investigates actual behavior; the reviewer asks whether the change is right. Neither can supply the other's decision.

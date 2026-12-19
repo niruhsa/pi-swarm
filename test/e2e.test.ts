@@ -428,6 +428,233 @@ it.skipIf(process.platform === "win32").each(["saved standalone", "generated cri
 	60000,
 );
 
+it.skipIf(process.platform === "win32")(
+	"scheduled parser reruns integration",
+	async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-scheduled-"));
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+		git("init", "-q", "-b", "main");
+		git("config", "user.name", "test");
+		git("config", "user.email", "t@example.com");
+		git("commit", "-q", "--allow-empty", "-m", "baseline");
+		const initial = git("rev-parse", "HEAD");
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+		const edge = { id: "T-2", contract: "empty input gives []", checkIds: ["parse"] };
+		const plan = {
+			id: "scheduled-parser",
+			goal: "Split CSV fields with an empty-input special case",
+			scheduling: true,
+			tasks: [
+				{ id: "T-1", owner: "examples", description: "exercise parser", softDependsOn: [edge] },
+				{ id: "T-2", owner: "impl", description: "implement parser", criteria: ["AC-1"] },
+				{ id: "T-3", owner: "verifier", description: "check integration", dependsOn: ["T-1", "T-2"] },
+			],
+			members: [
+				{ id: "examples", role: "worker", brief: "Land test.cjs" },
+				{ id: "impl", role: "worker", brief: "Land parse.cjs" },
+				{ id: "verifier", role: "verifier", brief: "Verify parser" },
+			],
+			checks: [{ id: "parse", required: true, result: "exit-code", argv: ["node", "test.cjs"] }],
+			criteria: [
+				{
+					owner: "impl",
+					expected: "Empty input gives []",
+					mandatory: true,
+					verification: { procedure: "Test empty and comma inputs", checkIds: ["parse"] },
+				},
+			],
+		};
+		writeFileSync(join(cwd, "scheduled.json"), JSON.stringify(plan));
+		let refusal = "",
+			commit = "",
+			reopened = false;
+		const stub = new StubModel((r) => {
+			const { member, step, lastUser } = r;
+			const last = String(r.messages.at(-1)?.content ?? "");
+			const current = () => JSON.parse(last).rows[0].version;
+			const finish = { tool: "swarm_finish", args: { summary: "Parser verified" } };
+			if (member === "coordinator") {
+				if (lastUser.includes("reported verified")) {
+					if (!step) return reopened ? finish : { tool: "list_tasks", args: { id: "T-2" } };
+					if (step === 1 && !reopened) {
+						reopened = true;
+						return {
+							tool: "update_task",
+							args: {
+								id: "T-2",
+								expectedVersion: current(),
+								action: "reopen",
+								note: "Clarify that empty means zero fields",
+							},
+						};
+					}
+				}
+				if (lastUser.includes("check freshness now")) {
+					if (!step) return finish;
+					if (step === 1) refusal = last;
+				}
+				return { text: "Waiting for current evidence." };
+			}
+			if (member === "verifier") {
+				if (!step) return { tool: "run_verification_check", args: { checkId: "parse" } };
+				if (step === 1) {
+					const receipt = JSON.parse(last);
+					return {
+						tool: "report_acceptance",
+						args: {
+							criterionId: "AC-1",
+							expectedCriterionRevision: 1,
+							kind: "verified",
+							revision: receipt.revision.token,
+							attemptIds: [receipt.attemptId],
+							note: "Both parser cases passed",
+						},
+					};
+				}
+				return { tool: "swarm_wait" };
+			}
+			const id = member === "impl" ? "T-2" : "T-1";
+			const list = { tool: "list_tasks", args: { id } };
+			if (!step) return list;
+			if (r.turn) {
+				if (step === 1) return { tool: "update_task", args: { id, action: "resume", expectedVersion: current() } };
+				// Queue a coordinator check ahead of the verifier while this worker holds the only slot.
+				if (step === 2) return { tool: "post_message", args: { text: "@coordinator check freshness now" } };
+				if (step === 3) return list;
+				if (step === 4)
+					return {
+						tool: "complete_task",
+						args: {
+							id,
+							expectedVersion: current(),
+							note: "Clarified: empty means zero fields",
+							contributions: [commit],
+						},
+					};
+				return { tool: "swarm_wait" };
+			}
+			if (step === 1) return { tool: "claim_task", args: { id, expectedVersion: current() } };
+			if (step === 2 || step === 5) return list;
+			if (step === 3) return { tool: "update_task", args: { id, action: "start", expectedVersion: current() } };
+			if (step === 4) {
+				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+				const [file, body] =
+					member === "impl"
+						? ["parse.cjs", 'module.exports=s=>s.length?s.split(","):[]']
+						: [
+								"test.cjs",
+								'const assert=require("node:assert/strict"),parse=require("./parse.cjs");assert.deepEqual(parse(""),[]);assert.deepEqual(parse("a,b"),["a","b"])',
+							];
+				return {
+					tool: "bash",
+					args: {
+						command: `git rebase ${branch} && echo '${body}' > ${file} && git add ${file} && git commit -qm parser && git push -q . HEAD:${branch}`,
+					},
+				};
+			}
+			if (step === 6) {
+				const sha = JSON.parse(last).revision.commit;
+				if (member === "impl") commit = sha;
+				return {
+					tool: "complete_task",
+					args: { id, expectedVersion: current(), note: "landed", contributions: [sha] },
+				};
+			}
+			return { tool: "swarm_wait" };
+		});
+		const url = await stub.start();
+		const child = spawn(
+			process.execPath,
+			[
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-extensions",
+				"-e",
+				resolve("src/index.ts"),
+				"--provider",
+				"huggingface",
+				"--model",
+				"Qwen/Qwen3.8-27B:wafer",
+			],
+			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(mkdtempSync(join(tmpdir(), "scheduled-home-")), url) } },
+		);
+		const send = (o: unknown) => child.stdin.write(`${JSON.stringify(o)}\n`);
+		let card = "",
+			stderr = "",
+			start: { id: string; options: string[] } | undefined;
+		child.stderr.on("data", (s) => {
+			stderr += s;
+		});
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			const rec = JSON.parse(line);
+			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
+			if (rec.type === "extension_ui_request") {
+				if (rec.method === "select" && rec.options?.[0]?.startsWith("Start  ·")) start = rec;
+				else if (JSON.stringify(rec).includes(new URL(url).host)) {
+					if (rec.method === "confirm") send({ type: "extension_ui_response", id: rec.id, confirmed: true });
+					if (rec.method === "select")
+						send({
+							type: "extension_ui_response",
+							id: rec.id,
+							value: rec.options.find((o: string) => /allow once|allow for this session/i.test(o)),
+						});
+				}
+			}
+			if (start && card.includes(edge.contract) && card.includes("parse") && card.includes("Hard")) {
+				send({ type: "extension_ui_response", id: start.id, value: start.options[0] });
+				start = undefined;
+			}
+		});
+		try {
+			send({ type: "prompt", id: "1", message: "/swarm plan scheduled.json" });
+			const dir = join(cwd, ".pi", "swarms"),
+				deadline = Date.now() + 55000;
+			while (true) {
+				const name = existsSync(dir) && readdirSync(dir).find((n) => n.startsWith("scheduled-parser-"));
+				if (name && existsSync(join(dir, name, "results.json"))) {
+					const read = (file: string) => readFileSync(join(dir, name, file), "utf8");
+					const result = JSON.parse(read("results.json"));
+					expect(JSON.parse(read("plan.json")).tasks[0].softDependsOn).toEqual([edge]);
+					const producer = JSON.parse(read("tasks.json")).rows[1];
+					expect(producer.history.map((h: { state: string }) => h.state)).toContain("changes_requested");
+					expect(producer.submission.note).toMatch(/Clarified/);
+					const receipts = read("evidence.jsonl")
+						.trim()
+						.split("\n")
+						.map((s) => JSON.parse(s))
+						.filter((e) => e.event === "terminal");
+					const attemptIds = receipts.map((e) => e.attemptId);
+					expect(refusal).toMatch(/verification\/parse/);
+					expect(attemptIds).toEqual(["E-1", "E-2"]);
+					expect(receipts.map((e) => e.revision.commit)).toEqual([commit, commit]);
+					expect(receipts[1].dependencyEpoch).toBe(receipts[0].dependencyEpoch + 2);
+					expect(result.acceptance.rows[0]).toMatchObject({
+						status: "verified",
+						assessmentCurrent: true,
+						assessment: { attemptIds: ["E-2"] },
+					});
+					expect(result.completion.status).toBe("complete");
+					expect(git("rev-parse", "HEAD")).toBe(initial);
+					break;
+				}
+				if (Date.now() > deadline || child.exitCode !== null)
+					throw new Error(
+						`Scheduled parser stalled: ${stderr.slice(-400)} ${card.slice(-300)} ${JSON.stringify(stub.requests.map((r) => [r.member, r.turn, r.step, String(r.messages.at(-1)?.content).slice(0, 120)])).slice(-2200)}`,
+					);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			}
+		} finally {
+			child.stdin.end();
+			child.kill("SIGTERM");
+			await stub.stop();
+		}
+	},
+	70000,
+);
+
 // Same saved CLI plan, with a deliberately incomplete probe and overconfident verifier in both runs.
 // A real edge case is exercised independently against the delivered object after each finish.
 async function parserRun(review: boolean, tracked = false) {

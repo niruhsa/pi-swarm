@@ -105,7 +105,9 @@ Ask for explicit tasks, or add this field to a **copy** of the [structured plan]
 
 Open `/swarm board` (`Alt+S`) and press **Tab** twice (Posts → Roster → Tasks). Use **↑/↓** or **k/j** to select a task, **Enter** to expand its details and **Esc** to collapse or close. This read-only view shows live owners, blockers and submissions without waking anyone, then keeps the final state after the run.
 
-Ask the coordinator to use `list_tasks` for history and evidence. An assignment reserves the first claim. Submission unblocks dependent work without waiting for verification; mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.
+Ask the coordinator to use `list_tasks` for history and evidence. An assignment reserves the first claim. By default, submission unblocks dependent work before verification and you mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.
+
+For automatic handoffs, try `/swarm plan docs/scheduled-smoke-plan.json` from this checkout or copy the [scheduled sum plan](docs/scheduled-smoke-plan.json) into your project. With `scheduling: true`, hard dependencies wake owners after submission. A soft dependency lets the tests worker start from the approved interface. The verifier runs the named required checks on the real inputs. Revising the handoff requires fresh evidence even at the same commit.
 
 Run history in `.pi/swarms/<run-id>/`: `plan.json` keeps approved seeds, `tasks.json` keeps versioned rows and bounded history, and `results.json` → `tasks` summarizes outstanding, blocked and stale work even after stop or failure. Reusing a saved plan starts fresh. **Tasks never gate `swarm_finish` or prove run completion.** Omit `tasks` for the existing workflow without registry tools or artifacts. See [tools, transitions and recovery](docs/swarm-md.md#shared-tasks).
 

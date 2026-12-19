@@ -44,6 +44,7 @@ Placeholders, written `{{name}}`:
 | `workspace`                          | Where the member works, generated from its workspace kind                                      |
 | `branch`, `own_branch`               | The run's shared branch, and the member's own worktree branch                                  |
 | `coordinator`, `verifier`, `workers` | Those members' ids (`workers` as `@a, @b`)                                                     |
+| `work_start`, `wake_start`           | Initial worker and wake instructions for manual or scheduled handoffs                          |
 | `minutes`                            | Minutes left, in `time-warning`                                                                |
 | `finish`                             | The coordinator's rule for `swarm_finish` (see below)                                          |
 | `finish_now`                         | What the coordinator does on a sign-off: finish now, or in a timed run not yet (see below)     |
@@ -122,9 +123,23 @@ The controller adds guidance even with custom prompts. During a tracked run thes
 **Recovery:**
 
 - On a stale version, list again and check owner/state before acting. Never re-claim someone else's work. Replace an unavailable member through `/swarm triage` to retain their ID, work and tasks, or have the coordinator hand off explicitly. If a notification fails **after save**, check the new version and mention the recipient manually; do not repeat the transition. On a write error fix storage first and recheck current facts.
-- Resolve `waitingOn` by getting prerequisite submissions, not by waiting for a global pass. A withdrawn or blocked dependency prevents starting, resuming, submitting and closing; it does not erase an owner's blocker. Dependencies do not schedule or wake anyone. Mention the next owner. For a scoped gap or blocker, fix and resubmit, renominate if needed and get an explicit reviewer recheck. Only linked submissions reopen on a criterion edit.
+- Resolve `waitingOn` by getting prerequisite submissions, not by waiting for a global pass. A withdrawn or blocked dependency prevents starting, resuming, submitting and closing; it does not erase an owner's blocker. With scheduling omitted or false, mention the next owner manually. For a scoped gap or blocker, fix and resubmit, renominate if needed and get an explicit reviewer recheck. Only linked submissions reopen on a criterion edit.
 - Worker-only commits are drafts. Land on the team branch, fill empty folders or resolve conflicting worker outputs. Shared/mixed Git tracking is unversioned; use a newly approved checked worktree run for proof. After source drift resubmit on current delivery and rerun checks. After a superseding attempt renew verifier judgments for the latest eligible IDs. A waiver, board post, independent approval or global pass alone cannot verify a task. Without linked criteria, keep the handoff in `review`.
 - Check `tasks.json` (schema 1; last 16 changes per row, `truncated` counts earlier events) and `results.json` → `tasks` for diagnostics. Old verdict references in history do not count. Read actual `completion.gaps` in checked runs or the legacy finish refusal. Fix the named gaps, end your turn or stop with an honest blocker rather than looping on `swarm_finish`. There is no extra task gate.
+
+### Scheduled handoffs
+
+Set `"scheduling": true` beside `tasks` in the plan. Inspect the graph, mock text and exact commands before starting the [scheduled example](scheduled-smoke-plan.json). Each task can have up to 32 distinct incoming edges across both kinds. Cycles and duplicate pairs are rejected.
+
+- **Hard** — `"dependsOn": ["T-1"]` waits for a submission in review, verified or done. Its hard ancestors must also be submitted and free of open blockers and current gaps. The controller wakes the owner automatically. A claim can wait. Use `swarm_wait` while blocked. A mention can wake you to answer questions but cannot authorize an early start.
+- **Soft** — `"softDependsOn": [{"id":"T-1","contract":"sum(a, b) returns a + b","checkIds":["sum-tests"]}]` allows immediate work against that agreement. Use 1–500 printable characters and 1–16 distinct required check IDs. A worker must own the producer. In review runs keep both review lanes out of prerequisite roles. Use `list_tasks` to compare the approved contract with the latest producer handoff.
+- **Delivery** — Submit exact full commits on the team branch beyond the run base or paths from your own worker folder. A soft producer must cite real contributions. A design-only hard prerequisite can use a note. A local file can release an empty downstream worker even while the run still lacks a complete delivery. Resolve path conflicts, fill all worker folders and resubmit changed inputs before verification.
+
+To revise an interface within approved scope, the coordinator uses `update_task` with `action: "reopen"` and a concrete note. The owner uses `resume`, then `complete_task` with the revised handoff and real references. Read the latest version before each change. Withdrawal and resubmission invalidate downstream checks even when the commit stays the same. Posts alone cannot revise the agreement. Scope edits still need user approval. For graph changes, approve a new plan.
+
+The verifier uses `run_verification_check` for affected soft edges and linked criteria. An unmapped path falls back to all run-wide required checks. Wait for real inputs and the worker consumer's submission. Results marked `waiting_for_input` or `stale` are diagnostic only. Rerun and renew the assessment or standalone judgment. A waiver cannot satisfy a required check. For independent review, nominate the current candidate again after delivery or scope changes and explicitly recheck open findings.
+
+Automatic wakes use the usual turn slots, deadlines and budget. The controller alerts the coordinator about ready unassigned or unavailable work. Assign it or replace the owner. Each command attempt, including a diagnostic run, counts toward the eight-attempt limit per check. If exhausted, preserve the logs, end with the specific blocker and start a newly approved run after correcting the cause.
 
 ## Settings
 

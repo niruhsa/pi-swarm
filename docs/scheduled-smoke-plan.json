@@ -1,0 +1,78 @@
+{
+	"id": "smoke-scheduled",
+	"goal": "Implement sum(a, b) in sum.mjs and exercise positive and cancelling inputs with Node tests in sum.test.mjs.",
+	"members": [
+		{
+			"id": "impl",
+			"role": "worker",
+			"brief": "Claim T-1 and start it. Implement sum.mjs, then submit with complete_task and the full landed commit or your output path. The handoff wakes downstream owners automatically."
+		},
+		{
+			"id": "tests",
+			"role": "worker",
+			"brief": "Claim T-2 and start it using the approved sum interface. Write only sum.test.mjs with node:test and node:assert/strict for both examples. Submit with complete_task and the full landed commit or your output path."
+		},
+		{
+			"id": "verifier",
+			"role": "verifier",
+			"brief": "After both submissions, claim T-3 and start it. Run sum-tests on the real implementation. Report evidence or gaps for each criterion, then submit the task with your findings."
+		}
+	],
+	"checks": [
+		{
+			"id": "sum-tests",
+			"required": true,
+			"result": "node-test-tap",
+			"argv": ["node", "--test", "--test-reporter=tap"]
+		}
+	],
+	"criteria": [
+		{
+			"owner": "impl",
+			"expected": "sum(2, 3) returns 5",
+			"mandatory": true,
+			"verification": {
+				"procedure": "Check the positive-input assertion and its TAP result.",
+				"checkIds": ["sum-tests"]
+			}
+		},
+		{
+			"owner": "impl",
+			"expected": "sum(-1, 1) returns 0",
+			"mandatory": true,
+			"verification": {
+				"procedure": "Confirm cancelling inputs yield zero and compare with TAP output.",
+				"checkIds": ["sum-tests"]
+			}
+		}
+	],
+	"scheduling": true,
+	"tasks": [
+		{
+			"id": "T-1",
+			"description": "Export sum from sum.mjs",
+			"owner": "impl",
+			"criteria": ["AC-1", "AC-2"],
+			"files": ["sum.mjs"]
+		},
+		{
+			"id": "T-2",
+			"description": "Test both approved examples",
+			"owner": "tests",
+			"files": ["sum.test.mjs"],
+			"softDependsOn": [
+				{
+					"id": "T-1",
+					"contract": "sum.mjs exports named function sum(a, b). For numeric inputs it returns a + b synchronously.",
+					"checkIds": ["sum-tests"]
+				}
+			]
+		},
+		{
+			"id": "T-3",
+			"description": "Verify the integrated implementation",
+			"owner": "verifier",
+			"dependsOn": ["T-1", "T-2"]
+		}
+	]
+}

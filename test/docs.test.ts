@@ -258,3 +258,18 @@ describe("install and paths", () => {
 		expect(guide).toContain(`~/.cache/huggingface/hub/models--${org}--${repo}`);
 	});
 });
+
+it("scheduled smoke plan builds with real integration checks in Git and folder mode", () => {
+	const raw = JSON.parse(read("docs/scheduled-smoke-plan.json"));
+	for (const git of [true, false]) {
+		const plan = buildPlan(
+			raw,
+			hostedModelFrom({ id: "local", provider: "stub", contextWindow: 32768, maxTokens: 2048 }),
+			{ git },
+		);
+		expect(plan.scheduling).toBe(true);
+		expect(plan.tasks?.[1]?.softDependsOn?.[0]).toMatchObject({ id: "T-1", checkIds: ["sum-tests"] });
+		expect(plan.tasks?.[2]?.dependsOn).toEqual(["T-1", "T-2"]);
+		expect(plan.checks?.[0]?.required).toBe(true);
+	}
+});
