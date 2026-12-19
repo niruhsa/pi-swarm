@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AcceptanceReport } from "../src/board/socket.ts";
 import { Acceptance, type UserAction } from "../src/controller/acceptance.ts";
 import { CandidateProvider } from "../src/controller/candidate.ts";
+import { assess } from "../src/controller/completion.ts";
 import { Verification } from "../src/controller/verification.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan } from "../src/plan.ts";
@@ -21,7 +22,7 @@ const roots: string[] = [];
 afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-async function setup() {
+async function setup(required = false) {
 	const dir = mkdtempSync(join(tmpdir(), "acceptance-"));
 	roots.push(dir);
 	mkdirSync(join(dir, "w"));
@@ -36,7 +37,7 @@ async function setup() {
 				{ id: "x", role: "worker", brief: "tests" },
 				{ id: "v", role: "verifier", brief: "check" },
 			],
-			checks: [check],
+			checks: [{ ...check, required }],
 			criteria: [criterion, { ...criterion, id: "AC-2", owner: "x", mandatory: false }],
 		},
 		fixturePlan().model,
@@ -228,4 +229,19 @@ describe.skipIf(process.platform === "win32")("acceptance state", () => {
 		expect(view()).toEqual(before);
 		expect(v.checks).toHaveLength(1);
 	});
+});
+it("withdraws linked proof and preserves required gaps through a waiver", async () => {
+	const { v, run, report, view, change } = await setup(true);
+	v.setDependencyState("sum", "real", []);
+	const r = await run();
+	report("v", "verified", { attemptIds: [r.attemptId] });
+	change({ action: "waive", reason: "defer" });
+	v.setDependencyState("sum", "withdrawn", ["T-1"]);
+	expect(view().rows[0]?.assessmentCurrent).toBe(false);
+	expect(view().rows[0]?.attempts[0]?.state).toBe("waiting_for_input");
+	expect(view().rows[0]?.attempts[0]?.waitingFor).toEqual(["T-1"]);
+	const result = assess(v, "v", await v.provider.ready(), [], { acceptance: view() });
+	expect(result.gaps).toContainEqual(
+		expect.objectContaining({ id: "sum", reason: expect.stringMatching(/waiting_for_input.*T-1/) }),
+	);
 });

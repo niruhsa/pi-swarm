@@ -2241,7 +2241,9 @@ export class SwarmController implements SwarmSource {
 			.filter((c) => !this.acceptance || c.required || this.acceptance.bindings(c.id).length)
 			.map((c) => {
 				const r = v.latest(c.id);
-				return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
+				const missing = v.waitingForInputs(c.id);
+				if (missing.length) return `${c.id} waiting_for_input: ${missing.join(", ")}`;
+				return `${c.id} (${c.required ? "required" : "optional"}): ${r ? `${r.attemptId} ${!r.stale && v.provider.current(r.revision) ? r.status : "stale"}` : "not_run"}`;
 			});
 		if (this.acceptance)
 			return `${this.criteriaBrief(m)} Approved checks: ${checks.join("; ")}. Run required and linked checks using run_verification_check. Compare actual output against each expected behavior in pinned inputs. Use report_acceptance with criterionId, expectedCriterionRevision, revision.token, note and kind verified (cite exact latest linked passing attemptIds) or gap. Posts and Bash are not evidence.`;

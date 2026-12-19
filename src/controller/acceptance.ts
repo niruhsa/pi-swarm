@@ -56,7 +56,7 @@ interface State {
 export interface AcceptanceRow extends Row {
 	status: "pending" | "implemented" | "verified" | "waived";
 	assessmentCurrent: boolean;
-	attempts: { checkId: string; attemptId?: string; eligible: boolean; state: string }[];
+	attempts: { checkId: string; attemptId?: string; waitingFor?: readonly string[]; eligible: boolean; state: string }[];
 	reason?: string;
 }
 export interface AcceptanceSnapshot extends Omit<State, "history" | "rows"> {
@@ -79,8 +79,15 @@ function attempts(row: Row, v?: Verification, revision?: DeliveryRevision) {
 	return row.criterion.verification.checkIds.map((checkId) => {
 		const r = v?.latest(checkId, key);
 		const eligible = !!(v && r && revision && v.eligible(r.attemptId, checkId, revision, key));
-		const state = !r ? "not_run" : r.stale || r.revision.token !== revision?.token ? "stale" : r.status;
-		return { checkId, attemptId: r?.attemptId, eligible, state };
+		const waitingFor = v?.waitingForInputs(checkId);
+		const state = waitingFor?.length
+			? "waiting_for_input"
+			: !r
+				? "not_run"
+				: r.stale || r.revision.token !== revision?.token
+					? "stale"
+					: r.status;
+		return { checkId, ...(waitingFor?.length ? { waitingFor } : {}), attemptId: r?.attemptId, eligible, state };
 	});
 }
 function covers(refs: string[], receipts: AcceptanceRow["attempts"]) {
@@ -101,7 +108,10 @@ function project(row: Row, v?: Verification, revision?: DeliveryRevision): Accep
 	const verified = assessmentCurrent && a?.kind === "verified";
 	const missing = latest
 		.filter((r) => !r.eligible)
-		.map((r) => `${r.checkId}: ${r.state}${r.attemptId ? ` (${r.attemptId})` : ""}`);
+		.map(
+			(r) =>
+				`${r.checkId}: ${r.state}${r.waitingFor ? ` ${r.waitingFor.join(", ")}` : ""}${r.attemptId ? ` (${r.attemptId})` : ""}`,
+		);
 	const reason = verified
 		? undefined
 		: assessmentCurrent

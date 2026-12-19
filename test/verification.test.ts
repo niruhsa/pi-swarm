@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { CandidateProvider } from "../src/controller/candidate.ts";
+import { matches } from "../src/controller/completion.ts";
 import { nodeSummary, Verification } from "../src/controller/verification.ts";
 import type { CheckInput } from "../src/plan.ts";
 
@@ -293,4 +294,49 @@ describe.skipIf(process.platform === "win32")("approved executions", () => {
 		symlinkSync(worker, join(other, "link"));
 		await expect(p.ready()).rejects.toThrow(/Unsupported/);
 	});
+});
+
+it("requires real inputs and a fresh pass at the same token", async () => {
+	const { v, run } = setup();
+	v.setDependencyState("test", "mock", ["T-1"]);
+	const mock = await run();
+	expect(mock.eligible).toBe(false);
+	v.setDependencyState("test", "real-v4", []);
+	const real = await run();
+	expect(real.eligible).toBe(true);
+	const version = v.version;
+	v.setDependencyState("test", "real-v4", []);
+	expect(v.version).toBe(version);
+	v.setDependencyState("test", "real-v4/K-2-r2", []);
+	expect(v.eligible(real.attemptId, "test", real.revision)).toBe(false);
+	expect(v.dependencyCurrent(mock)).toBe(false);
+	expect(matches(v, real.revision, [real.attemptId], true)).toBe(false);
+	expect(matches(v, real.revision, [real.attemptId], false)).toBe(false);
+	expect((await run()).eligible).toBe(true);
+});
+it("projects provisional and superseded failures without rewriting logs", async () => {
+	const { v, run, dir } = setup({ argv: node("process.exit(1)") });
+	v.setDependencyState("test", "mock", ["T-1"]);
+	for (const key of ["v4", "v7"]) {
+		const failure = await run();
+		const log = readFileSync(join(dir, "evidence.jsonl"), "utf8");
+		if (key === "v7") expect(v.get(failure.attemptId)?.stale).toBeFalsy();
+		else expect(v.latest("test")?.stale).toBe(true);
+		v.setDependencyState("test", key, []);
+		for (const receipt of [v.latest("test"), v.get(failure.attemptId)])
+			expect(receipt).toMatchObject({ status: "failed", eligible: false, stale: true });
+		expect(readFileSync(join(dir, "evidence.jsonl"), "utf8")).toBe(log);
+	}
+});
+it("fences an input validation race and a contract change mid-command", async () => {
+	const { v, run } = setup({ argv: node("setTimeout(()=>{},400)") });
+	v.setDependencyState("test", "r1", []);
+	await expect(v.run({ ...actor, validateInputs: async () => v.setDependencyState("test", "r2", []) })).rejects.toThrow(
+		/input/i,
+	);
+	const pending = run();
+	while (v.latest("test")?.stage !== "check" && v.busy) await sleep(5);
+	v.setDependencyState("test", "r3", []);
+	expect(v.latest("test")?.status).toBe("running");
+	expect(await pending).toMatchObject({ status: "passed", stale: true, eligible: false });
 });

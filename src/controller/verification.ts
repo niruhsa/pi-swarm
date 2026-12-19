@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CheckInput, normalizeChecks } from "../plan.ts";
 import type { CheckDefinition, DeliveryRevision } from "../types.ts";
-import { type CandidateProvider, effectiveCwd } from "./candidate.ts";
+import { type Candidate, type CandidateProvider, effectiveCwd } from "./candidate.ts";
 import { bounded, type Exit, environment, Scope } from "./executor.ts";
 
 export type Status = "passed" | "failed" | "no_tests" | "skipped" | "cancelled" | "timed_out" | "infra_error";
@@ -26,6 +26,7 @@ export interface Actor {
 	generation: number;
 }
 interface Admission extends Actor {
+	validateInputs?: (candidate: Candidate, scope: Scope) => Promise<void>;
 	checkId: string;
 	nonce: string;
 	guard: () => void;
@@ -40,6 +41,7 @@ interface Command extends Exit {
 	preview?: string;
 }
 export interface Receipt extends Command, Actor {
+	dependencyEpoch?: number;
 	schemaVersion: 1;
 	runId: string;
 	attemptId: string;
@@ -133,6 +135,7 @@ function classify(exit: Exit, result: CheckDefinition["result"], counts?: Counts
 
 /** Controller-owned ledger. Only records in this instance can be used as evidence. */
 export class Verification {
+	private dependencies = new Map<string, { key: string; epoch: number; waitingFor: readonly string[] }>();
 	private definitions = new Map<string, Readonly<CheckDefinition>>();
 	private attempts = new Map<string, Receipt>();
 	private active?: { admission: Admission; scope: Scope; done: Promise<void> };
@@ -179,17 +182,35 @@ export class Verification {
 		job.scope.cancel(reason);
 		return true;
 	}
+	setDependencyState(checkId: string, key: string, waitingFor: readonly string[]) {
+		const old = this.dependencies.get(checkId);
+		if (old?.key === key && old.waitingFor.join() === waitingFor.join()) return;
+		this.dependencies.set(checkId, { key, epoch: (old?.epoch ?? 0) + 1, waitingFor: Object.freeze([...waitingFor]) });
+		this.version++;
+	}
+	waitingForInputs(checkId: string): readonly string[] {
+		return this.dependencies.get(checkId)?.waitingFor ?? [];
+	}
+	dependencyCurrent(receipt: Readonly<Receipt>): boolean {
+		const dep = this.dependencies.get(receipt.checkId);
+		return !dep || (dep.epoch === receipt.dependencyEpoch && !dep.waitingFor.length);
+	}
+	private project(r?: Receipt) {
+		return r && !this.dependencyCurrent(r) ? { ...r, stale: true, eligible: false } : r;
+	}
 	get(id: string): Readonly<Receipt> | undefined {
-		return this.attempts.get(id);
+		return this.project(this.attempts.get(id));
 	}
 	latest(checkId: string, binding?: Binding): Readonly<Receipt> | undefined {
-		return [...this.attempts.values()].findLast(
-			(r) =>
-				r.checkId === checkId &&
-				(!binding ||
-					r.bindings.some(
-						(b) => b.criterionId === binding.criterionId && b.criterionRevision === binding.criterionRevision,
-					)),
+		return this.project(
+			[...this.attempts.values()].findLast(
+				(r) =>
+					r.checkId === checkId &&
+					(!binding ||
+						r.bindings.some(
+							(b) => b.criterionId === binding.criterionId && b.criterionRevision === binding.criterionRevision,
+						)),
+			),
 		);
 	}
 	eligible(id: string, checkId: string, revision: DeliveryRevision, binding?: Binding): boolean {
@@ -197,6 +218,7 @@ export class Verification {
 		const check = this.definitions.get(checkId);
 		return !!(
 			r?.eligible &&
+			this.dependencyCurrent(r) &&
 			r.attemptId === id &&
 			check &&
 			r.definitionId === hash(check) &&
@@ -222,11 +244,21 @@ export class Verification {
 		const scope = new Scope(Math.min(check.timeoutMs, admission.remainingMs ?? Infinity), admission.guard);
 		this.active = { admission, scope, done: scope.finished };
 		try {
+			const dependencyEpoch = this.dependencies.get(check.id)?.epoch;
 			const candidate = await this.provider.ready(scope);
+			scope.check();
+			if (admission.validateInputs && !this.waitingForInputs(check.id).length) {
+				await admission.validateInputs(candidate, scope);
+				scope.check();
+				await this.provider.ready(scope, candidate.revision);
+			}
+			if (dependencyEpoch !== this.dependencies.get(check.id)?.epoch)
+				throw new Error("Inputs changed during check admission; retry");
 			scope.check();
 			const captured = admission.capture?.(candidate.revision) ?? { bindings: [] };
 			const r: Receipt = {
 				schemaVersion: 1,
+				...(dependencyEpoch !== undefined ? { dependencyEpoch } : {}),
 				runId: this.runId,
 				attemptId: `E-${this.attempts.size + 1}`,
 				checkId: check.id,
@@ -335,6 +367,7 @@ export class Verification {
 				r.reason = scope.reason;
 			}
 			r.durationMs = Math.round(performance.now() - start);
+			if (!this.dependencyCurrent(r)) r.stale = true;
 			r.eligible = r.status === "passed" && !r.stale && !scope.unsafe && this.provider.current(r.revision);
 			try {
 				this.persist("terminal", r);

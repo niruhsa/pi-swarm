@@ -23,7 +23,14 @@ export interface Completion {
 	gaps: Gap[];
 }
 export interface VerificationSummary {
-	checks: { checkId: string; required: boolean; state: string; eligible: boolean; latest?: Readonly<Receipt> }[];
+	checks: {
+		checkId: string;
+		required: boolean;
+		state: string;
+		waitingFor?: readonly string[];
+		eligible: boolean;
+		latest?: Readonly<Receipt>;
+	}[];
 	judgment?: Judgment & { current: boolean };
 }
 export type ReviewSummary = ReturnType<Review["snapshot"]>;
@@ -47,7 +54,12 @@ export function matches(verification: Verification, revision: DeliveryRevision, 
 			if (positive) return false;
 			continue;
 		}
-		if (r.status === "running" || (positive && !verification.eligible(r.attemptId, check.id, revision))) return false;
+		if (
+			!verification.dependencyCurrent(r) ||
+			r.status === "running" ||
+			(positive && !verification.eligible(r.attemptId, check.id, revision))
+		)
+			return false;
 		expected.push(r.attemptId);
 	}
 	return expected.length === refs.length && expected.every((id) => refs.includes(id));
@@ -65,20 +77,30 @@ export function assess(
 	for (const g of candidate?.gaps ?? []) gaps.push({ source: "delivery", ...g });
 	const checks = verification.checks.map((c) => {
 		const latest = verification.latest(c.id);
-		const state = !latest
-			? "not_run"
-			: latest.stale || latest.revision.token !== revision?.token
-				? "stale"
-				: latest.status;
+		const waitingFor = verification.waitingForInputs(c.id);
+		const state = waitingFor.length
+			? "waiting_for_input"
+			: !latest
+				? "not_run"
+				: latest.stale || latest.revision.token !== revision?.token
+					? "stale"
+					: latest.status;
 		const eligible = !!(latest && revision && verification.eligible(latest.attemptId, c.id, revision));
 		if (c.required && !eligible)
 			gaps.push({
 				source: "verification",
 				id: c.id,
-				reason: `${state}${latest ? ` (${latest.attemptId})` : ""}`,
+				reason: `${state}${waitingFor.length ? ` ${waitingFor.join(", ")}` : ""}${latest ? ` (${latest.attemptId})` : ""}`,
 				who: verification.busy ? [] : [verifier],
 			});
-		return { checkId: c.id, required: c.required, state, eligible, latest };
+		return {
+			checkId: c.id,
+			...(waitingFor.length ? { waitingFor } : {}),
+			required: c.required,
+			state,
+			eligible,
+			latest,
+		};
 	});
 	const summary: VerificationSummary = { checks };
 	const { acceptance } = facts;
