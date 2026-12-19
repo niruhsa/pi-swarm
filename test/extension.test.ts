@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { Acceptance, type Amendment } from "../src/controller/acceptance.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, isSleep, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
-import { buildPlan, normalizeChecks, savedPlanInput } from "../src/plan.ts";
+import { buildPlan, normalizeChecks, preflight, savedPlanInput } from "../src/plan.ts";
 import { FixtureSource } from "../src/source.ts";
 import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
 import { manageCriteria } from "../src/ui/acceptance.ts";
@@ -435,6 +435,31 @@ describe("extension wiring", () => {
 		}
 	});
 
+	it("approves corrections only with checks", async () => {
+		const args = savedPlanInput(fakePi().planArgs()),
+			model = fixturePlan().model;
+		const check = { id: "test", required: true, result: "exit-code" as const, argv: ["node", "probe.js"] };
+		const saved = savedPlanInput({ ...args, checks: [check], corrections: true, issues: [{ id: "BUG-9" }] });
+		const approved = buildPlan(saved, model);
+		expect(preflight(approved, false)).toMatchObject({ corrections: true });
+		expect(() => preflight(approved)).toThrow(/not enabled/);
+		expect(saved).not.toHaveProperty("issues");
+		expect(() => buildPlan({ ...args, corrections: true }, model)).toThrow(/checks/);
+		expect(buildPlan(args, model)).not.toHaveProperty("corrections");
+		for (const corrections of ["true", {}, true]) {
+			const f = fakePi();
+			const raw = { ...args, corrections, checks: corrections === true ? [] : [check] };
+			expect(() => preflight({ ...approved, corrections, checks: [] } as unknown as typeof approved, false)).toThrow(
+				/corrections/,
+			);
+			await f.commands.get("swarm")!.handler(args.goal, f.ctx);
+			await expect(f.tool("swarm_plan", raw)).rejects.toThrow(/corrections/);
+			writeFileSync(join(f.ctx.cwd, "bad.json"), JSON.stringify(raw));
+			await f.commands.get("swarm")!.handler("plan bad.json", f.ctx);
+			expect(f.notes.at(-1)).toContain("Could not read plan");
+			expect(f.seen.opts).toBeUndefined();
+		}
+	});
 	it("normalizes immutable definitions, not saved authority, and rejects malformed or unsupported plans", async () => {
 		const f = fakePi();
 		const check = { id: "sum-tests", argv: ["node", "--test"], required: true, result: "node-test-tap" as const };

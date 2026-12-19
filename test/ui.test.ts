@@ -85,6 +85,23 @@ describe("screen text", () => {
 		expect(text).not.toMatch(/unpinned|^cost/m);
 	});
 
+	it("discloses corrections on a narrow card", () => {
+		const plan = fixturePlan();
+		plan.corrections = true;
+		plan.checks = [
+			{ id: "test", required: true, result: "exit-code", argv: ["node", "probe.js"], cwd: ".", timeoutMs: 100 },
+		];
+		const lines = planLines(plainKit, plan, policy, { expanded: false, started: false }, 32);
+		expect(lines.every((row) => visibleWidth(row) <= 32)).toBe(true);
+		for (const part of [
+			"2 repair attempts",
+			"extra model cost",
+			"reviewer if available",
+			"verifier closure",
+			"approved escalation",
+		])
+			expect(lines.join("")).toContain(part);
+	});
 	it("wraps every argument on a narrow checked card and locks checkout mode", () => {
 		const plan = fixturePlan();
 		const argv = ["node", "-e", `console.log('${"abc".repeat(100)}  "')`];

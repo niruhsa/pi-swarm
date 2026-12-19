@@ -870,6 +870,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 						{ minItems: 1, maxItems: 32 },
 					),
 				),
+				corrections: Type.Optional(Type.Boolean()),
 				checks: Type.Optional(
 					Type.Array(
 						Type.Object(
