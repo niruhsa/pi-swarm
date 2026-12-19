@@ -184,10 +184,9 @@ describe("Task registry on /swarm board", () => {
 			}
 		}
 		expect(screen(v, 60, 12)).not.toContain("END");
-		const size = { columns: 60, rows: 12 };
-		for (let i = 0; i < 20; i++) v.handleInput("\x1b[B", size);
+		for (let i = 0; i < 20; i++) v.handleInput("\x1b[B", 60, 12);
 		expect(screen(v, 60, 12)).toContain("END");
-		v.handleInput("\x1b[A", size);
+		v.handleInput("\x1b[A", 60, 12);
 		expect(screen(v, 60, 12)).not.toContain("END");
 		expect(v.handleInput("\x1b")).toBeUndefined();
 		expect(screen(v, 60, 12)).toContain("> T-63");

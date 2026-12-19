@@ -43,15 +43,17 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 - The coordinator requests `swarm_finish` after verification. A worker handoff is not a pass. With structured criteria, every mandatory behavior needs current verifier evidence or your explicit waiver.
 - A monitor flags members that stall. Each run's board and files stay in `.pi/swarms/<run-id>/`.
 
-| Command                    | Does                                                            |
-| -------------------------- | --------------------------------------------------------------- |
-| `/swarm <goal>`            | Plans a team and asks before starting it                        |
-| `/swarm board` or `alt+s`  | Opens the board: posts, members and shared tasks (when enabled) |
-| `/swarm triage` or `alt+t` | Opens stall triage when the tray shows ⚠                        |
-| `/swarm status`            | Prints members, usage, cost and current criterion states        |
-| `/swarm criteria`          | Inspect, edit, add, waive or revoke a waiver during a run       |
-| `/swarm stop [@member]`    | Stops the run, or one member; the board and branches are kept   |
-| `alt+w`                    | Hides or shows the tray                                         |
+| Command                    | Does                                                          |
+| -------------------------- | ------------------------------------------------------------- |
+| `/swarm <goal>`            | Plans a team and asks before starting it                      |
+| `/swarm board` or `alt+s`  | Shows posts, members and any shared tasks or code review      |
+| `/swarm triage` or `alt+t` | Opens stall triage when the tray shows ⚠                      |
+| `/swarm status`            | Prints members, usage, cost and current criterion states      |
+| `/swarm criteria`          | Inspect, edit, add, waive or revoke a waiver during a run     |
+| `/swarm stop [@member]`    | Stops the run, or one member; the board and branches are kept |
+| `alt+w`                    | Hides or shows the tray                                       |
+
+On the board, press **Tab** to cycle through **Posts → Roster → Tasks → Code review**. The board skips Tasks when the plan has no task registry and Code review when the team has no reviewer.
 
 ## Approved verification checks
 
@@ -84,6 +86,8 @@ Ask `/swarm` for independent review, or add this entry to `members` in a **copy*
 ```
 
 Check the extra member, cost and gate before Start. Exactly one reviewer and one verifier, approved criteria and checks are required. This is a separate non-author session on the same model, not another test runner. An independent test author, if wanted, is an ordinary worker with a tests-only brief.
+
+In `/swarm board`, press **Tab** until you reach **Code review**. This read-only tab shows the reviewer before the first nomination, then follows the candidate, verdict and findings. Use **↑/↓** or **k/j** to select a finding or review history, **Enter** to expand, the same movement keys to scroll and **Esc** to collapse or leave. Open blockers carry over to new candidates. Stale and superseded approvals apply only to earlier work.
 
 The coordinator calls `swarm_review_candidate` after integration. Both lanes inspect the same pinned delivery under existing turn and budget limits. Blocking findings require fixes and explicit rechecks on a fresh nomination; suggestions never block. Only `results.json` → `completion` says whether all gates passed. Inspect `review` for current versus historical verdicts, owners and gaps. See [review tools and recovery](docs/swarm-md.md#independent-review).
 

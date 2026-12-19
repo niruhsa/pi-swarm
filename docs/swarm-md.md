@@ -104,7 +104,9 @@ Opt in only through one approved `members` entry such as `{"id":"inspect","role"
 
 Add `tasks` to the plan, not settings or `SWARM.md`. See [example](../README.md#shared-tasks-optional). Omit it to disable all registry guidance, tools and files. Supply 1–64 rows, each with `id` (`T-` plus 1–12 digits, positive, no leading zero) and `description`. Optional `owner` is a canonical member ID, never the monitor. `dependsOn` names other tasks without cycles, `criteria` names approved criterion IDs, and `files` contains relative labels, not locks or permissions. Use portable paths up to 256 characters without drives or `..`. Lists allow up to 32 distinct entries. Descriptions, notes and reasons take 1–500 printable characters. Review **Inspect tasks** before Start. No live graph edits or restart from history.
 
-On `/swarm board`, press **Tab** through Posts and Roster to **Tasks**. Select with **↑/↓** or **k/j**. **Enter** expands the selected task; the same movement keys scroll its details. **Esc** or **q** collapses details before closing the board. The tab is read-only: it shows the controller’s last observed state, not a fresh checkout scan. **Depends on** lists all prerequisites; **Waiting on** lists only those still blocking this task. A stale submission or proof needs attention even if the work was previously verified.
+On `/swarm board`, press **Tab** twice to reach **Tasks**. Select a task with **↑/↓** or **k/j**. Press **Enter** to expand it, then use the same keys to scroll. **Esc** or **q** collapses details before closing the board.
+
+This read-only tab shows the controller’s last observed state without scanning the checkout. **Depends on** lists all prerequisites. **Waiting on** lists only those still blocking the task. A stale submission or proof needs attention even if the work was previously verified.
 
 The controller adds guidance even with custom prompts. During a tracked run these sequential tools are available to the coordinator and admitted members. Reviewers must open their diff first. Task ownership grants no new workspace, verifier or reviewer rights.
 

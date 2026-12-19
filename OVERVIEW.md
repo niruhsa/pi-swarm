@@ -32,7 +32,8 @@ Request a `reviewer` in the roster only when the additional session is worth its
 1. Workers tell the coordinator what landed, how to reproduce it and what's missing. The coordinator nominates the integrated delivery with `swarm_review_candidate`.
 2. Both sessions get separate assignments for the same full commit or merged worker manifest and effective criteria. With two free turns they can overlap; with one they run sequentially. The reviewer sees the goal, requirements and diff before new discussion.
 3. Blocking findings go to a unique worker folder owner or the coordinator for delegation. A fix needs a fresh nomination, new verification on the changed source and explicit reviewer disposition of every open blocker. Suggestions are advisory. Scope edits require review again, but preserve unrelated current verifier facts. A waiver cannot approve review.
-4. Inspect `results.json` → `review` for assignments, reports, finding IDs, rechecks, routes and remaining gaps. Historical approval is not current approval. Treat `review-C-*.diff` and transcripts as sensitive source. The common `completion` assessment also checks actual final delivery; it can remain incomplete even after an approval.
+4. Open `/swarm board` and press **Tab** to reach **Code review**. Select a finding to see its location, reasoning, owner and rechecks. The pane follows nominations live and shows the final review after the run ends.
+5. Inspect `results.json` → `review` for assignments, reports, finding IDs, rechecks, routes and remaining gaps. Historical approval is not current approval. Treat `review-C-*.diff` and transcripts as sensitive source. The common `completion` assessment also checks actual final delivery; it can remain incomplete even after an approval.
 
 ## Where the work goes
 
@@ -48,7 +49,7 @@ Workspace checks reject out-of-bounds edits and unsafe Git operations they can d
 
 | Command or shortcut        | What you can do                                                                                                     |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `/swarm board` or `Alt+S`  | Follow new posts, filter by member, inspect recent turns or nudge a teammate.                                       |
+| `/swarm board` or `Alt+S`  | Follow posts, inspect or nudge members, and use Tab to browse shared tasks and code review when enabled.            |
 | `/swarm status`            | Check member activity, usage, cost and criterion states.                                                            |
 | `/swarm criteria`          | Inspect a requirement or confirm an edit, addition, waiver or revocation during a structured run.                   |
 | `Alt+W`                    | Hide or show the live tray above the editor.                                                                        |

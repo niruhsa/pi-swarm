@@ -2,6 +2,7 @@
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SwarmPolicy } from "../policy.ts";
 import { type BoardEntry, fullModelId, type MemberView, promptTokens, type SwarmSnapshot } from "../types.ts";
+import { BoardReview } from "./board-review.ts";
 import { BoardTasks } from "./board-tasks.ts";
 import {
 	cell,
@@ -28,10 +29,12 @@ export type BoardAction =
 	| { type: "nudge"; member: string }
 	| { type: "post" };
 
-type Pane = "posts" | "roster" | "tasks";
+type Pane = "posts" | "roster" | "tasks" | "review";
+const paneLabel = (pane: Pane) => (pane === "review" ? "code review" : pane);
 
 export class BoardView {
-	private tasks: BoardTasks;
+	private readonly tasks: BoardTasks;
+	private readonly review: BoardReview;
 	pane: Pane = "posts";
 	follow = true;
 	expanded = false;
@@ -46,6 +49,7 @@ export class BoardView {
 		sel?: number,
 	) {
 		this.tasks = new BoardTasks(snap);
+		this.review = new BoardReview(snap);
 		this.sel = sel ?? snap.posts[snap.posts.length - 1]?.seq ?? 0;
 		if (sel !== undefined) this.follow = false;
 	}
@@ -53,8 +57,13 @@ export class BoardView {
 	/** Replace the snapshot; with follow on, the selection moves to the newest post. */
 	update(snap: SwarmSnapshot): void {
 		this.snap = snap;
-		this.tasks.update(snap);
-		if (!this.panes().includes(this.pane)) this.pane = "posts";
+		const keptTask = this.tasks.update(snap);
+		this.review.update(snap);
+		if (this.pane === "tasks" && !keptTask) this.expanded = false;
+		if (!this.panes().includes(this.pane)) {
+			this.pane = "posts";
+			this.expanded = false;
+		}
 		const visible = this.visiblePosts();
 		if (this.follow && visible.length) this.sel = visible[visible.length - 1]?.seq ?? this.sel;
 	}
@@ -72,24 +81,16 @@ export class BoardView {
 	private panes(): Pane[] {
 		const panes: Pane[] = ["posts", "roster"];
 		if (this.snap.tasks || this.snap.plan.tasks) panes.push("tasks");
+		if (this.review.reviewer) panes.push("review");
 		return panes;
 	}
 
 	private nextPane(): Pane {
 		const panes = this.panes();
-		return panes[(panes.indexOf(this.pane) + 1) % panes.length]!;
+		return panes[panes.indexOf(this.pane) + 1] ?? "posts";
 	}
 
-	handleInput(data: string, terminal?: { columns: number; rows: number }): BoardAction | undefined {
-		if (matchesKey(data, "tab")) {
-			this.pane = this.nextPane();
-			if (this.pane === "tasks") this.expanded = false;
-			return undefined;
-		}
-		if (this.pane === "tasks") return this.tasks.handleInput(data, terminal);
-		const posts = this.visiblePosts();
-		const idx = posts.findIndex((p) => p.seq === this.sel);
-		const members = this.snap.members;
+	handleInput(data: string, width = 80, rows = 24): BoardAction | undefined {
 		if (matchesKey(data, "escape") || data === "q") {
 			if (this.expanded) {
 				this.expanded = false;
@@ -97,6 +98,20 @@ export class BoardView {
 			}
 			return { type: "close" };
 		}
+		if (matchesKey(data, "tab")) {
+			this.pane = this.nextPane();
+			this.expanded = false;
+			return undefined;
+		}
+		if (this.pane === "tasks" || this.pane === "review") {
+			if (this.pane === "tasks" && !this.snap.tasks?.rows.length) return undefined;
+			if (matchesKey(data, "enter")) this.expanded = !this.expanded;
+			this[this.pane].handleInput(data, this.expanded, width, rows);
+			return undefined;
+		}
+		const posts = this.visiblePosts();
+		const idx = posts.findIndex((p) => p.seq === this.sel);
+		const members = this.snap.members;
 		if (matchesKey(data, "up") || data === "k") {
 			if (this.expanded) this.msgScroll = Math.max(0, this.msgScroll - 1);
 			else if (this.pane === "roster") this.rosterSel = Math.max(0, this.rosterSel - 1);
@@ -145,7 +160,8 @@ export class BoardView {
 	}
 
 	render(kit: RenderKit, width: number, rows: number): string[] {
-		if (this.pane === "tasks") return this.tasks.render(kit, width, rows, this.nextPane());
+		if (this.pane === "tasks" || this.pane === "review")
+			return this[this.pane].render(kit, width, rows, this.expanded, paneLabel(this.nextPane()));
 		const t = kit.theme;
 		const clock = kit.clock ?? defaultClock;
 		const snap = this.snap;
@@ -235,7 +251,7 @@ export class BoardView {
 			];
 		const items: [string, string][] = [
 			["esc", "back"],
-			["tab", this.nextPane()],
+			["tab", paneLabel(this.nextPane())],
 			["↑↓", "select"],
 			["enter", narrow ? "open" : "expand"],
 			["f", "follow"],

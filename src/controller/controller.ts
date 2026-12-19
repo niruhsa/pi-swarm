@@ -551,9 +551,21 @@ export class SwarmController implements SwarmSource {
 
 	// ── SwarmSource ──────────────────────────────────────────────────────────
 
+	private reviewSnapshot(): ReviewSummary | undefined {
+		if (this.finalFacts?.review) return structuredClone(this.finalFacts.review);
+		// Capture observes delivery before the verifier updates this.observed. Check the
+		// nomination against the provider's in-memory epoch, never poll from the UI.
+		const revision = this.review?.current?.revision;
+		return this.review?.snapshot(
+			revision && this.provider?.current(revision) ? revision : undefined,
+			this.acceptance?.criteriaVersion,
+		);
+	}
+
 	snapshot(): SwarmSnapshot {
 		const now = this.clock();
 		const plan = this.plan;
+		const review = this.reviewSnapshot();
 		const views: MemberView[] = plan.members.map((pm) => {
 			const m = this.members.get(pm.id);
 			const base = {
@@ -607,6 +619,7 @@ export class SwarmController implements SwarmSource {
 			members: views,
 			...(tasks ? { tasks } : {}),
 			...(acceptance ? { acceptance } : {}),
+			...(review ? { review } : {}),
 			posts: [...this.board.entries],
 			...(this.stall ? { stall: this.stall } : {}),
 			...(this.monitorCheckedAt ? { monitorCheckedAt: this.monitorCheckedAt } : {}),

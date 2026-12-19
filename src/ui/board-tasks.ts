@@ -57,7 +57,6 @@ const detailHeight = (rows: number) => Math.max(1, rows - 6);
 
 export class BoardTasks {
 	private selected = 0;
-	private expanded = false;
 	private scroll = 0;
 
 	constructor(private snap: SwarmSnapshot) {}
@@ -66,6 +65,7 @@ export class BoardTasks {
 		return this.snap.phase === "done" || this.snap.phase === "stopped";
 	}
 
+	/** Return whether the selected task survived the refresh. */
 	update(snap: SwarmSnapshot) {
 		const id = this.snap.tasks?.rows[this.selected]?.id;
 		this.snap = snap;
@@ -73,33 +73,25 @@ export class BoardTasks {
 		const index = rows.findIndex((r) => r.id === id);
 		if (index < 0) {
 			this.selected = Math.max(0, Math.min(this.selected, rows.length - 1));
-			this.expanded = false;
 			this.scroll = 0;
 		} else this.selected = index;
+		return index >= 0;
 	}
 
-	handleInput(data: string, terminal?: { columns: number; rows: number }) {
+	handleInput(data: string, expanded: boolean, width: number, height: number) {
 		const rows = this.snap.tasks?.rows ?? [];
 		const row = rows[this.selected];
-		const back = matchesKey(data, "escape") || data === "q";
-		if (back && !this.expanded) return { type: "close" } as const;
 		if (!row) return;
-		if (back || matchesKey(data, "enter")) {
-			this.expanded = !this.expanded;
-			this.scroll = 0;
-			return;
-		}
+		if (matchesKey(data, "enter")) this.scroll = 0;
 		const delta = matchesKey(data, "up") || data === "k" ? -1 : matchesKey(data, "down") || data === "j" ? 1 : 0;
 		if (!delta) return;
-		if (this.expanded) {
-			const max = terminal
-				? Math.max(0, details(row, terminal.columns, this.final).body.length - detailHeight(terminal.rows))
-				: Infinity;
+		if (expanded) {
+			const max = Math.max(0, details(row, width, this.final).body.length - detailHeight(height));
 			this.scroll = Math.max(0, Math.min(max, Math.min(this.scroll, max) + delta));
 		} else this.selected = Math.max(0, Math.min(rows.length - 1, this.selected + delta));
 	}
 
-	render({ theme: t }: RenderKit, width: number, height: number, next: string): string[] {
+	render({ theme: t }: RenderKit, width: number, height: number, expanded: boolean, next: string): string[] {
 		const rows = this.snap.tasks?.rows ?? [];
 		const row = rows[this.selected];
 		const border = t.fg("borderMuted", "─".repeat(width));
@@ -111,15 +103,15 @@ export class BoardTasks {
 		else {
 			const { heading, body } = details(row, width, this.final);
 			let budget = detailHeight(height);
-			if (!this.expanded && budget >= 3) {
+			if (!expanded && budget >= 4) {
 				const count = Math.min(rows.length, Math.max(1, Math.floor((budget - 2) / 2)));
 				out.push(...list(t, rows, this.selected, width, count), border);
 				budget -= count + 2;
 			}
-			const at = Math.min(this.scroll, Math.max(0, body.length - budget));
+			const at = expanded ? Math.min(this.scroll, Math.max(0, body.length - budget)) : 0;
 			out.push(t.bold(text(heading)), ...body.slice(at, at + budget));
 			status = `Task ${this.selected + 1}/${rows.length} · lines ${at + 1}–${Math.min(at + budget, body.length)} of ${body.length}`;
-			keys.push(["↑↓", this.expanded ? "scroll" : "select"], ["enter", this.expanded ? "collapse" : "expand"]);
+			keys.push(["↑↓", expanded ? "scroll" : "select"], ["enter", expanded ? "collapse" : "expand"]);
 		}
 		keys.push(["esc", "back"]);
 		const info = this.snap.tasks?.gap ? t.fg("warning", "Task changes not saved") : t.fg("muted", status);
