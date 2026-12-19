@@ -1591,6 +1591,10 @@ describe("SwarmController with real Pi children", () => {
 			await c.start();
 			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
 			c.setCoordinatorBusy(true);
+			const initial = c.snapshot().tasks!;
+			expect(initial.rows[1]?.waitingOn).toEqual([{ id: "T-1", state: "todo" }]);
+			const updates: string[] = [];
+			const unsubscribe = c.subscribe(() => updates.push(c.snapshot().tasks!.rows[0]!.state));
 			await c.task({ op: "claim_task", id: "T-1", expectedVersion: 1 });
 			await c.task({ op: "update_task", id: "T-1", expectedVersion: 2, action: "start" });
 			await expect(c.task({ op: "request_help", id: "T-1", to: "worker-1", reason: "x".repeat(41) })).rejects.toThrow(
@@ -1599,6 +1603,16 @@ describe("SwarmController with real Pi children", () => {
 			expect(await c.task({ op: "complete_task", id: "T-1", expectedVersion: 3, note: "discussion" })).toMatchObject({
 				data: { row: { state: "review", trackingOnly: true }, unavailable: expect.stringContaining("unversioned") },
 			});
+			unsubscribe();
+			expect(updates).toEqual(expect.arrayContaining(["claimed", "in_progress", "review"]));
+			expect(initial.rows[0]?.state).toBe("todo");
+			const live = c.snapshot().tasks!;
+			expect(live).toMatchObject({
+				serial: 3,
+				rows: [{ state: "review", owner: "coordinator", submission: { note: "discussion" } }, { waitingOn: [] }],
+			});
+			live.rows[0]!.submission!.note = "tampered";
+			expect(c.snapshot().tasks?.rows[0]?.submission?.note).toBe("discussion");
 			expect(await c.task({ op: "list_tasks", id: "T-2" })).toMatchObject({ data: { rows: [{ waitingOn: [] }] } });
 			c.board.postSync("verifier", { kind: "result", text: "@coordinator report" });
 			const result = (await c.finish("legacy finish")) as RunResults;
@@ -2457,6 +2471,7 @@ describe("SwarmController with real Pi children", () => {
 			const file = join(c.runDir, "tasks.json");
 			const before = readFileSync(file, "utf8");
 			expect(await list()).toMatchObject({ data: { rows: [{ state: "review", stale: true, version: 10 }] } });
+			expect(c.snapshot().tasks?.rows[0]).toMatchObject({ state: "review", stale: true, version: 10 });
 			expect(readFileSync(file, "utf8")).toBe(before);
 			await expect(submitTask(c, 9)).rejects.toThrow(/v10/);
 			await wake(runCheck, verified("E-4"));
@@ -2472,6 +2487,10 @@ describe("SwarmController with real Pi children", () => {
 				rows: [{ state: "review", owner: "coordinator" }],
 			});
 			expect(result.completion?.status).toBe("incomplete");
+			const final = c.snapshot().tasks!;
+			expect(final.rows[0]).toMatchObject({ state: "review", stale: true, submission: { note: "Integrated probe" } });
+			final.rows[0]!.submission!.note = "tampered";
+			expect(c.snapshot().tasks?.rows[0]?.submission?.note).toBe("Integrated probe");
 			const frozen = JSON.stringify(result.tasks);
 			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 1 });
 			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).tasks)).toBe(frozen);
@@ -2501,6 +2520,7 @@ describe("SwarmController with real Pi children", () => {
 			try {
 				await wake(runCheck, verified());
 				expect(c.snapshot().acceptance?.counts.verified).toBe(1);
+				expect(c.snapshot().tasks).toMatchObject({ gap: true, rows: [{ state: "review", stale: true }] });
 				expect(await c.task({ op: "list_tasks" })).toMatchObject({
 					data: { gap: expect.stringContaining("not saved"), rows: [{ state: "review" }] },
 				});
@@ -2515,6 +2535,7 @@ describe("SwarmController with real Pi children", () => {
 				renameSync(`${path}.old`, path);
 			}
 			expect(await c.stop()).toMatchObject({ tasks: { rows: [{ state: "changes_requested", gapIds: ["A-2"] }] } });
+			expect(c.snapshot().tasks).toMatchObject({ gap: false, rows: [{ state: "changes_requested", gapIds: ["A-2"] }] });
 			expect(JSON.parse(readFileSync(path, "utf8")).rows[0].state).toBe("changes_requested");
 		}, 60000);
 
@@ -2523,7 +2544,10 @@ describe("SwarmController with real Pi children", () => {
 			await beginTask(c);
 			const provider = (c as unknown as { provider: CandidateProvider }).provider;
 			const original = provider.observe.bind(provider);
-			vi.spyOn(provider, "observe").mockImplementationOnce(async () => {
+			const observe = vi.spyOn(provider, "observe");
+			expect(c.snapshot().tasks?.rows[0]?.state).toBe("in_progress");
+			expect(observe).not.toHaveBeenCalled();
+			observe.mockImplementationOnce(async () => {
 				const before = await original();
 				landFile(cwd, c.branch, "late", "late");
 				return before;

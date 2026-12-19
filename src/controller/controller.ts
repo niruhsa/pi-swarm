@@ -66,7 +66,14 @@ import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 import { taskContributions } from "./task-delivery.ts";
-import { type Contribution, type Delivery, type TaskFacts, TaskRegistry, type TaskSummary } from "./tasks.ts";
+import {
+	type Contribution,
+	type Delivery,
+	type TaskFacts,
+	TaskRegistry,
+	type TaskSnapshot,
+	type TaskSummary,
+} from "./tasks.ts";
 import { Verification } from "./verification.ts";
 
 export interface ControllerOptions {
@@ -497,7 +504,7 @@ export class SwarmController implements SwarmSource {
 	private verification?: Verification;
 	private acceptance?: Acceptance;
 	private tasks?: TaskRegistry;
-	private finalTasks?: TaskSummary;
+	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
 	private unavailable?: string;
@@ -587,19 +594,19 @@ export class SwarmController implements SwarmSource {
 				contextTokens: m?.contextTokens ?? 0,
 			};
 		});
+		const facts = this.tasks && !this.finalTasks ? this.taskFacts() : undefined;
+		const tasks = this.finalTasks ? structuredClone(this.finalTasks.snapshot) : facts && this.tasks?.snapshot(facts);
+		const acceptance = this.finalFacts?.acceptance
+			? structuredClone(this.finalFacts.acceptance)
+			: (facts?.acceptance ?? this.acceptance?.snapshot(this.verification, this.observed, this.unavailable));
 		return {
 			plan,
 			phase: this.phase,
 			startedAt: this.startedAt,
 			now,
 			members: views,
-			...(this.acceptance
-				? {
-						acceptance: this.finalFacts?.acceptance
-							? structuredClone(this.finalFacts.acceptance)
-							: this.acceptance.snapshot(this.verification, this.observed, this.unavailable),
-					}
-				: {}),
+			...(tasks ? { tasks } : {}),
+			...(acceptance ? { acceptance } : {}),
 			posts: [...this.board.entries],
 			...(this.stall ? { stall: this.stall } : {}),
 			...(this.monitorCheckedAt ? { monitorCheckedAt: this.monitorCheckedAt } : {}),
@@ -1385,7 +1392,7 @@ export class SwarmController implements SwarmSource {
 		return {
 			revision,
 			unavailable: revision ? undefined : (unavailable ?? "Delivery unavailable or stale"),
-			acceptance: this.acceptance?.snapshot(this.verification, revision),
+			acceptance: this.acceptance?.snapshot(this.verification, revision, this.unavailable),
 			open: this.review?.open,
 		};
 	}
@@ -3086,7 +3093,8 @@ export class SwarmController implements SwarmSource {
 			}
 			const facts = this.taskFacts(revision, unavailable ?? (revision ? undefined : "No final delivery"));
 			this.syncTasks(facts);
-			this.finalTasks = this.tasks.summary(facts);
+			// Pin board details to the same final delivery as results.json, including export failures.
+			this.finalTasks = { summary: this.tasks.summary(facts), snapshot: this.tasks.snapshot(facts) };
 		}
 		this.phase = outcome === "done" ? "done" : "stopped";
 		this.stall = undefined;
@@ -3182,7 +3190,7 @@ export class SwarmController implements SwarmSource {
 		};
 		const results: RunResults = {
 			...this.finalFacts,
-			...(this.finalTasks ? { tasks: this.finalTasks } : {}),
+			...(this.finalTasks ? { tasks: this.finalTasks.summary } : {}),
 			runId: this.runId,
 			swarm: this.plan.id,
 			goal: this.plan.goal,

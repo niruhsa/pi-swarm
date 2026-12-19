@@ -1,7 +1,8 @@
-// 7c: the full-screen board overlay with roster, posts and the selected message.
+// Full-screen board overlay.
 import { matchesKey } from "@earendil-works/pi-tui";
 import type { SwarmPolicy } from "../policy.ts";
 import { type BoardEntry, fullModelId, type MemberView, promptTokens, type SwarmSnapshot } from "../types.ts";
+import { BoardTasks } from "./board-tasks.ts";
 import {
 	cell,
 	clip,
@@ -27,9 +28,10 @@ export type BoardAction =
 	| { type: "nudge"; member: string }
 	| { type: "post" };
 
-type Pane = "posts" | "roster";
+type Pane = "posts" | "roster" | "tasks";
 
 export class BoardView {
+	private tasks: BoardTasks;
 	pane: Pane = "posts";
 	follow = true;
 	expanded = false;
@@ -43,6 +45,7 @@ export class BoardView {
 		private policy: SwarmPolicy,
 		sel?: number,
 	) {
+		this.tasks = new BoardTasks(snap);
 		this.sel = sel ?? snap.posts[snap.posts.length - 1]?.seq ?? 0;
 		if (sel !== undefined) this.follow = false;
 	}
@@ -50,6 +53,8 @@ export class BoardView {
 	/** Replace the snapshot; with follow on, the selection moves to the newest post. */
 	update(snap: SwarmSnapshot): void {
 		this.snap = snap;
+		this.tasks.update(snap);
+		if (!this.panes().includes(this.pane)) this.pane = "posts";
 		const visible = this.visiblePosts();
 		if (this.follow && visible.length) this.sel = visible[visible.length - 1]?.seq ?? this.sel;
 	}
@@ -64,7 +69,24 @@ export class BoardView {
 		return [undefined, ...this.snap.members.map((m) => m.id)];
 	}
 
-	handleInput(data: string): BoardAction | undefined {
+	private panes(): Pane[] {
+		const panes: Pane[] = ["posts", "roster"];
+		if (this.snap.tasks || this.snap.plan.tasks) panes.push("tasks");
+		return panes;
+	}
+
+	private nextPane(): Pane {
+		const panes = this.panes();
+		return panes[(panes.indexOf(this.pane) + 1) % panes.length]!;
+	}
+
+	handleInput(data: string, terminal?: { columns: number; rows: number }): BoardAction | undefined {
+		if (matchesKey(data, "tab")) {
+			this.pane = this.nextPane();
+			if (this.pane === "tasks") this.expanded = false;
+			return undefined;
+		}
+		if (this.pane === "tasks") return this.tasks.handleInput(data, terminal);
 		const posts = this.visiblePosts();
 		const idx = posts.findIndex((p) => p.seq === this.sel);
 		const members = this.snap.members;
@@ -75,9 +97,7 @@ export class BoardView {
 			}
 			return { type: "close" };
 		}
-		if (matchesKey(data, "tab")) {
-			this.pane = this.pane === "posts" ? "roster" : "posts";
-		} else if (matchesKey(data, "up") || data === "k") {
+		if (matchesKey(data, "up") || data === "k") {
 			if (this.expanded) this.msgScroll = Math.max(0, this.msgScroll - 1);
 			else if (this.pane === "roster") this.rosterSel = Math.max(0, this.rosterSel - 1);
 			else if (idx > 0) {
@@ -125,6 +145,7 @@ export class BoardView {
 	}
 
 	render(kit: RenderKit, width: number, rows: number): string[] {
+		if (this.pane === "tasks") return this.tasks.render(kit, width, rows, this.nextPane());
 		const t = kit.theme;
 		const clock = kit.clock ?? defaultClock;
 		const snap = this.snap;
@@ -214,7 +235,7 @@ export class BoardView {
 			];
 		const items: [string, string][] = [
 			["esc", "back"],
-			["tab", this.pane === "posts" ? "roster" : "posts"],
+			["tab", this.nextPane()],
 			["↑↓", "select"],
 			["enter", narrow ? "open" : "expand"],
 			["f", "follow"],

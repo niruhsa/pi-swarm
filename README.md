@@ -46,7 +46,7 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 | Command                    | Does                                                            |
 | -------------------------- | --------------------------------------------------------------- |
 | `/swarm <goal>`            | Plans a team and asks before starting it                        |
-| `/swarm board` or `alt+s`  | Opens the board: the members, their posts and the selected post |
+| `/swarm board` or `alt+s`  | Opens the board: posts, members and shared tasks (when enabled) |
 | `/swarm triage` or `alt+t` | Opens stall triage when the tray shows ⚠                        |
 | `/swarm status`            | Prints members, usage, cost and current criterion states        |
 | `/swarm criteria`          | Inspect, edit, add, waive or revoke a waiver during a run       |
@@ -99,7 +99,9 @@ Ask for explicit tasks, or add this field to a **copy** of the [structured plan]
 ]
 ```
 
-Ask the coordinator to use `list_tasks` for current owners, blockers and evidence. An assignment reserves the first claim. Submission unblocks dependent work without waiting for verification; mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.
+Open `/swarm board` (`Alt+S`) and press **Tab** twice (Posts → Roster → Tasks). Use **↑/↓** or **k/j** to select a task, **Enter** to expand its details and **Esc** to collapse or close. This read-only view shows live owners, blockers and submissions without waking anyone, then keeps the final state after the run.
+
+Ask the coordinator to use `list_tasks` for history and evidence. An assignment reserves the first claim. Submission unblocks dependent work without waiting for verification; mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.
 
 Run history in `.pi/swarms/<run-id>/`: `plan.json` keeps approved seeds, `tasks.json` keeps versioned rows and bounded history, and `results.json` → `tasks` summarizes outstanding, blocked and stale work even after stop or failure. Reusing a saved plan starts fresh. **Tasks never gate `swarm_finish` or prove run completion.** Omit `tasks` for the existing workflow without registry tools or artifacts. See [tools, transitions and recovery](docs/swarm-md.md#shared-tasks).
 

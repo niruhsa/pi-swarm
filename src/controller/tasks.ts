@@ -73,6 +73,7 @@ export interface TaskFacts extends Delivery {
 	open?: readonly Finding[];
 }
 export type TaskSummary = ReturnType<TaskRegistry["summary"]>;
+export type TaskSnapshot = ReturnType<TaskRegistry["snapshot"]>;
 const HISTORY = 16;
 const submitted = (s: TaskState) => s === "review" || s === "verified" || s === "done";
 const reason = (text?: string) => {
@@ -272,9 +273,10 @@ export class TaskRegistry {
 				{ assessmentId: id, criterionId, criterionRevision, kind, revision, attemptIds, current: a.assessmentCurrent },
 			];
 		});
+		return { ...row, ...(results?.length ? { results } : {}), ...this.status(row, delivery, rows) };
+	}
+	private status(row: Row, delivery: Delivery, rows: Row[]) {
 		return {
-			...row,
-			...(results?.length ? { results } : {}),
 			ownerAvailable: row.owner ? this.available(row.owner) : undefined,
 			waitingOn: waitingOn(row, rows),
 			stale:
@@ -282,18 +284,47 @@ export class TaskRegistry {
 			trackingOnly: !row.criteria?.length || (!!row.submission && !row.submission.revision),
 		};
 	}
+	/** Reads project freshness without a write, notice or new turn. Never project an unsaved promotion. */
+	private project(facts: TaskFacts) {
+		return this.state.rows.map((row) => {
+			const next = reconcile(row, facts, true);
+			if (this.failure && next !== row && next.state === "verified")
+				return { ...next, state: "review" as const, verdict: undefined, staleProof: true };
+			return next;
+		});
+	}
+	/** Detached board data only: don't copy history, raw errors or the evidence ledger on every refresh. */
+	snapshot(facts: TaskFacts) {
+		const all = this.project(facts);
+		const rows = all.map((row) => {
+			const { submission } = row;
+			return {
+				id: row.id,
+				description: row.description,
+				state: row.state,
+				version: row.version,
+				owner: row.owner,
+				dependsOn: row.dependsOn,
+				blocker: row.blocker,
+				criteria: row.criteria,
+				files: row.files,
+				gapIds: row.gapIds,
+				findingIds: Object.keys(row.openFindings),
+				...this.status(row, facts, all),
+				submission: submission && {
+					actor: submission.actor,
+					note: submission.note,
+					revision: submission.revision?.token,
+					contributions: submission.contributions,
+				},
+			};
+		});
+		return structuredClone({ serial: this.serial, gap: !!this.failure, rows });
+	}
 	list(actor: string, filter: Filter, facts?: TaskFacts) {
 		const owner = filter.owner === "mine" ? actor : filter.owner;
 		const delivery = { revision: facts?.revision, unavailable: facts?.unavailable };
-		// Reads project freshness without a write, notice or new turn. Never project an unsaved promotion.
-		const all = facts
-			? this.state.rows.map((row) => {
-					const next = reconcile(row, facts, true);
-					if (this.failure && next !== row && next.state === "verified")
-						return { ...next, state: "review" as const, verdict: undefined, staleProof: true };
-					return next;
-				})
-			: this.state.rows;
+		const all = facts ? this.project(facts) : this.state.rows;
 		const rows = all.filter(
 			(t) =>
 				(!filter.id || t.id === filter.id) &&
