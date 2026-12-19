@@ -97,6 +97,7 @@ export const checkoutWarning = (r: Ended): string =>
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
+	reviewCandidate?(signal?: AbortSignal): Promise<{ candidateId: string; duplicate: boolean; warning?: string }>;
 	listAcceptance?(): Promise<AcceptanceSnapshot>;
 	amendAcceptance?(change: Amendment): string;
 	snapshot(): SwarmSnapshot;
@@ -351,9 +352,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (
 				live &&
 				(snap?.phase === "done" || snap?.phase === "stopped") &&
-				pi.getActiveTools().includes("list_acceptance")
+				pi.getActiveTools().some((t) => t === "list_acceptance" || t === "swarm_review_candidate")
 			)
-				pi.setActiveTools(pi.getActiveTools().filter((tool) => tool !== "list_acceptance"));
+				pi.setActiveTools(
+					pi.getActiveTools().filter((tool) => tool !== "list_acceptance" && tool !== "swarm_review_candidate"),
+				);
 			const ctx = uiCtx;
 			if (!ctx?.hasUI) return;
 			if (!snap || snap.phase === "stopped" || snap.phase === "done") {
@@ -751,6 +754,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					...pi.getActiveTools(),
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
+					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);
 			trayHidden = false;
@@ -924,6 +928,39 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!s) throw new Error("No swarm is running");
 			return s;
 		};
+
+		pi.registerTool({
+			name: "swarm_review_candidate",
+			label: "Nominate integrated delivery",
+			defaultActive: false,
+			description:
+				"Nominate the current integrated delivery for independent review and verification. After fixes or scope edits nominate again. End your turn to free a slot.",
+			parameters: Type.Object({}, { additionalProperties: false }),
+			executionMode: "sequential",
+			async execute(_id, params, signal) {
+				const swarm = needLive();
+				if (
+					!swarm.reviewCandidate ||
+					turnEnd ||
+					Object.keys(params).length ||
+					!swarm.snapshot().plan.members.some((m) => m.role === "reviewer")
+				)
+					throw new Error("No active review nomination available");
+				try {
+					const result = await swarm.reviewCandidate(signal);
+					if (!result.duplicate)
+						return {
+							content: text(`Nominated ${result.candidateId} for both lanes. End your turn. ${result.warning ?? ""}`),
+							details: result,
+						};
+					const w = waited(`${result.candidateId} already nominated.`);
+					return { content: text(w.note), details: result, terminate: w.endTurn };
+				} catch (err) {
+					const w = waited(`Nomination refused: ${(err as Error).message}`);
+					return { content: text(w.note), details: {}, terminate: w.endTurn };
+				}
+			},
+		});
 
 		pi.registerTool({
 			name: "list_acceptance",

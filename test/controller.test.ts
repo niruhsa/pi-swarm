@@ -23,6 +23,7 @@ import {
 	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
+import * as planning from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -1468,6 +1469,147 @@ describe("SwarmController with real Pi children", () => {
 			mandatory: true,
 			verification: { procedure: "check output", checkIds: ["probe"] },
 		};
+		function reviewed(folder = false) {
+			const p = folder ? folderPlan() : plan();
+			p.members.push({
+				id: "inspect",
+				role: "reviewer",
+				workspace: { kind: folder ? "folder" : "readonly" },
+				brief: "Inspect edge cases",
+			});
+			p.checks = [check];
+			p.criteria = [criterion];
+			// Until R4 activate only inside this test, retaining all layout and roster validation.
+			const validate = planning.preflight;
+			vi.spyOn(planning, "preflight").mockImplementation((input) => validate(input, false));
+			return p;
+		}
+
+		it.each([1, 2])(
+			"binds both lanes before first RPC, honoring %i available turns and repeated nomination",
+			async (maxActiveTurns) => {
+				const cwd = repo();
+				const c = controller(cwd, { maxActiveTurns }, [], undefined, undefined, { plan: reviewed() });
+				const starts: string[] = [];
+				let release!: () => void;
+				const barrier = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				hook = (r) => {
+					if (r.member === "worker-1") return { tool: r.step ? "swarm_wait" : "read_board" };
+					if (!r.step) {
+						starts.push(`${r.member} ${r.lastUser}`);
+						return { tool: r.member === "inspect" ? "swarm_wait" : "read_board", waitFor: barrier };
+					}
+					return r.step === 1 && r.member === "verifier" ? runCheck : { tool: "swarm_wait" };
+				};
+				try {
+					await c.start();
+					await until(() => parked(c, "worker-1"));
+					c.post({ text: "@inspect @verifier discussion only" });
+					await expect(c.reviewCandidate()).rejects.toThrow(/landed/);
+					expect(starts).toEqual([]);
+					const head = landFile(cwd, c.branch, "probe.cjs", "console.log(5)");
+					const [first, again] = await Promise.all([c.reviewCandidate(), c.reviewCandidate()]);
+					expect(first).toEqual(again);
+					expect(await c.reviewCandidate()).toMatchObject({ duplicate: true, candidateId: first.candidateId });
+					await until(() => starts.length === maxActiveTurns);
+					expect(starts[0]).toContain("inspect candidateId=C-1");
+					release();
+					await until(() => parked(c, "inspect") && parked(c, "verifier"));
+					expect(starts).toHaveLength(2);
+					expect(starts[1]).toContain("verifier candidateId=C-1");
+					expect(starts[1]).toContain(head);
+					const receipt = JSON.parse(readFileSync(join(c.runDir, "evidence.jsonl"), "utf8").trim().split("\n").at(-1)!);
+					expect(receipt).toMatchObject({
+						candidateId: "C-1",
+						assignmentId: "L-2",
+						status: "passed",
+						revision: { commit: head },
+					});
+				} finally {
+					release();
+				}
+			},
+			60000,
+		);
+
+		it("drops queued stale assignments when HEAD advances between admissions and on scope edits", async () => {
+			const cwd = repo();
+			const c = controller(cwd, { maxActiveTurns: 1 }, [], undefined, undefined, { plan: reviewed() });
+			let release!: () => void;
+			const barrier = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const starts: string[] = [];
+			hook = (r) => {
+				if (r.member === "worker-1") return { tool: r.step ? "swarm_wait" : "read_board" };
+				if (!r.step) starts.push(r.lastUser);
+				return { tool: "swarm_wait", waitFor: barrier };
+			};
+			try {
+				await c.start();
+				await until(() => parked(c, "worker-1"));
+				landFile(cwd, c.branch, "probe.cjs", "one");
+				await c.reviewCandidate();
+				await until(() => starts.length === 1);
+				landFile(cwd, c.branch, "probe.cjs", "two");
+				release();
+				await until(() => c.board.entries.some((e) => e.text.includes("C-1 stale")));
+				expect(starts).toHaveLength(1);
+				c.setCoordinatorBusy(true);
+				expect(await c.reviewCandidate()).toMatchObject({ candidateId: "C-2" });
+				const view = await c.listAcceptance();
+				c.amendAcceptance({
+					runId: c.runId,
+					serial: view.serial,
+					criteriaVersion: 1,
+					criterionId: "AC-1",
+					criterionRevision: 1,
+					action: "edit",
+					criterion: { ...criterion, expected: "two" },
+				});
+				expect(c.board.entries.filter((e) => e.text.includes("C-2 stale"))).toHaveLength(1);
+				expect(await c.reviewCandidate()).toMatchObject({ candidateId: "C-3" });
+			} finally {
+				release();
+			}
+		}, 60000);
+
+		it("keeps swarm_wait on the original unborn-base nomination and invalidates it when the team moves", async () => {
+			const cwd = mkdtempSync(join(tmpdir(), "review-unborn-"));
+			for (const args of [
+				["init", "-q"],
+				["config", "user.name", "t"],
+				["config", "user.email", "t@example.org"],
+			])
+				execFileSync("git", args, { cwd });
+			writeFileSync(join(cwd, "seed"), "base");
+			const c = controller(cwd, {}, [], undefined, undefined, { plan: { ...reviewed(), snapshot: true } });
+			let next = "",
+				reply = "";
+			hook = (r) => {
+				if (r.member === "inspect") return { tool: "swarm_wait" };
+				if (!r.step) return { tool: "read_board" };
+				if (r.member === "verifier" && r.step === 1) {
+					next = landFile(cwd, c.branch, "probe.cjs", "two");
+					c.post({ text: "@verifier new handoff" });
+				}
+				if (r.member === "verifier" && r.step === 2) reply = JSON.stringify(r.messages.at(-1));
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => parked(c, "worker-1"));
+			landFile(cwd, c.branch, "probe.cjs", "one");
+			await c.reviewCandidate();
+			await until(() => !!reply);
+			expect(reply).toContain("C-1");
+			expect(reply).not.toContain(next);
+			c.runMonitor();
+			await until(() => c.board.entries.some((e) => e.text.includes("C-1 stale")));
+			expect(readFileSync(join(cwd, "seed"), "utf8")).toBe("base");
+		}, 60000);
+
 		async function checked(
 			kind: "git" | "folder" | "unborn" = "git",
 			code = "console.log('ok')",

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { printable } from "../plan.ts";
 import type { DeliveryRevision } from "../types.ts";
 import { bounded, Scope } from "./executor.ts";
 import { generated } from "./folders.ts";
@@ -44,7 +45,14 @@ async function parents(root: string, rel: string, scope: Scope) {
 }
 
 /** Open without following links, stream fixed-size chunks, and copy from that same handle if requested. */
-async function fingerprint(root: string, rel: string, scope: Scope, dest?: string, gitHash?: string): Promise<string> {
+async function fingerprint(
+	root: string,
+	rel: string,
+	scope: Scope,
+	dest?: string,
+	gitHash?: string,
+	collect?: (chunk: Buffer) => void,
+): Promise<string> {
 	await parents(root, rel, scope);
 	const path = join(root, rel);
 	const file = await scope.wait(open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
@@ -68,6 +76,7 @@ async function fingerprint(root: string, rel: string, scope: Scope, dest?: strin
 				throw new Error(`Unsupported LFS input: ${rel}`);
 			size += bytesRead;
 			hash.update(chunk);
+			collect?.(chunk);
 			if (out) await scope.wait(out.writeFile(chunk));
 		}
 		if (size !== st.size) throw new Error(`Changed during read: ${rel}`);
@@ -112,6 +121,30 @@ function conflicts(files: Input[]): string | undefined {
 		}
 	}
 }
+
+// Neither the review diff nor the source view ever consults an agent's mutable working directory.
+export interface ReviewFile {
+	blob?: string;
+	bytes?: Buffer;
+	owners: string[];
+	fingerprint: string;
+}
+export interface ReviewView {
+	diff: string;
+	base: Map<string, ReviewFile>;
+	current: Map<string, ReviewFile>;
+}
+const REVIEW_LIMIT = 4 * 1024 * 1024;
+export function reviewPath(path: string) {
+	if (
+		!printable(path, 1024) ||
+		/[:\\]/.test(path) ||
+		path.split("/").some((s) => !s || s === "." || s === ".." || s.toLowerCase() === ".git")
+	)
+		throw new Error("Unsupported candidate-relative path");
+	return path;
+}
+const text = (bytes: Buffer) => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
 
 export class CandidateProvider {
 	private epoch = 0;
@@ -195,6 +228,100 @@ export class CandidateProvider {
 		if (c.gaps.length) throw new Error(c.gaps.map((g) => g.reason).join("; "));
 		if (expected && expected.token !== c.revision.token) throw new Error("Delivery changed; request a fresh check");
 		return c;
+	}
+
+	/** Capture the full diff or fail explicitly. Folder bytes come from the same verified file handles as the manifest. */
+	async reviewView(c: Candidate, previous: ReviewView | undefined, scope: Scope): Promise<ReviewView> {
+		scope.check();
+		if (this.unsafe || c.gaps.length || !this.current(c.revision)) throw new Error("Stale or unavailable delivery");
+		const src = this.source;
+		let diff: string;
+		let base = new Map<string, ReviewFile>();
+		let current = new Map<string, ReviewFile>();
+		if ("git" in src && c.revision.kind === "git") {
+			const git = (...args: string[]) => scope.git(src.git, this.runDir, ...args);
+			const tree = async (sha: string) => {
+				const files = new Map<string, ReviewFile>();
+				for (const row of (await git("ls-tree", "-rz", sha)).split("\0")) {
+					if (!row) continue;
+					const item = /^(\d+) blob ([a-f0-9]+)\t(.+)$/s.exec(row);
+					if (!item) throw new Error("Unsupported review tree entry");
+					files.set(reviewPath(item[3]!), { blob: item[2], fingerprint: `${item[1]}:${item[2]}`, owners: [] });
+				}
+				return files;
+			};
+			base = await tree(src.base);
+			current = await tree(c.revision.commit);
+			diff = await git(
+				"diff",
+				"--no-ext-diff",
+				"--no-textconv",
+				"--no-color",
+				"--no-renames",
+				"--full-index",
+				"--ignore-submodules=none",
+				"--src-prefix=a/",
+				"--dst-prefix=b/",
+				src.base,
+				c.revision.commit,
+				"--",
+			);
+		} else if ("folders" in src) {
+			base = previous?.current ?? base;
+			let size = 0;
+			for (const f of c.files) {
+				const path = reviewPath(f.path);
+				const copy = current.get(path);
+				if (copy) {
+					copy.owners.push(f.owner);
+					continue;
+				}
+				const chunks: Buffer[] = [];
+				const fp = await fingerprint(join(src.folders, f.owner), path, scope, undefined, undefined, (chunk) => {
+					size += chunk.length;
+					if (size > REVIEW_LIMIT) throw new Error("Merged review input exceeds 4 MiB");
+					chunks.push(Buffer.from(chunk));
+				});
+				if (fp !== f.fingerprint) throw new Error(`Source changed during review capture: ${path}`);
+				current.set(path, { bytes: Buffer.concat(chunks), owners: [f.owner], fingerprint: fp });
+			}
+			const sections: string[] = [];
+			for (const path of [...new Set([...base.keys(), ...current.keys()])].sort()) {
+				const file = current.get(path),
+					old = base.get(path);
+				if (!file) {
+					sections.push(`Deleted since previous nomination: ${path} ${old!.fingerprint}`);
+					continue;
+				}
+				const change = !old
+					? "added"
+					: old.fingerprint === file.fingerprint && old.owners.join() === file.owners.join()
+						? "unchanged"
+						: "modified";
+				const bytes = file.bytes!;
+				sections.push(
+					`+++ ${path} (${change}; ${file.fingerprint})\n${bytes.includes(0) ? `Binary file, ${bytes.length} bytes` : text(bytes)}`,
+				);
+			}
+			diff = sections.join("\n");
+		} else throw new Error("Wrong source type");
+		if (Buffer.byteLength(diff) > REVIEW_LIMIT) throw new Error("Review diff exceeds 4 MiB; incomplete");
+		await this.ready(scope, c.revision);
+		return { diff, base, current };
+	}
+
+	async reviewSource(view: ReviewView, path: string, side: "base" | "current", scope: Scope) {
+		scope.check();
+		const file = view[side].get(reviewPath(path));
+		if (!file) throw new Error("Path not found on that side of the candidate");
+		if (file.bytes) {
+			if (file.bytes.includes(0)) throw new Error("Binary source; use the diff summary");
+			return text(file.bytes);
+		}
+		if (!file.blob || !("git" in this.source)) throw new Error("Unsupported source");
+		const content = await scope.git(this.source.git, this.runDir, "cat-file", "blob", file.blob);
+		if (content.includes("\0")) throw new Error("Binary source; use the diff summary");
+		return content;
 	}
 
 	/** root is a newly allocated, private directory owned by this job. */

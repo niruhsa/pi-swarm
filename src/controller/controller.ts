@@ -41,7 +41,7 @@ import {
 	matches,
 	type VerificationSummary,
 } from "./completion.ts";
-import { bounded } from "./executor.ts";
+import { bounded, Scope } from "./executor.ts";
 import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
 	addScratchWorktree,
@@ -61,6 +61,7 @@ import {
 } from "./git.ts";
 import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
+import { type Assignment, Review } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 import { Verification } from "./verification.ts";
 
@@ -128,6 +129,8 @@ interface Member {
 	generation: number;
 	capability?: string;
 	admitted?: number;
+	bound?: Assignment;
+	preparing?: Scope;
 	changing?: Promise<string>;
 	queued: boolean;
 	turnActive: boolean;
@@ -481,6 +484,8 @@ export class SwarmController implements SwarmSource {
 	private unavailable?: string;
 	private observing?: Promise<void>;
 	private lane?: JudgmentLane;
+	private review?: Review;
+	private nominating?: { scope: Scope; result: Promise<{ candidateId: string; duplicate: boolean; warning?: string }> };
 	private judgment?: Judgment;
 	private accepted?: Assessment;
 	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance">;
@@ -762,6 +767,8 @@ export class SwarmController implements SwarmSource {
 			Object.defineProperty(plan, "criteria", { value: approved.criteria, writable: false, configurable: false });
 			this.acceptance = new Acceptance(this.runDir, plan);
 		}
+		const reviewer = plan.members.find((m) => m.role === "reviewer");
+		if (reviewer) this.review = new Review(reviewer.id, this.verifierId, this.runDir);
 		try {
 			this.acceptance?.initialize();
 			this.startup = this.startMembers(plan);
@@ -845,7 +852,9 @@ export class SwarmController implements SwarmSource {
 			if (this.closing) throw new Error("Swarm stopped during startup");
 			let cwd = this.root;
 			let worktree: Worktree | undefined;
-			if (pm.workspace.kind === "worktree") {
+			if (pm.role === "reviewer") {
+				cwd = join(this.runDir, "scratch", pm.id);
+			} else if (pm.workspace.kind === "worktree") {
 				worktree = await addWorktree(this.root, this.runDir, pm.id, pm.workspace.branch!, this.commit!);
 				cwd = worktree.path;
 			} else if (pm.workspace.kind === "folder") {
@@ -976,9 +985,11 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) + this.verificationBrief(m),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
-			...(m.plan.workspace.kind === "readonly" || (this.verification && m.plan.role === "verifier")
-				? ["--exclude-tools", READONLY_EXCLUDED.join(",")]
-				: []),
+			...(m.plan.role === "reviewer"
+				? ["--no-builtin-tools", "--no-mcp", "--no-context-files"]
+				: m.plan.workspace.kind === "readonly" || (this.verification && m.plan.role === "verifier")
+					? ["--exclude-tools", READONLY_EXCLUDED.join(",")]
+					: []),
 		];
 		const gen = m.generation;
 		m.capability = plan.checks?.length ? randomBytes(32).toString("hex") : undefined;
@@ -996,7 +1007,8 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_CAPABILITY: m.capability,
 				PI_SWARM_VERIFICATION:
 					this.verification && m.plan.role === "verifier" ? (this.acceptance ? "criteria" : "standalone") : undefined,
-				PI_SWARM_ACCEPTANCE: this.acceptance ? "1" : undefined,
+				PI_SWARM_ACCEPTANCE: this.acceptance && m.plan.role !== "reviewer" ? "1" : undefined,
+				PI_SWARM_REVIEWER: m.plan.role === "reviewer" ? "1" : undefined,
 				PI_SWARM_TOOLS: join(this.runDir, "tools.json"),
 				// A private temp folder: the member may write there and nowhere else outside its workspace.
 				PI_SWARM_SCRATCH: scratch,
@@ -1091,6 +1103,95 @@ export class SwarmController implements SwarmSource {
 		return guard;
 	}
 
+	private isLane(m: Member) {
+		return !!this.review && (m.plan.role === "reviewer" || m.plan.role === "verifier");
+	}
+
+	private invalidateReview(reason: string, notify = true) {
+		const text = this.review?.invalidate(reason);
+		if (!text) return;
+		for (const m of this.members.values()) {
+			if (!this.isLane(m)) continue;
+			this.queue = this.queue.filter((id) => id !== m.plan.id);
+			m.queued = false;
+			const prompted = m.admitted;
+			this.cancelMember(m, reason);
+			if (prompted && m.child) void bounded(m.child.abort(), 1500).catch(() => {});
+		}
+		if (notify && this.live()) this.notice(text, ["coordinator"]);
+		return text;
+	}
+
+	private reconcileReview() {
+		const n = this.review?.current;
+		if (
+			n &&
+			this.live() &&
+			(!this.provider?.current(n.revision) || n.criteriaVersion !== this.acceptance?.criteriaVersion)
+		)
+			this.invalidateReview("Delivery or criteria changed");
+	}
+
+	private assertBound(m: Member) {
+		const a = m.bound;
+		if (!a || this.review?.assigned(m.plan.id) !== a || a.generation !== m.generation || !this.live())
+			throw new Error("Expired or missing review assignment");
+		const n = this.review.current!;
+		if (n.criteriaVersion !== this.acceptance?.criteriaVersion || !this.provider?.current(n.revision))
+			throw new Error("Stale review candidate");
+		return n;
+	}
+
+	/** Coordinator-only tool, deliberately no revision, command or path input. */
+	async reviewCandidate(signal?: AbortSignal) {
+		const review = this.review,
+			provider = this.provider,
+			a = this.acceptance;
+		if (!review || !a || !provider || !this.live() || this.finishing) throw new Error("No active review-enabled swarm");
+		signal?.throwIfAborted();
+		if (this.nominating) return this.nominating.result;
+		const version = a.criteriaVersion;
+		const scope = new Scope(30000, () => {
+			if (!this.live() || this.finishing || a.criteriaVersion !== version) throw new Error("Nomination superseded");
+		});
+		const cancel = () => scope.cancel("Nomination cancelled");
+		signal?.addEventListener("abort", cancel, { once: true });
+		const result = review
+			.capture(
+				provider,
+				scope,
+				version,
+				a.definitions,
+				(id) => this.members.get(id)!.generation,
+				() => this.invalidateReview("Superseded by fresh nomination", false),
+			)
+			.then((r) => {
+				if (r.duplicate || !this.live() || review.current?.candidateId !== r.candidateId) return r;
+				const warning = this.notice(
+					`${r.candidateId} nominated at ${review.current.revision.token} · criteria v${version} for independent review and verification`,
+				);
+				this.wake(review.reviewer);
+				this.wake(review.verifier);
+				return { ...r, warning };
+			})
+			.catch((err: Error) => {
+				if (this.live()) {
+					this.reconcileReview();
+					review.failure = err.message;
+					this.notice(`Review nomination incomplete: ${err.message}`);
+				}
+				throw err;
+			})
+			.finally(() => {
+				signal?.removeEventListener("abort", cancel);
+				if (scope.unsafe) provider.unsafe = true;
+				scope.close();
+				this.nominating = undefined;
+			});
+		this.nominating = { scope, result };
+		return result;
+	}
+
 	/** Refresh independently of board cursors. Rendering a snapshot never initiates I/O. */
 	private refreshAcceptance(): Promise<void> {
 		if (!this.acceptance || !this.provider || !this.live()) return Promise.resolve();
@@ -1109,6 +1210,7 @@ export class SwarmController implements SwarmSource {
 			)
 			.finally(() => {
 				this.observing = undefined;
+				this.reconcileReview();
 				if (this.live()) this.emit();
 			});
 		return this.observing;
@@ -1128,7 +1230,11 @@ export class SwarmController implements SwarmSource {
 		if (!event) return "Criteria unchanged";
 		const recipients = new Set(event.recipients);
 		let warning: string | undefined;
+		let stale: string | undefined;
 		if (event.scope) {
+			this.nominating?.scope.cancel("Approved scope changed");
+			stale = this.invalidateReview("Approved scope changed", false);
+			if (this.review) recipients.add("coordinator");
 			try {
 				for (const id of this.opts.onScopeChange?.(event.scope) ?? []) recipients.add(id);
 			} catch {
@@ -1136,7 +1242,7 @@ export class SwarmController implements SwarmSource {
 				this.opts.onNotice?.(warning);
 			}
 		}
-		const boardWarning = this.notice(event.text, [...recipients]);
+		const boardWarning = this.notice(stale ? `${stale} ${event.text}` : event.text, [...recipients]);
 		this.emit();
 		return boardWarning ?? warning ?? event.text;
 	}
@@ -1144,7 +1250,9 @@ export class SwarmController implements SwarmSource {
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
 		const v = this.verification;
-		const actor = { actor: m.plan.id, generation: m.generation };
+		const binding = m.bound ? { candidateId: m.bound.candidateId, assignmentId: m.bound.assignmentId } : {};
+		const actor = { actor: m.plan.id, generation: m.generation, ...binding };
+		if (m.plan.role === "reviewer") throw new Error("Reviewer cannot operate verifier or acceptance tools");
 		if (req.op === "list_acceptance") {
 			const acceptance = await this.listAcceptance();
 			guard();
@@ -1196,7 +1304,10 @@ export class SwarmController implements SwarmSource {
 					capture: this.acceptance
 						? (revision) => {
 								this.observed = revision;
-								return this.acceptance!.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required);
+								return {
+									...this.acceptance!.capture(req.checkId, v.checks.find((c) => c.id === req.checkId)!.required),
+									...binding,
+								};
 							}
 						: undefined,
 				})
@@ -1243,10 +1354,18 @@ export class SwarmController implements SwarmSource {
 	private handle: BoardHandler = async (member, req, capability) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
-		const guard = this.plan.checks?.length ? this.fence(m, capability) : undefined;
+		const turn = this.plan.checks?.length ? this.fence(m, capability) : undefined;
+		const guard =
+			turn && this.isLane(m)
+				? () => {
+						turn();
+						this.assertBound(m);
+					}
+				: turn;
+		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
-			return this.operation(m, req, guard);
+			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
 		if (req.op === "post") {
 			this.board.checkRules(member, req.draft.text ?? "");
@@ -1266,6 +1385,10 @@ export class SwarmController implements SwarmSource {
 			const note = await this.signOffNote(entry);
 			return note ? { entry, note } : { entry };
 		}
+		if (m.plan.role === "reviewer") {
+			if (req.op === "park") return { parked: true, unread: [] };
+			throw new Error("Open read_review_candidate diff page 0 before reading discussion");
+		}
 		if (req.op === "read") {
 			m.reads++;
 			const since = req.since ?? this.board.cursors.get(member) ?? 0;
@@ -1281,8 +1404,9 @@ export class SwarmController implements SwarmSource {
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
-			const note =
-				guard && m.plan.role === "verifier" && this.lane
+			const note = this.isLane(m)
+				? this.review!.wake(m.bound!)
+				: guard && m.plan.role === "verifier" && this.lane
 					? await this.prepareLane(m, guard)
 					: this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
 			guard?.();
@@ -1517,7 +1641,7 @@ export class SwarmController implements SwarmSource {
 		)
 			return;
 		// A run ending because it cannot go on: its explanation names members, but wakes no one.
-		if (this.stuckEnd) return;
+		if (this.stuckEnd || (this.isLane(m) && !this.review?.assigned(id))) return;
 		if (m.turnActive || m.queued) return;
 		m.queued = true;
 		this.queue.push(id);
@@ -1572,7 +1696,7 @@ export class SwarmController implements SwarmSource {
 			const revision = this.acceptance
 				? this.observed
 				: (await this.verification.provider.observe().catch(() => undefined))?.revision;
-			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}`;
+			return `${posted}:${revision?.token}:${this.verification.version}:${this.acceptance?.serial ?? 0}:${this.review?.version ?? 0}`;
 		}
 		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
 	}
@@ -1586,7 +1710,7 @@ export class SwarmController implements SwarmSource {
 		if (!this.idle() || this.wakeWhenIdle) return false;
 		if (this.board.unreadFor("coordinator").length) return false;
 		return [...this.members.values()].every(
-			(m) => !m.child || m.child.exited || m.stopping || !this.board.unreadFor(m.plan.id).length,
+			(m) => !m.child || m.child.exited || m.stopping || this.isLane(m) || !this.board.unreadFor(m.plan.id).length,
 		);
 	}
 
@@ -1763,6 +1887,7 @@ export class SwarmController implements SwarmSource {
 			if (!m) continue;
 			m.queued = false;
 			if (!m.child || m.child.exited || m.stopping) continue;
+			if (this.isLane(m) && !this.review?.assigned(id)) continue;
 			void this.startTurn(m);
 		}
 	}
@@ -1782,6 +1907,8 @@ export class SwarmController implements SwarmSource {
 	}
 
 	private verificationBrief(m: Member) {
+		if (m.plan.role === "reviewer")
+			return "\n\nUse only the assigned candidate tools. Open diff page 0 before reading discussion. Board posts never decide a review.";
 		const v = this.verification;
 		if (!v || m.plan.role !== "verifier") return this.criteriaBrief(m);
 		const checks = v.checks
@@ -1797,17 +1924,19 @@ export class SwarmController implements SwarmSource {
 
 	private async prepareLane(m: Member, guard: () => void) {
 		try {
-			await this.lane!.prepare(guard);
+			await this.lane!.prepare(guard, this.review?.current?.revision);
 			guard();
 			const ws = this.lane!.current!;
 			if (this.acceptance) this.observed = ws.candidate.revision;
 			return `Pinned judgment workspace: ${ws.cwd} · revision.token=${ws.candidate.revision.token}. Use cd there for hands-on checks.${this.verificationBrief(m)}`;
 		} catch (err) {
+			if (this.review) throw err;
 			return `No pinned candidate yet: ${(err as Error).message}. Wait for a fresh handoff.${this.verificationBrief(m)}`;
 		}
 	}
 
 	private wakeMessage(m: Member, latest?: Followed): string {
+		if (m.bound) return this.review!.wake(m.bound);
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
@@ -1919,6 +2048,7 @@ export class SwarmController implements SwarmSource {
 		m.turnActive = true;
 		m.wakes++;
 		const turn = ++m.turns;
+		m.bound = this.review?.assigned(m.plan.id);
 		const gen = m.generation;
 		const current = () => m.generation === gen && m.turns === turn && m.turnActive && !m.stopping && this.live();
 		m.state = "working";
@@ -1929,14 +2059,23 @@ export class SwarmController implements SwarmSource {
 		this.emit();
 		try {
 			const pinned = this.lane && m.plan.role === "verifier";
-			const note = pinned
-				? await this.prepareLane(m, () => {
-						if (!current()) throw new Error("Stale turn");
-					})
-				: "";
-			if (this.acceptance && !pinned) await this.refreshAcceptance();
-			const latest = pinned ? undefined : await this.followTeam(m);
-			if (!current()) return;
+			const guard = () => {
+				if (!current()) throw new Error("Stale turn");
+				if (this.isLane(m)) this.assertBound(m);
+			};
+			const note = pinned ? await this.prepareLane(m, guard) : "";
+			if (m.plan.role === "reviewer") {
+				const scope = new Scope(10000, guard);
+				m.preparing = scope;
+				try {
+					await this.provider!.ready(scope, this.assertBound(m).revision);
+				} finally {
+					scope.close();
+					m.preparing = undefined;
+				}
+			} else if (this.acceptance && !pinned) await this.refreshAcceptance();
+			const latest = pinned || m.bound ? undefined : await this.followTeam(m);
+			guard();
 			m.admitted = turn;
 			const r = await m.child!.prompt(this.wakeMessage(m, latest) + (note ? `\n\n${note}` : ""), false);
 			if (current() && r.disposition === "handled") m.turnActive = false;
@@ -1945,6 +2084,13 @@ export class SwarmController implements SwarmSource {
 			m.turnActive = false;
 			m.state = "waiting";
 			m.activity = `wake failed: ${(err as Error).message}`;
+			if (m.bound && this.review) {
+				this.reconcileReview();
+				if (this.review.assigned(m.plan.id) === m.bound) {
+					this.review.failure = m.activity;
+					this.notice(`${m.bound.candidateId} @${m.plan.id} ${m.activity}`, ["coordinator"]);
+				} else this.wake(m.plan.id);
+			}
 		}
 		this.pump();
 		this.emit();
@@ -2032,7 +2178,8 @@ export class SwarmController implements SwarmSource {
 		// A post that raced with parking still gets its wake, but only after a turn that read the
 		// board: a turn that failed before reading is left to the monitor's slower retry.
 		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
-		if (!m.stopping && progressed && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
+		if (m.bound && this.review?.assigned(m.plan.id) !== m.bound) this.wake(m.plan.id);
+		else if (!m.stopping && progressed && this.board.unreadFor(m.plan.id).length) this.wake(m.plan.id);
 		this.pump();
 		if (this.wakeWhenIdle && !this.ended && [...this.members.values()].every((x) => !x.turnActive && !x.queued)) {
 			this.wakeWhenIdle = false;
@@ -2063,7 +2210,10 @@ export class SwarmController implements SwarmSource {
 					state: m.state,
 					lastProgressAt: m.lastProgressAt,
 					failedCalls: m.failedCalls,
-					unread: this.board.unreadFor(m.plan.id),
+					unread:
+						this.isLane(m) && (!this.review?.assigned(m.plan.id) || m.plan.role === "reviewer")
+							? []
+							: this.board.unreadFor(m.plan.id),
 				})),
 			},
 			this.opts.rules ?? DEFAULT_RULES,
@@ -2133,6 +2283,8 @@ export class SwarmController implements SwarmSource {
 	async deliver(id: MemberId): Promise<string> {
 		const m = this.members.get(id);
 		if (!m?.child) return `@${id} has no session`;
+		if (this.isLane(m) && (!this.review?.assigned(id) || m.plan.role === "reviewer"))
+			return "Discussion deferred until candidate access";
 		const unread = this.board.unreadFor(id);
 		if (!unread.length) return `@${id} has nothing unread`;
 		if (!m.turnActive) {
@@ -2174,6 +2326,7 @@ export class SwarmController implements SwarmSource {
 
 	private cancelMember(m: Member, reason: string) {
 		m.admitted = undefined;
+		m.preparing?.cancel(reason);
 		if (m.plan.role === "verifier") {
 			this.verification?.cancel(reason);
 			this.lane?.cancel(reason);
@@ -2221,6 +2374,7 @@ export class SwarmController implements SwarmSource {
 				await m.child?.stop(2000);
 				return "Swarm is ending";
 			}
+			this.review?.replace(id, m.generation);
 			this.board.cursors.set(id, 0);
 			this.clearStall();
 			this.notice(`replaced @${id} with a fresh session`);
@@ -2290,6 +2444,7 @@ export class SwarmController implements SwarmSource {
 					gaps.push({ source: "readiness", id: m.plan.id, reason: `@${m.plan.id} is still working`, who: [] });
 		if (v.busy) gaps.push({ source: "readiness", id: "check", reason: "Executor still working", who: [] });
 		if (this.acceptance) this.observed = candidate?.revision;
+		if (!final) this.reconcileReview();
 		return assess(v, this.verifierId, candidate, gaps, {
 			judgment: this.judgment,
 			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
@@ -2469,6 +2624,7 @@ export class SwarmController implements SwarmSource {
 	/** Ends the run once: every caller shares the same shutdown and gets the same results. */
 	private shutdown(outcome: RunResults["outcome"], summary?: string): Promise<RunResults> {
 		this.closing = true;
+		this.nominating?.scope.cancel("Swarm ending");
 		this.ended ??= Promise.resolve().then(() => this.doShutdown(outcome, summary));
 		return this.ended;
 	}
@@ -2503,6 +2659,7 @@ export class SwarmController implements SwarmSource {
 		);
 		await Promise.allSettled(ms.map((m) => m.child?.stop(3000)));
 		await this.verification?.pending;
+		await this.nominating?.scope.finished;
 		await this.lane?.close();
 		this.accepted ??= await atStop;
 		for (const m of ms) {

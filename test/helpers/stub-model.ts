@@ -10,6 +10,8 @@ export type Call = { tool: string; args?: Record<string, unknown> };
 export type Step = ({ text: string } | Call | { batch: Call[] }) & {
 	/** Hold the reply this long, to keep a turn in flight. */
 	delayMs?: number;
+	/** RPC barrier for tests that require another lane to have started before replying. */
+	waitFor?: Promise<void>;
 };
 
 interface ChatMessage {
@@ -81,7 +83,9 @@ export class StubModel {
 				};
 				this.requests.push(r);
 				const reply = this.script(r);
-				setTimeout(() => this.send(res, json.model, reply), reply.delayMs ?? 0);
+				const send = () => setTimeout(() => this.send(res, json.model, reply), reply.delayMs ?? 0);
+				if (reply.waitFor) void reply.waitFor.then(send);
+				else send();
 			});
 		});
 		await new Promise<void>((r) => this.server?.listen(0, "127.0.0.1", () => r()));

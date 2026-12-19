@@ -41,7 +41,7 @@ export class JudgmentLane {
 			for (const root of this.roots)
 				this.warn(`Could not confirm termination; retained private verifier inputs: ${root}`);
 	}
-	async prepare(guard: () => void) {
+	async prepare(guard: () => void, expected?: DeliveryRevision) {
 		if (this.job || this.provider.unsafe) throw new Error("Verifier preparation unavailable");
 		const scope = new Scope(30000, guard);
 		this.job = scope;
@@ -51,7 +51,7 @@ export class JudgmentLane {
 			this.workspace = undefined;
 			if (previous) await this.discard(previous.root);
 			scope.check();
-			const candidate = await this.provider.ready(scope);
+			const candidate = await this.provider.ready(scope, expected);
 			this.roots.add(root);
 			await scope.wait(mkdir(root, { mode: 0o700 }));
 			const workspace = await this.provider.materialize(candidate, root, scope);
