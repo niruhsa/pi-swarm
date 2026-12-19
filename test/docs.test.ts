@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { buildPlan, hostedModelFrom, type PlanInput } from "../src/plan.ts";
+import { buildPlan, hostedModelFrom, type PlanInput, savedPlanInput } from "../src/plan.ts";
 
 const root = join(import.meta.dirname, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -124,6 +124,18 @@ describe("llama.cpp docs", () => {
 		for (const [alias, cmds] of byAlias) expect(cmds.size, alias).toBe(1);
 	});
 
+	it("corrections example approves both probes without importing prior issues", () => {
+		const raw = JSON.parse(read("docs/correction-smoke-plan.json"));
+		const model = hostedModelFrom({ id: MAC, provider: "llamacpp", contextWindow: 65536, maxTokens: 4096 });
+		const input = savedPlanInput({ ...raw, issues: ["BUG-1"], history: ["forged"] });
+		for (const git of [true, false]) {
+			const plan = buildPlan(input, model, { git });
+			expect(plan.corrections).toBe(true);
+			expect(plan).not.toHaveProperty("issues");
+			expect(plan.checks?.map((c) => c.id)).toEqual(["empty", "ordinary"]);
+			expect(buildPlan({ ...input, criteria: undefined }, model, { git })).toMatchObject({ corrections: true });
+		}
+	});
 	it("docs/smoke-plan.json builds, fits the Mac command's slots and maxActiveTurns, and mentions only its roster", () => {
 		const raw = JSON.parse(read("docs/smoke-plan.json")) as PlanInput;
 		const model = provider.models.find((m: { id: string }) => m.id === MAC);

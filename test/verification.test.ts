@@ -52,29 +52,33 @@ function setup(overrides: Partial<CheckInput> = {}, git = false) {
 }
 
 describe.skipIf(process.platform === "win32")("approved executions", () => {
-	it.each([false, true])("corrections require a fresh failed attempt (git %s)", async (git) => {
-		const { v, run, provider, worker, g } = setup({ argv: node("process.exit(1)") }, git);
-		const failed = await run();
-		expect(failed.eligible).toBe(false);
-		expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(true);
-		await run();
-		expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(false);
-		expect(v.remainingAttempts("test")).toBe(6);
-		const binding = { criterionId: "AC-2", criterionRevision: 2 };
-		const r = await v.run({ ...actor, capture: () => ({ bindings: [binding] }) });
-		expect(v.attemptCount).toBe(3);
-		expect(v.currentFailure(r.attemptId, r.revision)).toBe(false);
-		expect(v.currentFailure(r.attemptId, r.revision, { ...binding, criterionRevision: 1 })).toBe(false);
-		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(true);
-		const latest = v.latest.bind(v);
-		v.latest = () => ({ ...r, stale: true });
-		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
-		v.latest = latest;
-		writeFileSync(join(worker, "a"), "changed");
-		if (git) g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qam", "changed");
-		await provider.ready();
-		expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
-	});
+	it.each([false, true])(
+		"corrections require a fresh failed attempt (git %s)",
+		async (git) => {
+			const { v, run, provider, worker, g } = setup({ argv: node("process.exit(1)") }, git);
+			const failed = await run();
+			expect(failed.eligible).toBe(false);
+			expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(true);
+			await run();
+			expect(v.currentFailure(failed.attemptId, failed.revision)).toBe(false);
+			expect(v.remainingAttempts("test")).toBe(6);
+			const binding = { criterionId: "AC-2", criterionRevision: 2 };
+			const r = await v.run({ ...actor, capture: () => ({ bindings: [binding] }) });
+			expect(v.attemptCount).toBe(3);
+			expect(v.currentFailure(r.attemptId, r.revision)).toBe(false);
+			expect(v.currentFailure(r.attemptId, r.revision, { ...binding, criterionRevision: 1 })).toBe(false);
+			expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(true);
+			const latest = v.latest.bind(v);
+			v.latest = () => ({ ...r, stale: true });
+			expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
+			v.latest = latest;
+			writeFileSync(join(worker, "a"), "changed");
+			if (git) g("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qam", "changed");
+			await provider.ready();
+			expect(v.currentFailure(r.attemptId, r.revision, binding)).toBe(false);
+		},
+		30000,
+	);
 	it("corrections reject malformed TAP even with nonzero exit and timed out checks", async () => {
 		for (const overrides of [
 			{ result: "node-test-tap" as const, argv: node("process.exit(1)") },

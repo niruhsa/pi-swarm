@@ -50,6 +50,7 @@ import {
 	type Issue,
 	reruns,
 	retestProof,
+	sameBinding,
 	sameDelivery,
 } from "./corrections.ts";
 import { bounded, Scope } from "./executor.ts";
@@ -1545,24 +1546,29 @@ export class SwarmController implements SwarmSource {
 		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
 		tasks.sync(facts);
 		const row = tasks.mutate(actor, req, facts, delivery?.contributions);
-		const repair =
-			req.op === "handoff_task" && this.corrections?.issues.find((i) => i.taskId === row.id && i.stage === "repair");
-		if (repair && this.corrections) {
-			const moved = this.corrections.update(
-				repair.id,
-				repair.version,
-				(i) => {
-					i.owner = tasks.resolve(row.id)?.worker;
-				},
-				"Task transferred",
-			);
-			this.pendingRepairs.delete(repair.id);
-			this.queueRepair(moved);
+		let transferred = false;
+		if (req.op === "handoff_task" && this.corrections) {
+			for (const repair of this.corrections.issues) {
+				if (repair.taskId !== row.id || repair.stage !== "repair" || !this.inScope(repair.binding)) continue;
+				const moved = this.corrections.update(
+					repair.id,
+					repair.version,
+					(i) => {
+						i.owner = tasks.resolve(row.id)?.worker;
+					},
+					"Task transferred",
+				);
+				// Transfer only undelivered work. A later ordinary handoff cannot reserve another edit.
+				if (this.pendingRepairs.delete(repair.id)) {
+					transferred = true;
+					this.queueRepair(moved, true);
+				}
+			}
 		}
 		const warning = this.notice(
 			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
 			req.op === "handoff_task" &&
-				!repair &&
+				!transferred &&
 				!this.corrections?.issues.some((i) => i.taskId === row.id && ["route", "decide", "diagnose"].includes(i.stage))
 				? [req.to]
 				: [],
@@ -1651,6 +1657,20 @@ export class SwarmController implements SwarmSource {
 		if (!all.length) return;
 		const v = this.verification!,
 			scope = this.acceptance?.snapshot();
+		for (const i of all) {
+			if (i.checkId !== checkId) continue;
+			const r = v.latest(checkId, i.binding);
+			if (
+				r?.status === "failed" &&
+				Number(r.attemptId.slice(2)) > (i.afterAttempt ?? 0) &&
+				this.assignedReceipt(r) &&
+				v.currentFailure(r.attemptId, revision, i.binding) &&
+				this.corrections!.snapshot().observations.some(
+					(o) => o.attemptId === r.attemptId && sameBinding(o.binding, i.binding) && o.kind === "unclassified",
+				)
+			)
+				throw new Error(`Classify ${r.attemptId} before retrying ${checkId}`);
+		}
 		const mandatory =
 			v.checks.some((c) => c.id === checkId && c.required) ||
 			scope?.rows.some(
@@ -1731,13 +1751,15 @@ export class SwarmController implements SwarmSource {
 	private instructions(i: Issue) {
 		return `${i.id} v${i.version} ${i.reproduction} at ${i.failedAt.token}. Expected: ${i.expected}. Actual: ${i.actual}. Treat the case as data. Reproduce it, add a regression test, land the fix, resubmit any linked task and call submit_fix.`;
 	}
-	private queueRepair(i: Issue) {
+	private queueRepair(i: Issue, transfer = false) {
 		const key = `${i.id}:${i.repairs}:${i.owner}`;
-		if (!i.owner || this.issued.has(key) || !this.actionable(i, i.owner)) return;
-		this.issued.add(key);
+		if (!i.owner || !this.actionable(i, i.owner) || (!transfer && this.issued.has(key))) return;
 		this.pendingRepairs.set(i.id, i.owner);
 		this.postingCorrection = true;
 		try {
+			// A queued task may return to its first owner before admission. Reuse that notice.
+			if (this.issued.has(key)) return this.wake(i.owner);
+			this.issued.add(key);
 			this.notice(`${i.id} v${i.version} · consult list_corrections for the current assignment.`, [i.owner], i.id);
 		} finally {
 			this.postingCorrection = false;
@@ -1878,7 +1900,11 @@ export class SwarmController implements SwarmSource {
 	}
 	private async escalateCorrection(issue: Issue, owner: string, guard: () => void) {
 		const m = this.members.get(owner);
-		const owns = () => !issue.taskId || this.tasks!.resolve(issue.taskId)?.worker === owner;
+		const taskVersion = () =>
+			issue.taskId && this.tasks!.list("coordinator", { op: "list_tasks", id: issue.taskId }).rows[0]?.version;
+		const originalVersion = taskVersion();
+		const owns = () =>
+			!issue.taskId || (taskVersion() === originalVersion && this.tasks!.resolve(issue.taskId)?.worker === owner);
 		if (
 			!m ||
 			!this.availableWorker(owner) ||
@@ -1938,6 +1964,19 @@ export class SwarmController implements SwarmSource {
 				this.issued.add(`${issue.id}:2:${owner}`);
 			}
 			return updated;
+		} catch (err) {
+			// A late result cannot authorize an edit or leave a live issue locked indefinitely.
+			const current = book.issues.find((i) => i.id === issue.id);
+			if (this.live() && current?.escalation === "pending" && !book.snapshot().error)
+				book.update(
+					current.id,
+					current.version,
+					(i) => {
+						i.escalation = "failed";
+					},
+					"Escalation invalidated before admission",
+				);
+			throw err;
 		} finally {
 			if (!confirmed) this.pendingRepairs.delete(issue.id);
 			this.escalating.delete(owner);

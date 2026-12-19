@@ -19,6 +19,12 @@ On Linux or macOS, approve a nonempty `checks` list for controller-observed exec
 
 Each required check needs a passing latest receipt on current delivery. The verifier must separately judge real behavior and coverage on that same revision. Bash, board posts and a passing command alone cannot establish sufficiency. A rerun replaces the old attempt; a changed or unavailable delivery invalidates old evidence. Check `results.json` → `completion.status` and `completion.gaps`, even when `outcome` is `done`. A blocker, time limit or stop is not verification. `verification` records component facts, not a second completion decision.
 
+### Automated corrections
+
+With `corrections: true`, the verifier classifies failed approved checks against the pinned delivery. The controller records a confirmed mismatch as a run-local issue such as `BUG-1`. The worker reproduces the case, adds a regression test and hands off a changed commit or folder manifest. The verifier reruns the failing check before regressions and closes the issue only after judging the new evidence.
+
+A recurrence allows one independent diagnosis when a reviewer is available. The coordinator can then reassign the repair or request an approved escalation if supported. After two failed repairs the controller asks you for guidance. A replacement session, changed wording or new commit cannot reset the limit. See the [parser example](docs/correction-smoke-plan.json) and [recovery instructions](docs/swarm-md.md#automated-corrections).
+
 ## Structured acceptance criteria
 
 The planner proposes one observable outcome per requirement or regression. Compare these with your goal before Start. The [structured sum plan](docs/structured-smoke-plan.json) binds two outcomes to one approved check. Each has a stable ID, worker owner and required or optional flag. An `implemented` handoff does not establish correctness. The verifier compares actual behavior with each row and cites the latest passing attempts. Missing optional rows stay visible without blocking completion.
