@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { TaskRegistry } from "../src/controller/tasks.ts";
+import { type TaskFacts, TaskRegistry } from "../src/controller/tasks.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { buildPlan, type PlanInput, preflight, savedPlanInput } from "../src/plan.ts";
+import type { TaskOperation, TaskState } from "../src/task-tools.ts";
 import type { TaskDefinition } from "../src/types.ts";
 
 const task = { id: "T-1", description: "Build parser" };
@@ -131,6 +132,112 @@ describe("task transitions", () => {
 		r.mutate("dev", { ...complete, expectedVersion: 6 });
 		expect(list()[1]?.waitingOn).toEqual([]);
 	});
+	it("accepts only the specified actions at each state; current proof requires every linked judgment", () => {
+		const { dir } = registry();
+		const revision = { kind: "git", commit: "abc", epoch: 1, token: "1:abc" } as const;
+		const criteria = ["AC-1", "AC-2"].map((id) => ({
+			id,
+			owner: "dev",
+			expected: "parsed",
+			mandatory: true,
+			verification: { procedure: "check", checkIds: ["parse"] },
+		}));
+		const facts: TaskFacts = {
+			revision,
+			acceptance: {
+				schemaVersion: 1,
+				serial: 2,
+				criteriaVersion: 1,
+				revision,
+				addedChecks: [],
+				counts: { verified: 2, outstanding: 0, waived: 0 },
+				rows: criteria.map((criterion, i) => ({
+					criterion,
+					criterionRevision: 1,
+					assessmentCurrent: true,
+					status: "verified",
+					attempts: [{ checkId: "parse", attemptId: "E-1", eligible: true, state: "passed" }],
+					assessment: {
+						actor: "qa",
+						generation: 1,
+						id: `A-${i + 1}`,
+						criterionId: criterion.id,
+						criterionRevision: 1,
+						criteriaVersion: 1,
+						at: "now",
+						revision,
+						note: "checked",
+						kind: "verified",
+						attemptIds: ["E-1"],
+					},
+				})),
+			},
+		};
+		const p = buildPlan(
+			{
+				...input,
+				tasks: [{ ...task, owner: "dev", criteria: criteria.map((c) => c.id) }],
+				criteria,
+				checks: [{ id: "parse", required: true, argv: ["node", "test"], result: "exit-code" }],
+			},
+			fixturePlan().model,
+		);
+		const allowed: Record<TaskState, string[]> = {
+			todo: ["claim", "handoff"],
+			claimed: ["start", "block", "handoff"],
+			in_progress: ["block", "submit", "handoff"],
+			blocked: ["resume", "handoff"],
+			review: ["reopen", "handoff"],
+			changes_requested: ["resume", "handoff"],
+			verified: ["close", "reopen"],
+			done: ["reopen"],
+		};
+		type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
+		for (const state of Object.keys(allowed) as TaskState[]) {
+			for (const action of ["claim", "start", "block", "resume", "reopen", "handoff", "submit", "close"] as const) {
+				const r = new TaskRegistry(dir, p, () => true);
+				const id = task.id;
+				if (state !== "todo") r.mutate("dev", { op: "claim_task", id, expectedVersion: 1 });
+				if (state === "blocked")
+					r.mutate("dev", { op: "update_task", id, action: "block", note: "missing sample", expectedVersion: 2 });
+				else if (state !== "todo" && state !== "claimed") {
+					r.mutate("dev", { op: "update_task", id, action: "start", expectedVersion: 2 });
+					if (state !== "in_progress") {
+						r.mutate("dev", { op: "complete_task", id, expectedVersion: 3, note: "implemented" }, { revision });
+						const partial = structuredClone(facts);
+						partial.acceptance!.rows[1]!.assessmentCurrent = false;
+						expect(r.sync(partial)).toEqual([]);
+						if (state === "changes_requested")
+							r.mutate("coordinator", { op: "update_task", id, expectedVersion: 4, action: "reopen", note: "revisit" });
+						if (state === "verified" || state === "done") r.sync(facts);
+						if (state === "done")
+							r.mutate("coordinator", { op: "complete_task", id, expectedVersion: 5, note: "accepted" }, facts);
+					}
+				}
+				const before = r.list("dev", { op: "list_tasks" }).rows[0]!;
+				expect(before.state).toBe(state);
+				const base = { id, expectedVersion: before.version };
+				const note = "partial in parser; check blanks";
+				const req: Mutation =
+					action === "claim"
+						? { ...base, op: "claim_task" }
+						: action === "handoff"
+							? { ...base, op: "handoff_task", to: "qa", note }
+							: action === "submit" || action === "close"
+								? { ...base, op: "complete_task", note }
+								: { ...base, op: "update_task", action, note };
+				const mutate = () =>
+					r.mutate(action === "close" || action === "reopen" ? "coordinator" : "dev", req, { revision });
+				if (allowed[state].includes(action))
+					expect(mutate(), `${state} ${action}`).toHaveProperty("version", before.version + 1);
+				else {
+					expect(mutate, `${state} ${action}`).toThrow();
+					expect(r.list("dev", { op: "list_tasks" }).rows[0]).toEqual(before);
+				}
+			}
+		}
+	});
+
 	it("failed writes preserve last good snapshot and bounded history records truncation", () => {
 		const { r, dir, read, list } = registry();
 		const claim = { op: "claim_task", id: task.id, expectedVersion: 1 } as const;

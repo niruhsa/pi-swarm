@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { printable } from "../plan.ts";
 import type { TaskOperation, TaskState } from "../task-tools.ts";
 import type { DeliveryRevision, SwarmPlan, TaskDefinition } from "../types.ts";
+import type { AcceptanceSnapshot } from "./acceptance.ts";
+import type { Finding } from "./review.ts";
 
 type Mutation = Extract<TaskOperation, { expectedVersion: number }>;
 type Filter = Extract<TaskOperation, { op: "list_tasks" }>;
@@ -18,6 +20,8 @@ interface Submission {
 	note: string;
 	revision?: DeliveryRevision;
 	contributions?: Contribution[];
+	/** A draft cannot be upgraded by repeating a submission without landing new work. */
+	draftAt?: DeliveryRevision;
 }
 interface Assessment {
 	criterionId: string;
@@ -39,12 +43,17 @@ interface Change {
 	submission?: Submission;
 	verdict?: Verdict;
 	findingIds?: string[];
+	gapIds?: string[];
 }
 interface Row extends TaskDefinition {
 	owner?: string;
 	version: number;
 	state: TaskState;
 	blocker?: string;
+	scope: Record<string, number>;
+	openFindings: Record<string, string>;
+	gapIds: string[];
+	staleProof?: boolean;
 	submission?: Submission;
 	verdict?: Verdict;
 	history: Change[];
@@ -59,6 +68,11 @@ export interface Delivery {
 	revision?: DeliveryRevision;
 	unavailable?: string;
 }
+export interface TaskFacts extends Delivery {
+	acceptance?: AcceptanceSnapshot;
+	open?: readonly Finding[];
+}
+export type TaskSummary = ReturnType<TaskRegistry["summary"]>;
 const HISTORY = 16;
 const submitted = (s: TaskState) => s === "review" || s === "verified" || s === "done";
 const reason = (text?: string) => {
@@ -69,16 +83,22 @@ const reason = (text?: string) => {
 function waitingOn(row: Row, rows: Row[]) {
 	return (row.dependsOn ?? []).flatMap((id) => {
 		const dep = rows.find((r) => r.id === id)!;
-		return submitted(dep.state) ? [] : [{ id, state: dep.state }];
+		return submitted(dep.state) && !Object.keys(dep.openFindings).length && !dep.gapIds.length
+			? []
+			: [{ id, state: dep.state }];
 	});
 }
 
-function changed(row: Row, patch: Partial<Row>, actor: string, note?: string): Row {
+function changed(row: Row, patch: Partial<Row>, actor: string, note?: string, preview = false): Row {
 	const event: Change = {
 		actor,
 		note,
-		at: new Date().toISOString(),
+		at: preview ? "pending" : new Date().toISOString(),
 		version: row.version + 1,
+		findingIds: patch.openFindings
+			? [...new Set([...Object.keys(row.openFindings), ...Object.keys(patch.openFindings)])]
+			: undefined,
+		gapIds: patch.gapIds?.length ? patch.gapIds : undefined,
 		state: patch.state ?? row.state,
 		owner: patch.owner ?? row.owner,
 		// Keep the original provenance when replacing or withdrawing a submission or verdict.
@@ -94,6 +114,71 @@ function changed(row: Row, patch: Partial<Row>, actor: string, note?: string): R
 	};
 }
 
+/** Fold only committed, scoped facts. A change of source withdraws proof, not the handoff. */
+function reconcile(row: Row, facts: TaskFacts, preview = false): Row {
+	const { revision, acceptance } = facts;
+	const linked = acceptance?.rows.filter((a) => row.criteria?.includes(a.criterion.id)) ?? [];
+	const edited = linked.some((a) => row.scope[a.criterion.id] !== a.criterionRevision);
+	const scope = edited ? Object.fromEntries(linked.map((a) => [a.criterion.id, a.criterionRevision])) : row.scope;
+	const open = (facts.open ?? []).filter((f) => f.taskId === row.id && f.status === "open");
+	const openFindings = Object.fromEntries(
+		open.map((f) => [f.findingId, f.rechecks.at(-1)?.candidateId ?? f.candidateId]),
+	);
+	const current = linked.flatMap((a) =>
+		a.assessmentCurrent && a.assessment && a.assessment.revision.token === revision?.token ? [a.assessment] : [],
+	);
+	const gapIds = current.filter((a) => a.kind === "gap").map((a) => a.id);
+	const defect =
+		gapIds.some((id) => !row.gapIds.includes(id)) ||
+		Object.keys(openFindings).some((id) => openFindings[id] !== row.openFindings[id]);
+	const patch: Partial<Row> = {};
+	if (edited) patch.scope = scope;
+	if (defect || open.length !== Object.keys(row.openFindings).length) patch.openFindings = openFindings;
+	if (gapIds.join() !== row.gapIds.join()) patch.gapIds = gapIds;
+	if ((edited || defect) && submitted(row.state)) {
+		Object.assign(patch, { state: "changes_requested", submission: undefined, verdict: undefined, staleProof: false });
+	} else if (submitted(row.state)) {
+		const eligible =
+			revision &&
+			row.submission?.revision?.token === revision.token &&
+			!open.length &&
+			!gapIds.length &&
+			current.length > 0 &&
+			current.length === row.criteria?.length &&
+			current.every((a) => a.kind === "verified" && a.attemptIds.length);
+		if (revision && eligible) {
+			const assessments = current.map(({ criterionId, criterionRevision, id, attemptIds }) => ({
+				criterionId,
+				criterionRevision,
+				assessmentId: id,
+				attemptIds,
+			}));
+			if (
+				row.verdict?.assessments.map((a) => a.assessmentId).join() !== assessments.map((a) => a.assessmentId).join()
+			) {
+				patch.verdict = { revision, assessments };
+				patch.staleProof = false;
+				patch.state = "verified";
+			}
+		} else if (row.verdict) {
+			patch.state = "review";
+			patch.verdict = undefined;
+			patch.staleProof = true;
+		}
+	}
+	if (!Object.keys(patch).length) return row;
+	const note = edited
+		? "Approved scope changed"
+		: defect
+			? "Scoped changes requested"
+			: patch.verdict
+				? "Current scoped assessments"
+				: patch.staleProof
+					? "Proof stale"
+					: "Scoped blockers updated";
+	return changed(row, patch, "controller", note, preview);
+}
+
 /** Synchronous stage → persist → publish. Callers do all observations and admission checks before entering. */
 export class TaskRegistry {
 	private state: State;
@@ -102,7 +187,18 @@ export class TaskRegistry {
 		private plan: SwarmPlan,
 		private available: (id: string) => boolean,
 	) {
-		const rows = plan.tasks!.map((t): Row => ({ ...t, state: "todo", version: 1, history: [], truncated: 0 }));
+		const rows = plan.tasks!.map(
+			(t): Row => ({
+				...t,
+				state: "todo",
+				version: 1,
+				history: [],
+				truncated: 0,
+				scope: Object.fromEntries((t.criteria ?? []).map((id) => [id, 1])),
+				openFindings: {},
+				gapIds: [],
+			}),
+		);
 		rows.sort((a, b) => Number(a.id.slice(2)) - Number(b.id.slice(2)));
 		this.state = { schemaVersion: 1, serial: 0, rows };
 	}
@@ -110,7 +206,12 @@ export class TaskRegistry {
 		return this.state.serial;
 	}
 	initialize() {
-		this.publish(this.state);
+		try {
+			this.publish(this.state);
+		} catch (err) {
+			this.failure = `Task initialization failed: ${(err as Error).message}`;
+			throw err;
+		}
 	}
 	private publish(next: State) {
 		const file = join(this.dir, "tasks.json");
@@ -133,23 +234,109 @@ export class TaskRegistry {
 		if (!row) throw new Error(`Unknown task ${id}`);
 		return row;
 	}
-	private view(row: Row, delivery: Delivery) {
+	resolve(id: string) {
+		const row = this.state.rows.find((t) => t.id === id);
+		if (!row) return undefined;
+		const worker = this.plan.members.find((m) => m.role === "worker" && m.id === row.owner);
+		return { worker: worker && this.available(worker.id) ? worker.id : undefined };
+	}
+	linked(ids: string[]) {
+		return this.state.rows
+			.filter((t) => t.criteria?.some((id) => ids.includes(id)))
+			.map(({ id, owner }) => ({ id, owner }));
+	}
+	private failure?: string;
+	/** Recompute on every upstream event, before mutation and at shutdown. Fail closed without reverting the source fact. */
+	sync(facts: TaskFacts) {
+		const rows = this.state.rows.map((r) => reconcile(r, facts));
+		const updates = rows.filter((r, i) => r !== this.state.rows[i]);
+		try {
+			if (updates.length || this.failure)
+				this.publish({ ...this.state, serial: this.serial + Number(!!updates.length), rows });
+			this.failure = undefined;
+		} catch (err) {
+			this.failure = `Task reconciliation not saved: ${(err as Error).message}`;
+			throw new Error(this.failure);
+		}
+		return updates.map((r) => `${r.id} v${r.version} ${r.state}`);
+	}
+	private view(row: Row, delivery: TaskFacts, rows = this.state.rows) {
+		const results = delivery.acceptance?.rows.flatMap((a) => {
+			if (!row.criteria?.includes(a.criterion.id) || !a.assessment) return [];
+			const { id, criterionId, criterionRevision, kind, revision, attemptIds } = a.assessment;
+			return [
+				{ assessmentId: id, criterionId, criterionRevision, kind, revision, attemptIds, current: a.assessmentCurrent },
+			];
+		});
 		return {
 			...row,
+			...(results?.length ? { results } : {}),
 			ownerAvailable: row.owner ? this.available(row.owner) : undefined,
-			waitingOn: waitingOn(row, this.state.rows),
-			stale: !!row.submission?.revision && row.submission.revision.token !== delivery.revision?.token,
+			waitingOn: waitingOn(row, rows),
+			stale:
+				!!row.staleProof || (!!row.submission?.revision && row.submission.revision.token !== delivery.revision?.token),
+			trackingOnly: !row.criteria?.length || (!!row.submission && !row.submission.revision),
 		};
 	}
-	list(actor: string, filter: Filter, delivery: Delivery = {}) {
+	list(actor: string, filter: Filter, facts?: TaskFacts) {
 		const owner = filter.owner === "mine" ? actor : filter.owner;
-		const rows = this.state.rows.filter(
+		const delivery = { revision: facts?.revision, unavailable: facts?.unavailable };
+		// Reads project freshness without a write, notice or new turn. Never project an unsaved promotion.
+		const all = facts
+			? this.state.rows.map((row) => {
+					const next = reconcile(row, facts, true);
+					if (this.failure && next !== row && next.state === "verified")
+						return { ...next, state: "review" as const, verdict: undefined, staleProof: true };
+					return next;
+				})
+			: this.state.rows;
+		const rows = all.filter(
 			(t) =>
 				(!filter.id || t.id === filter.id) &&
 				(!owner || t.owner === owner) &&
 				(!filter.state || t.state === filter.state),
 		);
-		return structuredClone({ serial: this.serial, ...delivery, rows: rows.map((row) => this.view(row, delivery)) });
+		return structuredClone({
+			serial: this.serial,
+			...delivery,
+			gap: this.failure,
+			rows: rows.map((row) => this.view(row, facts ?? {}, all)),
+		});
+	}
+	summary(facts: TaskFacts) {
+		const { rows, ...meta } = this.list("coordinator", { op: "list_tasks" }, facts);
+		return {
+			schemaVersion: 1,
+			path: "tasks.json",
+			...meta,
+			counts: {
+				unfinished: rows.filter((r) => r.state !== "done").length,
+				blocked: rows.filter(
+					(r) =>
+						r.blocker ||
+						r.waitingOn.length ||
+						r.gapIds.length ||
+						Object.keys(r.openFindings).length ||
+						r.state === "changes_requested",
+				).length,
+				stale: rows.filter((r) => r.stale).length,
+			},
+			rows: rows.map(
+				({ id, state, version, owner, stale, verdict, blocker, openFindings, gapIds, waitingOn, trackingOnly }) => ({
+					id,
+					state,
+					version,
+					owner,
+					stale,
+					verdict,
+					blocker,
+					openFindings,
+					gapIds,
+					waitingOn,
+					trackingOnly,
+				}),
+			),
+		};
 	}
 	help(actor: string, req: Extract<TaskOperation, { op: "request_help" }>) {
 		const row = this.get(req.id);
@@ -164,7 +351,7 @@ export class TaskRegistry {
 			text: `${row.id} v${row.version} help: ${reason(req.reason)}`,
 		};
 	}
-	mutate(actor: string, req: Mutation, delivery: Delivery = {}, contributions?: Contribution[]) {
+	mutate(actor: string, req: Mutation, delivery: TaskFacts = {}, contributions?: Contribution[]) {
 		this.eligible(actor);
 		const row = this.get(req.id);
 		if (row.version !== req.expectedVersion)
@@ -191,7 +378,7 @@ export class TaskRegistry {
 				break;
 			case "update_task":
 				if (req.action === "reopen" && coordinator && submitted(state) && note)
-					patch = { state: "changes_requested", submission: undefined, verdict: undefined };
+					patch = { state: "changes_requested", submission: undefined, verdict: undefined, staleProof: false };
 				if (!owner) break;
 				if (req.action === "block" && (state === "claimed" || state === "in_progress") && note)
 					patch = { state: "blocked", blocker: note };
@@ -214,18 +401,30 @@ export class TaskRegistry {
 					row.verdict?.revision.token === revision.token
 				)
 					patch = { state: "done" };
-				const refresh = state === "review" && revision && revision.token !== row.submission?.revision?.token;
+				const refresh =
+					state === "review" &&
+					revision &&
+					revision.token !== (row.submission?.revision ?? row.submission?.draftAt)?.token;
+				const draft = contributions?.some((c) => c.status === "draft");
 				if (owner && (state === "in_progress" || refresh) && note)
 					patch = {
 						state: "review",
-						submission: { actor, note, at: new Date().toISOString(), revision, contributions },
+						staleProof: false,
+						submission: {
+							actor,
+							note,
+							at: new Date().toISOString(),
+							...(draft ? { draftAt: revision } : { revision }),
+							contributions,
+						},
 					};
 				break;
 			}
 		}
 		if (!patch)
 			throw new Error(`${req.op} not allowed for @${actor} on ${row.id} (${state}); check owner, action and note`);
-		const next = changed(row, patch, actor, note);
+		const staged = changed(row, patch, actor, note);
+		const next = patch.submission ? reconcile(staged, delivery) : staged;
 		this.publish({ ...this.state, serial: this.serial + 1, rows: this.state.rows.map((r) => (r === row ? next : r)) });
 		return structuredClone(this.view(next, delivery));
 	}

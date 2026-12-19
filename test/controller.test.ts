@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -1548,6 +1549,110 @@ describe("SwarmController with real Pi children", () => {
 			90000,
 		);
 
+		it("failed respawn and stop racing replacement leave ownership intact and unavailable until explicit transfer", async () => {
+			let fail = false;
+			const c = track(
+				new SwarmController({
+					cwd: repo(),
+					plan: { ...plan(), tasks },
+					policy: DEFAULT_POLICY,
+					pi: () => (fail ? { command: "missing-task-child", args: [] } : { command: process.execPath, args: [CLI] }),
+					memberExtension: MEMBER_EXT,
+					env: { HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent"), HF_TOKEN: "stub-token", PI_OFFLINE: "1" },
+				}),
+			);
+			hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			c.setCoordinatorBusy(true);
+			await c.task(handoff);
+			fail = true;
+			await expect(c.replace("worker-1")).rejects.toThrow();
+			const list = () => c.task({ op: "list_tasks", id: "T-1" });
+			expect(await list()).toMatchObject({
+				data: { rows: [{ state: "claimed", owner: "worker-1", ownerAvailable: false, version: 2 }] },
+			});
+			fail = false;
+			await Promise.all([c.replace("worker-1"), c.stopMember("worker-1")]);
+			expect(await list()).toMatchObject({
+				data: { rows: [{ owner: "worker-1", ownerAvailable: false, version: 2 }] },
+			});
+			await c.task({ ...handoff, to: "coordinator", expectedVersion: 2 });
+			expect(snapshot(c).rows[0]).toMatchObject({ owner: "coordinator", state: "claimed", version: 3 });
+		}, 60000);
+
+		it("shared tasks remain unversioned and non-gating; coordinator help cannot bypass board policy", async () => {
+			const p = plan();
+			p.members[1]!.workspace = { kind: "shared" };
+			const c = controller(repo(), { board: { wake: ["mention"], maxLen: 40 } }, [], undefined, undefined, {
+				plan: { ...p, tasks },
+			});
+			hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			c.setCoordinatorBusy(true);
+			await c.task({ op: "claim_task", id: "T-1", expectedVersion: 1 });
+			await c.task({ op: "update_task", id: "T-1", expectedVersion: 2, action: "start" });
+			await expect(c.task({ op: "request_help", id: "T-1", to: "worker-1", reason: "x".repeat(41) })).rejects.toThrow(
+				/board allows/,
+			);
+			expect(await c.task({ op: "complete_task", id: "T-1", expectedVersion: 3, note: "discussion" })).toMatchObject({
+				data: { row: { state: "review", trackingOnly: true }, unavailable: expect.stringContaining("unversioned") },
+			});
+			expect(await c.task({ op: "list_tasks", id: "T-2" })).toMatchObject({ data: { rows: [{ waitingOn: [] }] } });
+			c.board.postSync("verifier", { kind: "result", text: "@coordinator report" });
+			const result = (await c.finish("legacy finish")) as RunResults;
+			expect(result.outcome).toBe("done");
+			expect(result.completion).toBeUndefined();
+			expect(result.tasks).toMatchObject({ counts: { unfinished: 2 }, rows: [{ state: "review" }, { state: "todo" }] });
+			expect(result.tasks?.revision).toBeUndefined();
+		}, 60000);
+
+		it("resolves output contributions only in the originating worker manifest, not generated or foreign files", async () => {
+			const c = controller(mkdtempSync(join(tmpdir(), "task-paths-")), {}, [], undefined, undefined, {
+				plan: { ...folderPlan(), tasks },
+			});
+			hook = (r) => {
+				if (!r.step) return { tool: "read_board" };
+				if (r.member !== "worker-1") return { tool: "swarm_wait" };
+				const id = "T-1";
+				if (r.step === 1) {
+					const cwd = join(c.runDir, "folders", r.member);
+					writeFileSync(join(cwd, "parser"), "work");
+					writeFileSync(join(cwd, "cache.pyc"), "cache");
+					writeFileSync(join(c.runDir, "folders", "verifier", "foreign"), "copy");
+					return { tool: "claim_task", args: { id, expectedVersion: 1 } };
+				}
+				if (r.step === 2) return { tool: "update_task", args: { id, expectedVersion: 2, action: "start" } };
+				if (r.step <= 5)
+					return {
+						tool: "complete_task",
+						args: {
+							id,
+							expectedVersion: 3,
+							note: "output ready",
+							contributions: [["cache.pyc", "foreign", "./parser"][r.step - 3]],
+						},
+					};
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			expect(snapshot(c).rows[0]).toMatchObject({
+				state: "review",
+				version: 4,
+				submission: {
+					actor: "worker-1",
+					revision: { kind: "folder" },
+					contributions: [{ value: "parser", status: "delivered" }],
+				},
+			});
+			expect(await c.finish("blocked", "manual intervention")).toMatchObject({
+				outcome: "done",
+				tasks: { counts: { unfinished: 2 } },
+			});
+		}, 60000);
+
 		it("delivers a late handoff in park, deduplicates help and never rolls back a failed projection", async () => {
 			const notices: string[] = [];
 			const c = controller(repo(), { maxActiveTurns: 3 }, [], undefined, undefined, {
@@ -2094,14 +2199,17 @@ describe("SwarmController with real Pi children", () => {
 				completion: { status: "incomplete" },
 				review: { gaps: [{ id: "nomination" }] },
 			});
-			const held = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, undefined, { plan: reviewed() });
+			const held = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, undefined, {
+				plan: { ...reviewed(), tasks: tracked },
+			});
 			await held.start();
 			await until(() => !!held.results);
+			expect(held.results?.tasks?.counts.unfinished).toBe(1);
 			expect(held.results?.cannotGoOn?.missing.join()).toContain("review/nomination");
 			const failed = track(
 				new SwarmController({
 					cwd: repo(),
-					plan: reviewed(),
+					plan: { ...reviewed(), tasks: tracked },
 					policy: DEFAULT_POLICY,
 					pi: { command: "missing-review-bin", args: [] },
 					memberExtension: MEMBER_EXT,
@@ -2110,6 +2218,7 @@ describe("SwarmController with real Pi children", () => {
 			await expect(failed.start()).rejects.toThrow(/Could not start/);
 			expect(failed.results).toMatchObject({
 				outcome: "failed",
+				tasks: { counts: { unfinished: 1 } },
 				completion: { status: "incomplete" },
 				review: { reports: [] },
 			});
@@ -2263,6 +2372,239 @@ describe("SwarmController with real Pi children", () => {
 				reason: "explicitly deferred",
 			});
 		};
+		const tracked = [{ id: "T-1", description: "integrate", owner: "coordinator", criteria: ["AC-1"] }];
+		const submitTask = (c: SwarmController, expectedVersion: number, contributions?: string[]) =>
+			c.task({
+				op: "complete_task",
+				id: "T-1",
+				expectedVersion,
+				note: "Integrated probe",
+				...(contributions ? { contributions } : {}),
+			});
+		async function beginTask(c: SwarmController) {
+			c.setCoordinatorBusy(true);
+			await c.task({ op: "claim_task", id: "T-1", expectedVersion: 1 });
+			await c.task({ op: "update_task", id: "T-1", expectedVersion: 2, action: "start" });
+		}
+		it("task closure requires landed current scoped proof, not drafts, waiver or prose; reruns and drift retain history", async () => {
+			const { c, cwd, head, wake } = await checked("git", "console.log(5)", { criteria: [criterion], tasks: tracked });
+			await beginTask(c);
+			const own = c.snapshot().plan.members.find((m) => m.id === "worker-1")!.workspace.branch!;
+			const draft = landFile(cwd, own, "unlanded", "draft");
+			await expect(submitTask(c, 3, [draft.slice(0, 10)])).rejects.toThrow(/full commit/);
+			expect(await submitTask(c, 3, [draft])).toMatchObject({
+				data: { row: { state: "review", submission: { contributions: [{ status: "draft" }] }, trackingOnly: true } },
+			});
+			c.board.postSync("verifier", { kind: "result", text: "T-1 AC-1 verified, signed off" });
+			waive(c);
+			const list = () => c.task({ op: "list_tasks" });
+			expect(await list()).toMatchObject({ data: { rows: [{ state: "review", version: 4 }] } });
+			await wake(runCheck, verified());
+			expect(await list()).toMatchObject({ data: { rows: [{ state: "review", version: 4 }] } });
+			await expect(submitTask(c, 4)).rejects.toThrow(/not allowed/);
+			const landed = landFile(cwd, c.branch, "next", "new");
+			expect(await submitTask(c, 4, [head!, landed])).toMatchObject({
+				data: {
+					row: {
+						state: "review",
+						submission: {
+							revision: { commit: landed },
+							contributions: [{ status: "delivered" }, { status: "delivered" }],
+						},
+					},
+				},
+			});
+			await wake(runCheck, verified("E-2"));
+			expect(await list()).toMatchObject({
+				data: { rows: [{ state: "verified", version: 6, verdict: { assessments: [{ attemptIds: ["E-2"] }] } }] },
+			});
+			expect(await submitTask(c, 6)).toMatchObject({ data: { row: { state: "done" } } });
+			await wake(runCheck);
+			expect(await list()).toMatchObject({
+				data: {
+					rows: [
+						{
+							state: "review",
+							stale: true,
+							version: 8,
+							history: expect.arrayContaining([
+								expect.objectContaining({
+									verdict: expect.objectContaining({ revision: expect.objectContaining({ commit: landed }) }),
+								}),
+							]),
+						},
+					],
+				},
+			});
+			await wake(verified("E-3"));
+			const next = landFile(cwd, c.branch, "third", "new");
+			const file = join(c.runDir, "tasks.json");
+			const before = readFileSync(file, "utf8");
+			expect(await list()).toMatchObject({ data: { rows: [{ state: "review", stale: true, version: 10 }] } });
+			expect(readFileSync(file, "utf8")).toBe(before);
+			await expect(submitTask(c, 9)).rejects.toThrow(/v10/);
+			await wake(runCheck, verified("E-4"));
+			expect(await list()).toMatchObject({ data: { rows: [{ state: "review", stale: true }] } });
+			expect(await submitTask(c, 10, [next])).toMatchObject({ data: { row: { state: "verified", version: 12 } } });
+			await submitTask(c, 12);
+			c.board.subscribe((e) => {
+				if (e.from === "coordinator" && e.kind === "result") landFile(cwd, c.branch, "late", "changed");
+			});
+			const result = (await c.finish("ready")) as RunResults;
+			expect(result.tasks).toMatchObject({
+				counts: { unfinished: 1, stale: 1 },
+				rows: [{ state: "review", owner: "coordinator" }],
+			});
+			expect(result.completion?.status).toBe("incomplete");
+			const frozen = JSON.stringify(result.tasks);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, costUsd: 1 });
+			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).tasks)).toBe(frozen);
+		}, 90000);
+
+		it("fails closed on task projection I/O errors without reverting the accepted assessment or subsequent gap", async () => {
+			const { c, wake } = await checked("git", "console.log(5)", { criteria: [criterion], tasks: tracked });
+			await beginTask(c);
+			await submitTask(c, 3);
+			const path = join(c.runDir, "tasks.json");
+			renameSync(path, `${path}.old`);
+			mkdirSync(path);
+			try {
+				await wake(runCheck, verified());
+				expect(c.snapshot().acceptance?.counts.verified).toBe(1);
+				expect(await c.task({ op: "list_tasks" })).toMatchObject({
+					data: { gap: expect.stringContaining("not saved"), rows: [{ state: "review" }] },
+				});
+				await expect(submitTask(c, 5)).rejects.toThrow(/not saved/);
+				await wake({
+					tool: "report_acceptance",
+					args: { kind: "gap", criterionId: "AC-1", expectedCriterionRevision: 1, note: "case missing" },
+				});
+				expect(await c.task({ op: "list_tasks" })).toMatchObject({ data: { rows: [{ state: "changes_requested" }] } });
+			} finally {
+				rmSync(path, { recursive: true, force: true });
+				renameSync(`${path}.old`, path);
+			}
+			expect(await c.stop()).toMatchObject({ tasks: { rows: [{ state: "changes_requested", gapIds: ["A-2"] }] } });
+			expect(JSON.parse(readFileSync(path, "utf8")).rows[0].state).toBe("changes_requested");
+		}, 60000);
+
+		it("rechecks authority, task version and source after awaited observations", async () => {
+			const { c, cwd } = await checked("git", "console.log(5)", { criteria: [criterion], tasks: tracked });
+			await beginTask(c);
+			const provider = (c as unknown as { provider: CandidateProvider }).provider;
+			const original = provider.observe.bind(provider);
+			vi.spyOn(provider, "observe").mockImplementationOnce(async () => {
+				const before = await original();
+				landFile(cwd, c.branch, "late", "late");
+				return before;
+			});
+			await expect(submitTask(c, 3)).rejects.toThrow(/Delivery changed/);
+			const stale = submitTask(c, 3);
+			c.setCoordinatorBusy(false);
+			c.setCoordinatorBusy(true);
+			await expect(stale).rejects.toThrow(/turn/);
+			const racing = submitTask(c, 3);
+			await c.task({
+				op: "handoff_task",
+				id: "T-1",
+				to: "worker-1",
+				expectedVersion: 3,
+				note: "integrated probe, finish in probe.cjs",
+			});
+			await expect(racing).rejects.toThrow(/v4/);
+			expect(await c.task({ op: "list_tasks" })).toMatchObject({
+				data: { rows: [{ state: "in_progress", owner: "worker-1" }] },
+			});
+		}, 60000);
+
+		it("reopens only scoped tasks on explicit gaps and amendments, never changes criterion owner or duplicates wakes", async () => {
+			const { c, wake } = await checked("unborn", "console.log(5)", {
+				criteria: [criterion, { ...criterion, id: "AC-2" }],
+				tasks: [
+					...tracked,
+					{ id: "T-2", description: "related", criteria: ["AC-1"], owner: "worker-1" },
+					{ id: "T-3", description: "unrelated", criteria: ["AC-2"] },
+				],
+			});
+			await beginTask(c);
+			await submitTask(c, 3);
+			await c.task({ op: "claim_task", id: "T-3", expectedVersion: 1 });
+			await wake({
+				tool: "report_acceptance",
+				args: { kind: "gap", criterionId: "AC-1", expectedCriterionRevision: 1, note: "five missing" },
+			});
+			expect(await c.task({ op: "list_tasks", id: "T-1" })).toMatchObject({
+				data: { rows: [{ state: "changes_requested", gapIds: ["A-1"] }] },
+			});
+			await c.task({ op: "update_task", id: "T-1", action: "resume", expectedVersion: 5 });
+			await submitTask(c, 6);
+			await wake(runCheck, verified());
+			const before = c.board.last;
+			c.amendAcceptance({
+				action: "edit",
+				serial: c.snapshot().acceptance!.serial,
+				runId: c.runId,
+				criteriaVersion: 1,
+				criterionId: "AC-1",
+				criterionRevision: 1,
+				criterion: { ...criterion, expected: "returns six" },
+			});
+			const posts = c.board.entries.filter((e) => e.seq > before && e.text.includes("Criteria v2"));
+			expect(posts).toHaveLength(1);
+			expect(posts[0]?.to.sort()).toEqual(["coordinator", "verifier", "worker-1"]);
+			expect(c.snapshot().acceptance?.rows[0]?.criterion.owner).toBe("worker-1");
+			expect(await c.task({ op: "list_tasks" })).toMatchObject({
+				data: {
+					rows: [
+						{ state: "changes_requested", scope: { "AC-1": 2 } },
+						{ state: "todo", owner: "worker-1", scope: { "AC-1": 2 } },
+						{ state: "claimed", version: 2 },
+					],
+				},
+			});
+		}, 60000);
+
+		it("task freshness tracks folder modes, conflicting worker files and skipped exports", async () => {
+			const extra = { ...folderPlan().members[1]!, id: "extra" };
+			const { c, wake, file, cwd } = await checked("folder", "console.log(5)", {
+				criteria: [criterion],
+				tasks: tracked,
+				members: [...folderPlan().members, extra],
+			});
+			await beginTask(c);
+			expect(await submitTask(c, 3)).toMatchObject({
+				data: { row: { state: "review", trackingOnly: true }, unavailable: expect.stringMatching(/empty/) },
+			});
+			const second = join(c.runDir, "folders", "extra", "probe.cjs");
+			writeFileSync(second, "different");
+			expect(await c.task({ op: "list_tasks" })).toMatchObject({
+				data: { unavailable: expect.stringMatching(/Conflicting/) },
+			});
+			cpSync(file, second);
+			await expect(submitTask(c, 4, ["probe.cjs"])).rejects.toThrow(/worker folder/);
+			await submitTask(c, 4);
+			await wake(runCheck, verified());
+			await submitTask(c, 6);
+			for (const f of [file, second]) chmodSync(f, 0o755);
+			expect(await c.task({ op: "list_tasks" })).toMatchObject({
+				data: { rows: [{ state: "review", stale: true, version: 8 }] },
+			});
+			await submitTask(c, 8);
+			await wake(runCheck, verified("E-2"));
+			await submitTask(c, 10);
+			const out = join(cwd, "swarm-output", c.runId, "worker-1");
+			mkdirSync(out, { recursive: true });
+			cpSync(file, join(out, "probe.cjs"));
+			expect(await c.finish("checked")).toMatchObject({
+				tasks: {
+					unavailable: expect.stringContaining("not copied"),
+					counts: { stale: 1 },
+					rows: [{ state: "review" }],
+				},
+				completion: { status: "incomplete" },
+			});
+		}, 90000);
+
 		it("does not replace failed required evidence with a board post, successful Bash, or a criterion waiver", async () => {
 			const { c, wake } = await checked("git", "process.exit(3)", { criteria: [criterion] });
 			const reply = await wake(
@@ -2410,21 +2752,23 @@ describe("SwarmController with real Pi children", () => {
 			expect(result.output?.skipped).toContain("worker-1/probe.cjs");
 		}, 90000);
 		it("retains unmet criteria through timed final and user stop during an in-flight check and finish", async () => {
-			const { c } = await checked("git", undefined, { criteria: [criterion] });
+			const { c } = await checked("git", undefined, { criteria: [criterion], tasks: tracked });
 			c.finalRound();
 			expect(() => waive(c)).toThrow(/ending/);
 			expect(await c.finish("deadline")).toMatchObject({
 				outcome: "done",
+				tasks: { counts: { unfinished: 1 } },
 				completion: { status: "incomplete" },
 				acceptance: { counts: { outstanding: 1 } },
 			});
-			const { c: other } = await checked("git", "setTimeout(()=>{},10000)", { criteria: [criterion] });
+			const { c: other } = await checked("git", "setTimeout(()=>{},10000)", { criteria: [criterion], tasks: tracked });
 			hook = (r) => (!r.step ? runCheck : { tool: "swarm_wait" });
 			other.wake("verifier");
 			await until(() => existsSync(join(other.runDir, "evidence.jsonl")));
 			const pending = other.finish("not ready");
 			expect(await other.stop()).toMatchObject({
 				outcome: "stopped",
+				tasks: { counts: { unfinished: 1 } },
 				completion: { status: "incomplete" },
 				acceptance: { counts: { outstanding: 1 } },
 				verification: { checks: [{ eligible: false }] },

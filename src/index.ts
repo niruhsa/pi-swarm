@@ -1,7 +1,7 @@
 // Pi /swarm extension: the coordinator side, loaded into the user's own Pi session.
 // `/swarm <goal>` asks the session's model to propose a plan through swarm_plan; on Start the
 // controller spawns the members. `/swarm demo <scene>` drives the same screens from fixtures.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -761,7 +761,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					if (result.endTurn) turnEnd ??= result.endTurn;
 					if (req.op === "list_tasks") {
 						const key = JSON.stringify([req.id, req.state, req.owner]);
-						const page = JSON.stringify(result.data);
+						const page = createHash("sha256").update(JSON.stringify(result.data)).digest("hex");
 						if (taskPages.get(key) === page) {
 							const w = waited("Tasks unchanged.");
 							return { data: { tasks: result.data, note: w.note }, endTurn: w.endTurn ? w.note : undefined };

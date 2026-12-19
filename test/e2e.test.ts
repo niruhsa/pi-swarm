@@ -430,7 +430,7 @@ it.skipIf(process.platform === "win32").each(["saved standalone", "generated cri
 
 // Same saved CLI plan, with a deliberately incomplete probe and overconfident verifier in both runs.
 // A real edge case is exercised independently against the delivered object after each finish.
-async function parserRun(review: boolean) {
+async function parserRun(review: boolean, tracked = false) {
 	const cwd = mkdtempSync(join(tmpdir(), "swarm-parser-"));
 	const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 	git("init", "-q", "-b", "main");
@@ -443,7 +443,17 @@ async function parserRun(review: boolean) {
 	const plan = {
 		id: "parse-cli",
 		goal: "Print JSON fields from comma separated input. Empty input means no fields.",
+		...(tracked
+			? {
+					tasks: [
+						{ id: "T-1", owner: "impl", description: "Land parser", criteria: ["AC-1"] },
+						{ id: "T-2", owner: "examples", description: "Supply samples" },
+						{ id: "T-3", owner: "verifier", description: "Exercise integrated CLI", dependsOn: ["T-1", "T-2"] },
+					],
+				}
+			: {}),
 		members: [
+			...(tracked ? [{ id: "examples", role: "worker", brief: "Land sample.txt" }] : []),
 			{ id: "impl", role: "worker", brief: "Land parse.cjs and hand off to coordinator" },
 			{ id: "verifier", role: "verifier", brief: "Exercise parser" },
 			...(review ? [{ id: "inspect", role: "reviewer", brief: "Inspect parser edge cases" }] : []),
@@ -472,7 +482,14 @@ async function parserRun(review: boolean) {
 	writeFileSync(join(cwd, "parser.json"), JSON.stringify(plan));
 	const stub = new StubModel((r) => {
 		const { member, step, lastUser } = r;
+		const row = () => JSON.parse(String(r.messages.at(-1)?.content ?? "{}")).rows?.[0];
 		if (member === "coordinator") {
+			if (tracked && lastUser.includes("reported verified") && lastUser.includes("C-2 independent review: approved")) {
+				if (!step) return { tool: "list_tasks", args: { id: "T-1" } };
+				if (step === 1)
+					return { tool: "complete_task", args: { id: "T-1", expectedVersion: row().version, note: "checked CLI" } };
+				if (step === 2) return { tool: "swarm_finish", args: { summary: "Parser handoff" } };
+			}
 			if (!step && lastUser.includes("Board posts for you")) {
 				if (review && lastUser.includes("ready for nomination")) return { tool: "swarm_review_candidate" };
 				if (review && lastUser.includes("F-1 open"))
@@ -506,6 +523,7 @@ async function parserRun(review: boolean) {
 										path: "parse.cjs",
 										line: 1,
 										criterionId: "AC-1",
+										...(tracked ? { taskId: "T-1" } : {}),
 										reasoning: "split always returns at least one field",
 										scenario: "empty input gives [empty string] instead of []",
 									},
@@ -527,6 +545,39 @@ async function parserRun(review: boolean) {
 			return { tool: "swarm_wait" };
 		}
 		if (!step) return { tool: "read_board" };
+		if (tracked && (member === "examples" || member === "impl")) {
+			const id = member === "impl" ? "T-1" : "T-2";
+			if (step === 1) return { tool: "list_tasks", args: { owner: "mine" } };
+			if (step === 2)
+				return r.turn
+					? { tool: "update_task", args: { id, expectedVersion: row().version, action: "resume" } }
+					: { tool: "claim_task", args: { id, expectedVersion: row().version } };
+			if (!r.turn && step === 3) return { tool: "update_task", args: { id, expectedVersion: 2, action: "start" } };
+			const at = step + Number(r.turn > 0);
+			if (at === 4) {
+				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+				const expr = r.turn ? 'input.length ? input.split(",") : []' : 'input.split(",")';
+				const file = member === "impl" ? "parse.cjs" : "sample.txt";
+				const body = member === "impl" ? `const input = process.argv[2]; console.log(JSON.stringify(${expr}));` : "a,b";
+				return {
+					tool: "bash",
+					args: {
+						command: `git rebase ${branch} && echo '${body}' > ${file} && git add ${file} && git commit -qm parser && git push -q . HEAD:${branch}`,
+					},
+				};
+			}
+			if (at === 5) return { tool: "list_tasks", args: { id } };
+			if (at === 6) return { tool: "complete_task", args: { id, expectedVersion: row().version, note: "landed" } };
+			if (member === "impl" && at === 7)
+				return { tool: "post_message", args: { text: "@coordinator ready for nomination" } };
+			return { tool: "swarm_wait" };
+		}
+		if (tracked && member === "verifier" && lastUser.includes("C-2")) {
+			if (step === 3) return { tool: "claim_task", args: { id: "T-3", expectedVersion: 1 } };
+			if (step === 4) return { tool: "update_task", args: { id: "T-3", expectedVersion: 2, action: "start" } };
+			if (step === 5)
+				return { tool: "complete_task", args: { id: "T-3", expectedVersion: 3, note: "judgment recorded" } };
+		}
 		if (member === "impl") {
 			if (step === 1) {
 				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
@@ -597,6 +648,7 @@ async function parserRun(review: boolean) {
 			approved =
 				card.includes("AC-1") &&
 				card.includes("Independent reviewer @inspect") === review &&
+				card.includes("T-3 · @verifier") === tracked &&
 				!existsSync(join(cwd, ".pi", "swarms"));
 			send({ type: "extension_ui_response", id: prompt.id, value: prompt.options[0] });
 			prompt = undefined;
@@ -636,6 +688,18 @@ async function parserRun(review: boolean) {
 					costUsd: result.totals.costUsd,
 					wallMs: result.wallMs,
 				};
+				if (tracked) {
+					const posts = readFileSync(join(dir, name, "board.jsonl"), "utf8")
+						.trim()
+						.split("\n")
+						.map((s) => JSON.parse(s));
+					expect(posts.filter((e) => e.text.includes("F-1 open"))).toMatchObject([{ to: ["impl"] }]);
+					expect(result.members.impl.wakes).toBe(2);
+					const registry = JSON.parse(readFileSync(join(dir, name, "tasks.json"), "utf8"));
+					expect(registry.rows[0].history).toEqual(
+						expect.arrayContaining([expect.objectContaining({ state: "changes_requested", findingIds: ["F-1"] })]),
+					);
+				}
 				return { result, metrics };
 			}
 			if (Date.now() > deadline || child.exitCode !== null)
@@ -650,6 +714,31 @@ async function parserRun(review: boolean) {
 		await stub.stop();
 	}
 }
+
+it.skipIf(process.platform === "win32")(
+	"routes an explicit task blocker once, rechecks, verifies and closes with two workers and a dependent verifier",
+	async () => {
+		const { result } = await parserRun(true, true);
+		expect(result.tasks).toMatchObject({
+			path: "tasks.json",
+			counts: { unfinished: 2, blocked: 0 },
+			rows: [
+				{
+					id: "T-1",
+					state: "done",
+					owner: "impl",
+					verdict: {
+						revision: result.completion.revision,
+						assessments: [{ criterionId: "AC-1", attemptIds: ["E-2"] }],
+					},
+				},
+				{ id: "T-2", state: "review", trackingOnly: true },
+				{ id: "T-3", state: "review", waitingOn: [] },
+			],
+		});
+	},
+	90000,
+);
 
 it.skipIf(process.platform === "win32")(
 	"compares a saved parser CLI with and without review: blocker, fix, two fresh decisions and finish",

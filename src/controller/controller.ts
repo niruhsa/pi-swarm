@@ -65,7 +65,8 @@ import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
-import { TaskRegistry } from "./tasks.ts";
+import { taskContributions } from "./task-delivery.ts";
+import { type Contribution, type Delivery, type TaskFacts, TaskRegistry, type TaskSummary } from "./tasks.ts";
 import { Verification } from "./verification.ts";
 
 export interface ControllerOptions {
@@ -163,6 +164,7 @@ export interface RunResults {
 	completion?: Completion;
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
+	tasks?: TaskSummary;
 	review?: ReviewSummary;
 	runId: string;
 	swarm: string;
@@ -495,6 +497,7 @@ export class SwarmController implements SwarmSource {
 	private verification?: Verification;
 	private acceptance?: Acceptance;
 	private tasks?: TaskRegistry;
+	private finalTasks?: TaskSummary;
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
 	private unavailable?: string;
@@ -842,7 +845,9 @@ export class SwarmController implements SwarmSource {
 		// (buildPlan gave them "folder" workspaces).
 		this.noGit = !this.commit || folders;
 		if (this.noGit) this.prompts = withoutGit(this.prompts);
-		if (plan.checks?.length) {
+		const trackDelivery =
+			this.tasks && (this.noGit || plan.members.every((m) => m.role !== "worker" || m.workspace.kind === "worktree"));
+		if (plan.checks?.length || trackDelivery) {
 			const workers = plan.members.filter((m) => m.role === "worker").map((m) => m.id);
 			this.provider = new CandidateProvider(
 				this.noGit
@@ -850,6 +855,8 @@ export class SwarmController implements SwarmSource {
 					: { git: this.root, branch: this.branch, base: this.commit!, workers },
 				this.runDir,
 			);
+		}
+		if (plan.checks?.length && this.provider) {
 			const warn = (s: string) => this.opts.onNotice?.(s);
 			this.verification = new Verification(this.runDir, this.runId, this.provider, plan.checks, warn);
 			this.lane = new JudgmentLane(this.provider, join(this.runDir, "scratch", this.verifierId), warn);
@@ -1109,11 +1116,11 @@ export class SwarmController implements SwarmSource {
 	// ── Board traffic ────────────────────────────────────────────────────────
 
 	/** Controller-authored projections only. Neither notes nor channel/thread rules can expand a wake. */
-	private notice(text: string, to: string[] = []): string | undefined {
+	private notice(text: string, to: string[] = [], subject?: string): string | undefined {
 		try {
 			this.board.postSync("system", { kind: "system", text: text.slice(0, 2000), to }, { explicit: true });
 		} catch {
-			const warning = "Saved; board notification failed";
+			const warning = `Saved; board notification failed${subject ? ` for ${subject}` : ""}`;
 			this.opts.onNotice?.(warning);
 			return warning;
 		}
@@ -1284,6 +1291,12 @@ export class SwarmController implements SwarmSource {
 				this.opts.onNotice?.(warning);
 			}
 		}
+		if (event.scope && this.tasks) {
+			const linked = this.tasks.linked(event.scope.affected.map((a) => a.criterionId));
+			for (const { owner } of linked) if (owner) recipients.add(owner);
+			const projection = this.syncTasks();
+			if (projection) event.text += ` ${projection}`;
+		}
 		const boardWarning = this.notice(stale ? `${stale} ${event.text}` : event.text, [...recipients]);
 		this.emit();
 		return boardWarning ?? warning ?? event.text;
@@ -1313,9 +1326,22 @@ export class SwarmController implements SwarmSource {
 				guard();
 				return { data };
 			}
-			await this.provider.ready(scope, this.assertBound(m).revision);
+			const source = await this.provider.ready(scope, this.assertBound(m).revision);
 			scope.check();
-			const { report, changed, duplicate } = review.submit(a, req, this.opts.reviewTasks);
+			this.observed = source.revision;
+			const tasks = this.tasks;
+			let projections: string[] | undefined;
+			const adapter: ReviewTasks | undefined = tasks
+				? {
+						resolve: (id) => tasks.resolve(id),
+						committed: (finding) => {
+							if (finding.severity !== "blocking") return;
+							projections ??= tasks.sync(this.taskFacts());
+							return projections.find((s) => s.startsWith(`${finding.taskId} `)) ?? `Linked task ${finding.taskId}`;
+						},
+					}
+				: this.opts.reviewTasks;
+			const { report, changed, duplicate } = review.submit(a, req, adapter);
 			if (duplicate) return { data: { report, duplicate } };
 			const warnings: string[] = [];
 			// A committed decision cannot be undone by a projection or board failure.
@@ -1323,9 +1349,10 @@ export class SwarmController implements SwarmSource {
 				let projection: string | undefined;
 				if (finding.taskId)
 					try {
-						projection = this.opts.reviewTasks?.committed(structuredClone(finding));
+						projection = adapter?.committed(structuredClone(finding));
 					} catch {
 						warnings.push(`Task projection failed for ${finding.findingId}`);
+						this.opts.onNotice?.(`Review saved; task projection failed for ${finding.findingId}`);
 					}
 				if (finding.status !== "open" && !projection) continue;
 				const last = finding.rechecks.at(-1);
@@ -1353,6 +1380,64 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
+	private taskFacts(observed = this.observed, unavailable?: string): TaskFacts {
+		const revision = !unavailable && observed && this.provider?.current(observed) ? observed : undefined;
+		return {
+			revision,
+			unavailable: revision ? undefined : (unavailable ?? "Delivery unavailable or stale"),
+			acceptance: this.acceptance?.snapshot(this.verification, revision),
+			open: this.review?.open,
+		};
+	}
+
+	/** Upstream commits are authoritative even when writing a derived task projection fails. */
+	private syncTasks(facts?: TaskFacts) {
+		if (!this.tasks) return;
+		try {
+			return this.tasks.sync(facts ?? this.taskFacts()).join("; ");
+		} catch (err) {
+			const warning = (err as Error).message;
+			this.opts.onNotice?.(warning);
+			return warning;
+		}
+	}
+
+	private async observeTasks(
+		actor: string,
+		guard: () => void,
+		submit: boolean,
+		refs?: string[],
+	): Promise<Delivery & { contributions?: Contribution[] }> {
+		const provider = this.provider;
+		if (!provider) {
+			if (refs?.length) throw new Error("No delivery for contribution references; use an unversioned note");
+			return { unavailable: "Shared or mixed checkout: unversioned tracking only" };
+		}
+		let candidate: Candidate;
+		try {
+			candidate = await provider.observe();
+		} catch (err) {
+			guard();
+			if (refs?.length) throw err;
+			return { unavailable: (err as Error).message };
+		}
+		guard();
+		let contributions: Contribution[] | undefined;
+		if (refs?.length) contributions = await taskContributions(provider, candidate, actor, refs, this.runDir, guard);
+		if (submit) {
+			guard();
+			const latest = await provider.observe();
+			guard();
+			if (latest.revision.token !== candidate.revision.token) throw new Error("Delivery changed; list_tasks and retry");
+		}
+		this.observed = candidate.revision;
+		return {
+			revision: candidate.revision,
+			unavailable: candidate.gaps.map((g) => g.reason).join("; ") || undefined,
+			contributions,
+		};
+	}
+
 	/** Parent-only entry point. The caller cannot choose an actor or carry authority into another turn. */
 	async task(req: TaskOperation): Promise<TaskReply> {
 		const turn = this.coordinatorTurn;
@@ -1369,7 +1454,11 @@ export class SwarmController implements SwarmSource {
 		const tasks = this.tasks;
 		if (!tasks) throw new Error("Task tracking not enabled");
 		guard();
-		if (req.op === "list_tasks") return { data: tasks.list(actor, req) };
+		if (req.op === "list_tasks") {
+			const { revision, unavailable } = await this.observeTasks(actor, guard, false);
+			guard();
+			return { data: tasks.list(actor, req, this.taskFacts(revision, unavailable)) };
+		}
 		if (req.op === "request_help") {
 			const help = tasks.help(actor, req);
 			const prior = this.helpPosts.get(help.key);
@@ -1396,15 +1485,28 @@ export class SwarmController implements SwarmSource {
 			if (failed && !after) throw new Error(failed);
 			return { data: failed ? { failed } : { post }, error: !!failed, endTurn: after?.note };
 		}
-		if (req.op === "complete_task" && req.contributions?.length)
-			throw new Error("Contribution tracking not enabled yet");
-		const row = tasks.mutate(actor, req);
+		const delivery =
+			req.op === "complete_task" ? await this.observeTasks(actor, guard, true, req.contributions) : undefined;
+		guard();
+		if (delivery?.revision && !this.provider?.current(delivery.revision))
+			throw new Error("Stale delivery; list_tasks again");
+		// No yields from the final live check through version check, durable commit and notification.
+		const facts = this.taskFacts(delivery?.revision, delivery?.unavailable);
+		tasks.sync(facts);
+		const row = tasks.mutate(actor, req, facts, delivery?.contributions);
 		const warning = this.notice(
-			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}`,
+			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
 			req.op === "handoff_task" ? [req.to] : [],
+			`${row.id} v${row.version}`,
 		);
 		this.emit();
-		return { data: { row, warning } };
+		return {
+			data: {
+				row,
+				warning,
+				...(delivery?.unavailable ? { unavailable: delivery.unavailable } : {}),
+			},
+		};
 	}
 
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
@@ -1444,10 +1546,14 @@ export class SwarmController implements SwarmSource {
 					: req.kind === "gap"
 						? [row.criterion.owner, "coordinator"]
 						: ["coordinator"];
+			const projection = changed && this.tasks ? this.syncTasks() : undefined;
+			if (projection && req.kind === "gap") {
+				for (const { owner } of this.tasks!.linked([req.criterionId])) if (owner) to.push(owner);
+			}
 			const warning = changed
 				? this.notice(
-						`${req.criterionId} r${row.criterionRevision}: @${actor.actor} reported ${req.kind} · ${req.note}`,
-						to,
+						`${req.criterionId} r${row.criterionRevision}: @${actor.actor} reported ${req.kind} · ${req.note}${projection ? ` · ${projection}` : ""}`,
+						[...new Set(to)],
 					)
 				: undefined;
 			if (changed) this.emit();
@@ -1479,6 +1585,7 @@ export class SwarmController implements SwarmSource {
 						: undefined,
 				})
 				.finally(() => {
+					if (this.live()) this.syncTasks();
 					this.pump();
 					this.emit();
 				});
@@ -1532,6 +1639,7 @@ export class SwarmController implements SwarmSource {
 		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
+			if (req.op === "list_tasks") return this.operation(m, req, guard);
 			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
 		if (req.op === "post") {
@@ -2123,7 +2231,9 @@ export class SwarmController implements SwarmSource {
 
 	private taskBrief(m: Member) {
 		if (!this.tasks) return "";
-		const rows = this.tasks.list(m.plan.id, { op: "list_tasks", owner: "mine" }).rows.filter((r) => r.state !== "done");
+		const rows = this.tasks
+			.list(m.plan.id, { op: "list_tasks", owner: "mine" }, this.taskFacts())
+			.rows.filter((r) => r.state !== "done");
 		const labels = rows
 			.slice(0, 8)
 			.map(
@@ -2397,7 +2507,8 @@ export class SwarmController implements SwarmSource {
 		if (this.phase !== "running" && this.phase !== "stalled") return;
 		const now = this.clock();
 		if (this.acceptance) void this.refreshAcceptance();
-		else if (this.provider && !this.verification?.busy) void this.provider.observe().catch(() => {});
+		else if (this.provider && this.verification && !this.verification.busy)
+			void this.provider.observe().catch(() => {});
 		this.monitorCheckedAt = now;
 		const finding = checkMonitor(
 			{
@@ -2663,7 +2774,10 @@ export class SwarmController implements SwarmSource {
 		if (this.nominating)
 			gaps.push({ source: "readiness", id: "nomination", reason: "Candidate capture still working", who: [] });
 		if (this.acceptance) this.observed = candidate?.revision;
-		if (!final) this.reconcileReview();
+		if (!final) {
+			this.reconcileReview();
+			if (this.live() && this.tasks) this.syncTasks(this.taskFacts(candidate?.revision, candidate?.gaps[0]?.reason));
+		}
 		return assess(v, this.verifierId, candidate, gaps, {
 			judgment: this.judgment,
 			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
@@ -2692,6 +2806,10 @@ export class SwarmController implements SwarmSource {
 		if (this.verification) return this.unmet(await this.assessment(graceMs));
 		const unmet: Unmet[] = [];
 		await this.settle(graceMs);
+		if (this.tasks && this.provider && this.live()) {
+			const candidate = await this.provider.observe().catch(() => undefined);
+			if (this.live()) this.syncTasks(this.taskFacts(candidate?.revision, candidate?.gaps[0]?.reason));
+		}
 		const busy = [...this.members.values()].filter((m) => m.turnActive || m.queued).map((m) => `@${m.plan.id}`);
 		if (busy.length)
 			unmet.push({
@@ -2947,6 +3065,28 @@ export class SwarmController implements SwarmSource {
 				},
 			};
 		}
+		if (this.tasks) {
+			let revision = this.finalFacts?.completion?.revision;
+			let unavailable = this.finalFacts?.completion?.gaps.find((g) => g.source === "delivery")?.reason;
+			if (!this.verification && this.provider) {
+				try {
+					const candidate = await this.provider.observe();
+					revision = candidate.revision;
+					unavailable = candidate.gaps[0]?.reason;
+					if (revision.kind === "git") this.branchHead = revision.commit;
+					if (this.output) {
+						await this.provider.compareOutput(candidate, this.output);
+						if ((await this.provider.observe()).revision.token !== revision.token)
+							unavailable = "Worker inputs changed during export";
+					}
+				} catch (err) {
+					unavailable = (err as Error).message;
+				}
+			}
+			const facts = this.taskFacts(revision, unavailable ?? (revision ? undefined : "No final delivery"));
+			this.syncTasks(facts);
+			this.finalTasks = this.tasks.summary(facts);
+		}
 		this.phase = outcome === "done" ? "done" : "stopped";
 		this.stall = undefined;
 		const out = this.output;
@@ -2961,6 +3101,9 @@ export class SwarmController implements SwarmSource {
 				`${completionText(this.finalFacts.completion)} ${review ? `Review ${review.candidateId ?? "not nominated"}: ${review.verdict ?? "incomplete"}. ` : ""}${line}`,
 			);
 			if (review && warning) review.notificationFailures.push(warning);
+		} else if (this.tasks) {
+			this.notice(line);
+			if (moved) this.notice(moved);
 		} else {
 			this.board.postSync("system", { kind: "system", text: line });
 			if (moved) this.board.postSync("system", { kind: "system", text: moved });
@@ -3038,6 +3181,7 @@ export class SwarmController implements SwarmSource {
 		};
 		const results: RunResults = {
 			...this.finalFacts,
+			...(this.finalTasks ? { tasks: this.finalTasks } : {}),
 			runId: this.runId,
 			swarm: this.plan.id,
 			goal: this.plan.goal,

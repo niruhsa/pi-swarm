@@ -111,8 +111,14 @@ export async function manageCriteria(ctx: ExtensionContext, swarm: LiveSwarm, cu
 		const approved = definitionChange(plan, view, draft);
 		if (row && sameCriterion(row.criterion, approved.criterion)) return;
 		change = { ...draft, ...approved };
+		const linked = plan.tasks?.filter((task) => task.criteria?.includes(id)).map((task) => task.id);
 		const preview = [
 			`Affected: ${id} only`,
+			...(linked?.length
+				? [
+						`Linked tasks: ${linked.join(", ")}. Submitted work will reopen; other claims keep their owner and advance version.`,
+					]
+				: []),
 			...(row ? ["Before:", ...criterionText(row.criterion), "Invalidates its handoff, assessments and waiver."] : []),
 			"After:",
 			...criterionText(approved.criterion),

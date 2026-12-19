@@ -87,6 +87,22 @@ Check the extra member, cost and gate before Start. Exactly one reviewer and one
 
 The coordinator calls `swarm_review_candidate` after integration. Both lanes inspect the same pinned delivery under existing turn and budget limits. Blocking findings require fixes and explicit rechecks on a fresh nomination; suggestions never block. Only `results.json` → `completion` says whether all gates passed. Inspect `review` for current versus historical verdicts, owners and gaps. See [review tools and recovery](docs/swarm-md.md#independent-review).
 
+## Shared tasks (optional)
+
+Ask for explicit tasks, or add this field to a **copy** of the [structured plan](docs/structured-smoke-plan.json). Check assignments, dependencies and links on the approval card before Start.
+
+```json
+"tasks": [
+  {"id":"T-1","description":"Implement sum","owner":"impl","files":["sum.mjs"],"criteria":["AC-1","AC-2"]},
+  {"id":"T-2","description":"Write regression tests","owner":"tests","files":["sum.test.mjs"]},
+  {"id":"T-3","description":"Exercise integrated sum","owner":"verifier","dependsOn":["T-1","T-2"]}
+]
+```
+
+Ask the coordinator to use `list_tasks` for current owners, blockers and evidence. An assignment reserves the first claim. Submission unblocks dependent work without waiting for verification; mention the next owner on the board. Handoffs move responsibility, not files or criterion ownership. Only current evidence for **all** linked criteria can verify a submission. Unlinked tasks stay tracking-only.
+
+Run history in `.pi/swarms/<run-id>/`: `plan.json` keeps approved seeds, `tasks.json` keeps versioned rows and bounded history, and `results.json` → `tasks` summarizes outstanding, blocked and stale work even after stop or failure. Reusing a saved plan starts fresh. **Tasks never gate `swarm_finish` or prove run completion.** Omit `tasks` for the existing workflow without registry tools or artifacts. See [tools, transitions and recovery](docs/swarm-md.md#shared-tasks).
+
 ## Learn more
 
 - [Quickstart](docs/quickstart-llama-cpp-mac.md): a first swarm on a 32 GB Mac in four steps.
