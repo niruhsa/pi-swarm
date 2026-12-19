@@ -85,6 +85,24 @@ export function isTaskOperation(req: unknown): req is TaskOperation {
 
 export const taskGuide =
 	"Use list_tasks (owner: mine) for current assignments and versions. Claim before starting; use update_task to start, block or resume. complete_task submits for review, not proof or run completion. Mention downstream owners yourself; dependencies never wake them. Do not poll.";
+export function fileAccessGuide(coordinator: boolean, folder: boolean) {
+	const coordination =
+		"File access is advisory. Use list_tasks for current holders, conflicts and versions. Ask via request_help({id, to, reason}) on your own task, naming the holder, both task IDs, path and requested transfer, sharing or concrete edit. Leave proposed edits to the holder. Decline or follow up on the board. Only grant_file by a permanent holder or coordinator changes sharing or transfers access. No files move.";
+	if (coordinator)
+		return (
+			coordination +
+			" Workers can reserve_file for 1–30 minutes. Cancel for an unavailable owner with zero. Ask workers to check_files before " +
+			(folder ? "submission." : "pushing.")
+		);
+	return (
+		coordination +
+		" Use reserve_file for 1–30 minutes on a free path, zero to cancel. " +
+		(folder
+			? "Call check_files before submission to review your folder changes."
+			: "After rebase and commit, call check_files before pushing so you can negotiate first. Supported team pushes check again, but automatic warnings appear in Bash output after the command returns.")
+	);
+}
+
 const descriptions: Record<TaskTool, string> = {
 	check_files:
 		"Preview advisory overlap in committed changes after rebase and commit, before pushing, or in changes to your worker folder since submission.",

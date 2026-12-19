@@ -230,6 +230,14 @@ describe("task transitions", () => {
 			},
 			fixturePlan().model,
 		);
+		const immediate = new TaskRegistry(dir, p, () => true);
+		immediate.initialize();
+		immediate.mutate("dev", { op: "claim_task", id: task.id, expectedVersion: 1 });
+		immediate.mutate("dev", { op: "update_task", action: "start", id: task.id, expectedVersion: 2 });
+		expect(
+			immediate.mutate("dev", { op: "complete_task", id: task.id, expectedVersion: 3, note: "parsed" }, facts).state,
+		).toBe("verified");
+		expect(immediate.holdings()).toEqual([]);
 		const allowed: Record<TaskState, string[]> = {
 			todo: ["claim", "handoff"],
 			claimed: ["start", "block", "handoff"],

@@ -258,3 +258,14 @@ describe("install and paths", () => {
 		expect(guide).toContain(`~/.cache/huggingface/hub/models--${org}--${repo}`);
 	});
 });
+
+it("builds the documented advisory ownership example", () => {
+	const text = read("docs/swarm-md.md").split("### Advisory file ownership")[1]!;
+	const tasks = JSON.parse(text.split("```json")[1]!.split("```")[0]!);
+	const plan = buildPlan(
+		{ ...JSON.parse(read("docs/smoke-plan.json")), tasks },
+		hostedModelFrom({ id: MAC, provider: "llamacpp" }),
+	);
+	expect(plan.tasks).toEqual(tasks);
+	expect(tasks).toHaveLength(2);
+});

@@ -372,7 +372,21 @@ if [ -n "\${PI_SWARM_GIT_DIR:-}" ] && [ "\${GIT_DIR:-}" = "$PI_SWARM_GIT_DIR" ];
 			[ -n "$lift" ] && break
 		done
 	fi
-	[ -n "$lift" ] && unset GIT_DIR GIT_WORK_TREE
+	if [ -n "$lift" ]; then
+		unset GIT_DIR GIT_WORK_TREE
+	elif [ -n "\${PI_SWARM_PREVIEW_CAPABILITY:-}" ] && [ "$1" = push ]; then
+		ref=
+		if [ "$#" = 3 ] && [ "$2" = . ]; then
+			ref=$3
+		elif [ "$#" = 4 ] && { [ "$2" = -q ] || [ "$2" = --quiet ]; } && [ "$3" = . ]; then
+			ref=$4
+		fi
+		case "$ref" in
+		"HEAD:$PI_SWARM_TEAM_BRANCH" | "HEAD:refs/heads/$PI_SWARM_TEAM_BRANCH")
+			"$PI_SWARM_PREVIEW_NODE" "$PI_SWARM_PREVIEW_CLIENT" </dev/null || echo "File preview unavailable" >&2
+			;;
+		esac
+	fi
 fi
 exec "$PI_SWARM_GIT" "$@"
 `;

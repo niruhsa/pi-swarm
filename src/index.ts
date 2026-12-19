@@ -29,7 +29,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
-import { enabledTaskTools, registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
+import { enabledTaskTools, fileAccessGuide, registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -794,6 +794,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
 				...(plan.tasks ? [taskGuide] : []),
+				...(hasFileAccess(plan) ? [fileAccessGuide(true, !!plan.noGit)] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				...(plan.members.some((m) => m.role === "reviewer")
 					? [

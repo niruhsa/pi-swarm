@@ -1524,6 +1524,7 @@ describe("SwarmController with real Pi children", () => {
 			const { c, a, b, file, close } = await accessTeam("folder");
 			try {
 				const check = { op: "check_files" } as const;
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.system).toContain("check_files");
 				const submit = { op: "complete_task", id: "T-2", expectedVersion: 3, note: "output" } as const;
 				writeFileSync(file(1, "package.json"), "{}");
 				writeFileSync(file(2, "package.json"), "{}");
@@ -1592,6 +1593,11 @@ describe("SwarmController with real Pi children", () => {
 				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({
 					data: { base: shared, head: git(2, "rev-parse", "HEAD"), warnings: [expect.stringContaining("reported")] },
 				});
+				c.setCoordinatorBusy(true);
+				await c.task({ op: "update_task", id: "T-1", action: "reopen", expectedVersion: 4, note: "recheck" });
+				await a.request({ op: "update_task", id: "T-1", action: "resume", expectedVersion: 5 });
+				await a.request({ op: "complete_task", id: "T-1", expectedVersion: 6, note: "revised handoff, no references" });
+				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({ data: { warnings: [] } });
 				const wrapper = join(c.runDir, "bin", "git");
 				renameSync(wrapper, `${wrapper}.old`);
 				await expect(b.request({ op: "check_files" })).resolves.toMatchObject({
@@ -1603,6 +1609,35 @@ describe("SwarmController with real Pi children", () => {
 					data: { row: { state: "review" }, unavailable: expect.stringContaining("No landed") },
 				});
 			} finally {
+				close();
+			}
+		}, 60000);
+		it("limits the wrapper credential to live previews and rotates it on replacement", async () => {
+			const { c, state, close } = await accessTeam("git");
+			const m = state.members.get("worker-1")!;
+			const token = m.previewCapability;
+			const client = new BoardClient(state.server.path, "worker-1", token);
+			try {
+				expect(token).toMatch(/^[0-9a-f]{64}$/);
+				expect(token).not.toBe(m.capability);
+				expect(state.members.get("verifier")?.previewCapability).toBeUndefined();
+				await expect(client.request({ op: "check_files" })).resolves.toMatchObject({
+					data: { warnings: [], base: expect.any(String), head: expect.any(String) },
+				});
+				await expect(client.request({ op: "read" })).rejects.toThrow(/expired/);
+				await expect(client.request({ op: "post", draft: { text: "forged" } })).rejects.toThrow(/expired/);
+				await expect(
+					client.request({ op: "reserve_file", id: "T-1", path: "x", minutes: 5, note: "forged", expectedVersion: 3 }),
+				).rejects.toThrow(/expired/);
+				const replacing = c.replace("worker-1");
+				await expect(client.request({ op: "check_files" })).rejects.toThrow(/expired/);
+				await replacing;
+				expect(m.previewCapability).toMatch(/^[0-9a-f]{64}$/);
+				expect(m.previewCapability).not.toBe(token);
+				await expect(client.request({ op: "check_files" })).rejects.toThrow(/expired/);
+				expect(snapshot(c).serial).toBe(4);
+			} finally {
+				client.close();
 				close();
 			}
 		}, 60000);

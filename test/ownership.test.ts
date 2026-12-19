@@ -12,7 +12,7 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 const path = "src/p.ts";
-function ownershipRegistry() {
+function ownershipRegistry(extra: (owner: string) => { path: string; mode: "exclusive" | "read-only" }[] = () => []) {
 	const dir = mkdtempSync(join(tmpdir(), "ownership-"));
 	dirs.push(dir);
 	const plan = buildPlan(
@@ -31,6 +31,7 @@ function ownershipRegistry() {
 					{ path, mode: "exclusive" },
 					{ path: "package.json", mode: "shared" },
 					{ path: "docs", mode: "read-only" },
+					...extra(owner),
 				],
 			})),
 		},
@@ -162,6 +163,26 @@ it("recovers from stopped sources and transfers one share", () => {
 			.filter((h) => h.path === path)
 			.map((h) => h.owner),
 	).toEqual(["cli"]);
+});
+it("cannot overwrite read-only assignments or exceed capacity on either operation", () => {
+	const { r, claim } = ownershipRegistry((owner) =>
+		owner === "dev"
+			? [
+					{ path: "other", mode: "exclusive" },
+					{ path: "locked", mode: "exclusive" },
+				]
+			: [
+					{ path: "locked", mode: "read-only" },
+					...Array.from({ length: 28 }, (_, i) => ({ path: String(i), mode: "read-only" as const })),
+				],
+	);
+	claim("dev");
+	claim("cli");
+	expect(() => r.changeAccess("dev", { ...grant, path: "locked" })).toThrow(/target/);
+	expect(() => r.changeAccess("dev", { ...grant, path: "other" })).toThrow(/limit/);
+	expect(() => r.changeAccess("cli", { ...reserve, id: "T-2" })).toThrow(/limit/);
+	expect(r.serial).toBe(2);
+	expect(r.changeAccess("dev", grant).rows[1]?.access).toHaveLength(32);
 });
 it("expires without writing and prunes on next save", () => {
 	const { r, claim, time, disk, list, stopped } = ownershipRegistry();

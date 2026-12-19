@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
@@ -11,7 +12,7 @@ import { hasFileAccess, preflight, taskPath } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
-import { isTaskOperation, type TaskOperation, type TaskReply, taskGuide } from "../task-tools.ts";
+import { fileAccessGuide, isTaskOperation, type TaskOperation, type TaskReply, taskGuide } from "../task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -142,6 +143,7 @@ interface Member {
 	sessionDir: string;
 	generation: number;
 	capability?: string;
+	previewCapability?: string;
 	admitted?: number;
 	bound?: Assignment;
 	preparing?: Scope;
@@ -408,7 +410,8 @@ export function memberPrompt(
 ): string {
 	return (
 		memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit)) +
-		(plan.tasks ? `\n\n${taskGuide}` : "")
+		(plan.tasks ? `\n\n${taskGuide}` : "") +
+		(m.role === "worker" && hasFileAccess(plan) ? `\n\n${fileAccessGuide(false, noGit)}` : "")
 	);
 }
 
@@ -1006,6 +1009,8 @@ export class SwarmController implements SwarmSource {
 		if (!wt?.gitDir) return {};
 		const path = this.opts.env?.PATH ?? process.env.PATH;
 		const real = findGit(path);
+		if (real && this.gitBin && hasFileAccess(this.plan) && m.plan.role === "worker" && !wt.scratch)
+			m.previewCapability = randomBytes(32).toString("hex");
 		// Inside a repository nested in the worktree or scratch folder (a submodule, a test's own
 		// repository), the wrapper lifts the pin so git finds that repository.
 		const wrapper =
@@ -1013,6 +1018,13 @@ export class SwarmController implements SwarmSource {
 				? {
 						PATH: [this.gitBin, path].filter(Boolean).join(delimiter),
 						PI_SWARM_GIT: real,
+						...(m.previewCapability
+							? {
+									PI_SWARM_PREVIEW_CAPABILITY: m.previewCapability,
+									PI_SWARM_PREVIEW_NODE: process.execPath,
+									PI_SWARM_PREVIEW_CLIENT: fileURLToPath(new URL("./push-preview.mjs", import.meta.url)),
+								}
+							: {}),
 						PI_SWARM_GIT_DIR: wt.gitDir,
 						PI_SWARM_WORKTREE: realpathSync(wt.path),
 						PI_SWARM_SCRATCH_DIR: realpathSync(scratch),
@@ -1059,7 +1071,8 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) +
 				this.verificationBrief(m) +
-				(this.tasks ? `\n\n${taskGuide}` : ""),
+				(this.tasks ? `\n\n${taskGuide}` : "") +
+				(m.plan.role === "worker" && hasFileAccess(plan) ? `\n\n${fileAccessGuide(false, this.noGit)}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.role === "reviewer"
 				? ["--no-builtin-tools", "--no-mcp", "--no-context-files"]
@@ -1081,6 +1094,9 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
 				PI_SWARM_CAPABILITY: m.capability,
+				PI_SWARM_PREVIEW_CAPABILITY: undefined,
+				PI_SWARM_PREVIEW_NODE: undefined,
+				PI_SWARM_PREVIEW_CLIENT: undefined,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_FILE_ACCESS: hasFileAccess(plan) && m.plan.role === "worker" ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
@@ -1165,14 +1181,18 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/** Capture at admission. Call again in the synchronous commit section after any observation. */
-	private fence(m: Member, capability?: string): () => void {
+	private fence(
+		m: Member,
+		capability?: string,
+		credential: "capability" | "previewCapability" = "capability",
+	): () => void {
 		const generation = m.generation;
 		const turn = m.admitted;
 		const guard = () => {
 			if (
 				!this.live() ||
 				!capability ||
-				m.capability !== capability ||
+				m[credential] !== capability ||
 				generation !== m.generation ||
 				!turn ||
 				m.admitted !== turn ||
@@ -1540,7 +1560,11 @@ export class SwarmController implements SwarmSource {
 				} else {
 					const commits = contributions?.filter((c) => c.status === "delivered").map((c) => c.value);
 					if (commits?.length) previewPaths = await reportedChanges(this.root, commits);
-					else previewError = "No landed contributions cited for file preview";
+					else {
+						// A successful handoff without delivered references supersedes prior reports for this task.
+						previewPaths = [];
+						previewError = "No landed contributions cited for file preview";
+					}
 				}
 			} catch {
 				previewError = "File preview unavailable for this submission";
@@ -1784,7 +1808,11 @@ export class SwarmController implements SwarmSource {
 	private handle: BoardHandler = async (member, req, capability) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
-		const turn = this.plan.checks?.length || this.tasks ? this.fence(m, capability) : undefined;
+		const preview = req.op === "check_files" && capability && capability === m.previewCapability;
+		const turn =
+			this.plan.checks?.length || this.tasks
+				? this.fence(m, capability, preview ? "previewCapability" : "capability")
+				: undefined;
 		const guard =
 			turn && this.isLane(m)
 				? () => {
@@ -2825,6 +2853,7 @@ export class SwarmController implements SwarmSource {
 		this.cancelMember(m, "member stopped or replaced");
 		m.stopping = true;
 		m.capability = undefined;
+		m.previewCapability = undefined;
 		m.queued = false;
 		this.queue = this.queue.filter((q) => q !== m.plan.id);
 	}
