@@ -710,6 +710,35 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
+	it("legacy baseline: failed test then git status and confident sign-off still finishes done", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		let head = "";
+		const transcript: string[] = [];
+		hook = (r) => {
+			if (r.step === 0) return { tool: "read_board" };
+			if (r.member !== "verifier" || !head) return { tool: "swarm_wait" };
+			transcript.push(JSON.stringify(r.messages.at(-1)));
+			if (r.step === 1) return { tool: "bash", args: { command: "sh test.sh" } };
+			if (r.step === 2) return { tool: "bash", args: { command: "git status" } };
+			if (r.step === 3)
+				return { tool: "post_message", args: { kind: "result", text: `@coordinator tests passed on ${head}` } };
+			return { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"));
+			head = landFile(cwd, c.branch, "test.sh", "echo DELIBERATE_FAILURE; exit 1\n");
+			c.board.postSync("worker-1", { text: "@verifier please check" });
+			await until(() => transcript.length >= 4 && parked(c, "verifier"));
+			expect(transcript[1]).toContain("DELIBERATE_FAILURE");
+			expect(transcript[2]).toContain("working tree clean");
+			expect(await c.finish("Confident sign-off")).toMatchObject({ outcome: "done" });
+		} finally {
+			hook = undefined;
+		}
+	}, 90_000);
+
 	it("a verifier with a worktree of its own signs off on the head it tested there, and the run finishes", async () => {
 		const cwd = repo();
 		const p = plan();
