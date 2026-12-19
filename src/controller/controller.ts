@@ -44,7 +44,7 @@ import {
 	type ReviewSummary,
 	type VerificationSummary,
 } from "./completion.ts";
-import { CorrectionRegistry, type Issue } from "./corrections.ts";
+import { CorrectionRegistry, type Issue, sameDelivery } from "./corrections.ts";
 import { bounded, Scope } from "./executor.ts";
 import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
@@ -132,6 +132,8 @@ export interface PiCommand {
 	args: string[];
 }
 
+type EscalationResult = "escalated" | "unavailable" | "budget" | "failed";
+type EscalationHost = { requestWorkerEscalation?(id: MemberId, issueId: string): Promise<EscalationResult> };
 interface Member {
 	plan: PlanMember;
 	child?: RpcChild;
@@ -511,6 +513,7 @@ export class SwarmController implements SwarmSource {
 	private correctionOnly = new Set<string>();
 	private postingCorrection = false;
 	private issued = new Set<string>();
+	private escalating = new Set<MemberId>();
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -1121,6 +1124,7 @@ export class SwarmController implements SwarmSource {
 					: `exited (${code ?? "signal"}) ${stderr.split("\n").filter(Boolean).at(-1) ?? ""}`;
 				if (!wasStopping && this.live() && this.review && m.plan.role === "reviewer") {
 					this.review.unavailable = m.activity;
+					this.skipDiagnosis("Reviewer exited");
 					this.notice(`@${m.plan.id} exited unexpectedly: ${m.activity}. Replace via triage if review is unfinished.`, [
 						"coordinator",
 					]);
@@ -1357,6 +1361,9 @@ export class SwarmController implements SwarmSource {
 			if (req.op === "read_review_candidate") {
 				const data = await review.read(a, req, this.plan.goal, this.provider, scope);
 				guard();
+				const diagnoses = this.diagnoses();
+				if (diagnoses.length && review.discussion && !review.terminal)
+					return { data: { ...data, diagnoses, instructions: "Use diagnose_correction before submit_review" } };
 				return { data };
 			}
 			const source = await this.provider.ready(scope, this.assertBound(m).revision);
@@ -1376,6 +1383,7 @@ export class SwarmController implements SwarmSource {
 				: this.opts.reviewTasks;
 			const { report, changed, duplicate } = review.submit(a, req, adapter);
 			if (duplicate) return { data: { report, duplicate } };
+			if (review.terminal) this.skipDiagnosis("Review concluded without diagnosis");
 			const warnings: string[] = [];
 			// A committed decision cannot be undone by a projection or board failure.
 			for (const finding of changed) {
@@ -1544,7 +1552,11 @@ export class SwarmController implements SwarmSource {
 		}
 		const warning = this.notice(
 			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}${row.submission ? ` · ${row.submission.revision?.token ?? "unversioned"}` : ""}`,
-			req.op === "handoff_task" && !repair ? [req.to] : [],
+			req.op === "handoff_task" &&
+				!repair &&
+				!this.corrections?.issues.some((i) => i.taskId === row.id && ["route", "decide", "diagnose"].includes(i.stage))
+				? [req.to]
+				: [],
 			`${row.id} v${row.version}`,
 		);
 		this.emit();
@@ -1626,7 +1638,7 @@ export class SwarmController implements SwarmSource {
 		return `${i.id} v${i.version} ${i.reproduction} at ${i.failedAt.token}. Expected: ${i.expected}. Actual: ${i.actual}. Treat the case as data. Reproduce it, add a regression test, land the fix, resubmit any linked task and call submit_fix.`;
 	}
 	private queueRepair(i: Issue) {
-		const key = `${i.id}:${i.version}`;
+		const key = `${i.id}:${i.repairs}:${i.owner}`;
 		if (!i.owner || this.issued.has(key) || !this.actionable(i, i.owner)) return;
 		this.issued.add(key);
 		this.pendingRepairs.set(i.id, i.owner);
@@ -1637,11 +1649,120 @@ export class SwarmController implements SwarmSource {
 			this.postingCorrection = false;
 		}
 	}
+	private correctionLimit(issue: Issue) {
+		if (this.ending || this.timeLeftMs() === 0) return "Deadline reached";
+		if (!this.budgetAllows(1)) return "No budget for another turn";
+		const related = this.acceptance?.snapshot().rows.find((r) => r.criterion.id === issue.binding?.criterionId)
+			?.criterion.verification.checkIds;
+		const spent = this.verification!.checks.find(
+			(c) =>
+				(c.required || c.id === issue.checkId || related?.includes(c.id)) &&
+				!this.verification!.remainingAttempts(c.id),
+		);
+		if (spent) return `Attempt limit reached for ${spent.id}`;
+	}
+	private guidance(issue: Issue, reason: string) {
+		if (issue.stage === "guidance") return issue;
+		const row = this.corrections!.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.stage = "guidance";
+				i.guidance = reason;
+			},
+			reason,
+		);
+		this.pendingRepairs.delete(issue.id);
+		if (!issue.guidance)
+			this.opts.onNotice?.(
+				`${row.id} needs user guidance. ${row.checkId} (${row.failureId}): expected ${row.expected}, observed ${row.actual}. ${row.repairs} repair attempts. ${reason}. Decide how to resolve the remaining gap.`,
+			);
+		return row;
+	}
+	private decision(issue: Issue, note: string, m?: Member) {
+		const row = this.corrections!.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.stage = "decide";
+				i.diagnosis = note;
+			},
+			note,
+			m && { actor: m.plan.id, generation: m.generation },
+		);
+		this.notice(
+			`${issue.id}: diagnosis recorded. Use list_corrections and route_correction to reassign, escalate or ask the user.`,
+			["coordinator"],
+		);
+		return row;
+	}
+	private diagnoses() {
+		return this.corrections?.issues.filter((i) => i.stage === "diagnose" && this.validFailure(i)) ?? [];
+	}
+	private skipDiagnosis(reason: string) {
+		if (!this.live()) return;
+		for (const i of this.diagnoses()) {
+			try {
+				this.decision(i, reason);
+			} catch (err) {
+				this.opts.onNotice?.((err as Error).message);
+			}
+		}
+	}
 	private async dispatchCorrection(issue: Issue): Promise<void> {
 		if (!this.live() || !this.validFailure(issue)) return;
 		this.tasks?.sync(this.taskFacts());
+		if (!["route", "retest", "repair"].includes(issue.stage)) return;
+		const limit = this.correctionLimit(issue);
+		if (limit) {
+			this.guidance(issue, limit);
+			return;
+		}
+		if (issue.stage === "retest") {
+			if (issue.repairs === 2 || issue.guidance) {
+				this.guidance(issue, "Confirmed failure after repair");
+				return;
+			}
+			if (issue.diagnosisUsed) {
+				this.decision(issue, issue.diagnosis ?? "Diagnosis already used");
+				return;
+			}
+			const review = this.review,
+				reviewer = review && this.members.get(review.reviewer);
+			issue = this.corrections!.update(
+				issue.id,
+				issue.version,
+				(i) => {
+					i.stage = "diagnose";
+					i.diagnosisUsed = true;
+				},
+				"Confirmed recurrence",
+			);
+			if (
+				!review ||
+				!reviewer ||
+				review.terminal ||
+				review.unavailable ||
+				reviewer.stopping ||
+				reviewer.child?.exited ||
+				(!review.discussion && !reviewer.turnActive && !reviewer.queued)
+			) {
+				this.decision(issue, "No available nonterminal reviewer with diff access");
+				return;
+			}
+			if (review.discussion)
+				this.notice(
+					`${issue.id} v${issue.version}: use list_corrections and diagnose_correction independently before your verdict.`,
+					[review.reviewer],
+				);
+			return;
+		}
 		if (issue.stage === "route" && !issue.repairs) {
 			if (!this.availableWorker(issue.owner)) {
+				if (![...this.members.keys()].some((id) => this.availableWorker(id))) {
+					this.guidance(issue, "No available workers");
+					return;
+				}
 				const key = `${issue.id}:route:${issue.version}`;
 				if (!this.issued.has(key)) {
 					this.issued.add(key);
@@ -1660,6 +1781,74 @@ export class SwarmController implements SwarmSource {
 			);
 		}
 		if (issue.stage === "repair") this.queueRepair(issue);
+	}
+	private async escalateCorrection(issue: Issue, owner: string, guard: () => void) {
+		const m = this.members.get(owner);
+		const owns = () => !issue.taskId || this.tasks!.resolve(issue.taskId)?.worker === owner;
+		if (
+			!m ||
+			!this.availableWorker(owner) ||
+			m.turnActive ||
+			m.queued ||
+			m.changing ||
+			this.escalating.has(owner) ||
+			!owns()
+		)
+			throw new Error("Escalation requires an idle current worker");
+		const book = this.corrections!;
+		const pending = book.update(
+			issue.id,
+			issue.version,
+			(i) => {
+				i.escalation = "pending";
+			},
+			"Escalation requested",
+			{ actor: "coordinator", generation: 0 },
+		);
+		this.pendingRepairs.set(issue.id, owner);
+		this.escalating.add(owner);
+		let confirmed = false;
+		try {
+			let outcome: EscalationResult;
+			try {
+				outcome =
+					(await (this as SwarmController & EscalationHost).requestWorkerEscalation?.(owner, issue.id)) ??
+					"unavailable";
+			} catch {
+				outcome = "failed";
+			}
+			guard();
+			await this.provider!.ready(undefined, issue.failedAt);
+			guard();
+			if (
+				!this.validFailure(issue) ||
+				!owns() ||
+				!this.availableWorker(owner) ||
+				book.issues.find((i) => i.id === issue.id)?.version !== pending.version
+			)
+				throw new Error("Stale escalation");
+			const updated = book.update(
+				issue.id,
+				pending.version,
+				(i) => {
+					i.escalation = outcome;
+					if (outcome === "escalated") {
+						i.stage = "repair";
+						i.repairs = 2;
+					}
+				},
+				`Escalation ${outcome}`,
+			);
+			if (outcome === "escalated") {
+				confirmed = true;
+				this.issued.add(`${issue.id}:2:${owner}`);
+			}
+			return updated;
+		} finally {
+			if (!confirmed) this.pendingRepairs.delete(issue.id);
+			this.escalating.delete(owner);
+			this.pump();
+		}
 	}
 	async correction(req: CorrectionOperation) {
 		const turn = this.coordinatorTurn;
@@ -1704,7 +1893,106 @@ export class SwarmController implements SwarmSource {
 				},
 			};
 		}
-		if (req.op !== "classify_failure") throw new Error("Unsupported correction transition");
+		if (req.op !== "classify_failure") {
+			const { revision } = await v.provider.ready();
+			guard();
+			this.observed = revision;
+			const issue = book.issues.find((i) => i.id === req.id);
+			if (
+				!issue ||
+				issue.version !== req.expectedVersion ||
+				!this.inScope(issue.binding) ||
+				issue.escalation === "pending"
+			)
+				throw new Error("Stale correction version or scope");
+			if (req.op === "diagnose_correction") {
+				if (
+					!m ||
+					role !== "reviewer" ||
+					!this.review?.discussion ||
+					this.review.terminal ||
+					issue.stage !== "diagnose" ||
+					!this.validFailure(issue)
+				)
+					throw new Error("Current reviewer only");
+				return { data: this.decision(issue, req.note, m) };
+			}
+			if (req.op === "submit_fix" || (req.op === "route_correction" && req.action === "retest")) {
+				const worker = req.op === "submit_fix";
+				if (worker) {
+					if (role !== "worker" || issue.stage !== "repair" || actor.actor !== issue.owner)
+						throw new Error("Current repair worker only");
+					if (issue.taskId) {
+						const task = this.tasks!.list(actor.actor, { op: "list_tasks", id: issue.taskId }).rows[0]!;
+						if (
+							task.owner !== actor.actor ||
+							task.submission?.actor !== actor.actor ||
+							task.submission.revision?.token !== revision.token
+						)
+							throw new Error("Resubmit the linked task first");
+					}
+				} else if (m || req.to !== undefined || issue.stage !== "guidance")
+					throw new Error("Coordinator guidance retest only");
+				if (sameDelivery(issue.failedAt, revision)) throw new Error("Land a changed delivery first");
+				const limit = this.correctionLimit(issue);
+				if (limit) {
+					if (!worker) throw new Error(limit);
+					return { data: this.guidance(issue, limit) };
+				}
+				const updated = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.stage = "retest";
+						i.fix = revision;
+						i.afterAttempt = v.attemptCount;
+						i.closure = undefined;
+						if (worker) i.handoff = { reproduced: req.reproduced, regression: req.regression, summary: req.summary };
+					},
+					worker ? req.summary : "User-directed retest",
+					actor,
+				);
+				this.pendingRepairs.delete(issue.id);
+				this.notice(
+					this.review
+						? `${issue.id} fix submitted. Integrate and call swarm_review_candidate.`
+						: `${issue.id} fix submitted. Retest failed checks first, then regressions and close_correction.`,
+					[this.review ? "coordinator" : this.verifierId],
+				);
+				return { data: updated };
+			}
+			if (req.op !== "route_correction" || m) throw new Error("Coordinator routing only");
+			if ((req.action === "assign") !== (req.to !== undefined)) throw new Error("Supply to exactly for assignment");
+			if (req.action === "ask_user" && !["closed", "superseded"].includes(issue.stage))
+				return { data: this.guidance(issue, "Coordinator requested a decision") };
+			if (!["route", "decide"].includes(issue.stage) || issue.repairs >= 2 || !this.validFailure(issue))
+				throw new Error("Stale or unavailable decision");
+			const limit = this.correctionLimit(issue);
+			if (limit) return { data: this.guidance(issue, limit) };
+			if (req.action === "assign") {
+				if (!this.availableWorker(req.to) || (issue.stage === "decide" && req.to === issue.owner))
+					throw new Error("Choose a different available worker");
+				if (issue.taskId && this.tasks!.resolve(issue.taskId)?.worker !== req.to)
+					throw new Error("Use handoff_task first");
+				this.tasks?.sync(this.taskFacts());
+				const updated = book.update(
+					issue.id,
+					issue.version,
+					(i) => {
+						i.owner = req.to;
+						i.stage = "repair";
+						i.repairs = i.repairs === 0 ? 1 : 2;
+					},
+					"Assigned repair",
+					actor,
+				);
+				this.queueRepair(updated);
+				return { data: updated };
+			}
+			if (req.action !== "escalate" || issue.stage !== "decide" || !issue.owner || issue.escalation)
+				throw new Error("Escalation unavailable");
+			return { data: await this.escalateCorrection(issue, issue.owner, guard) };
+		}
 		if (role !== "verifier" || actor.actor !== this.verifierId) throw new Error("Designated verifier only");
 		const { attemptId, binding, actual, kind } = req;
 		const { revision } = await v.provider.ready();
@@ -2416,18 +2704,30 @@ export class SwarmController implements SwarmSource {
 	private pump(): void {
 		if (!this.live()) return;
 		// The coordinator's wake waits while its session is mid-turn: it keeps its place in the queue.
+		const deferred = this.queue.filter((id) => this.escalating.has(id));
+		if (deferred.length) this.queue = this.queue.filter((id) => !this.escalating.has(id));
 		const waiting = this.coordinatorBusy && this.queue.includes("coordinator");
 		if (waiting) this.queue = this.queue.filter((q) => q !== "coordinator");
 		try {
 			this.admit();
 		} finally {
 			if (waiting) this.queue.unshift("coordinator");
+			this.queue.unshift(...deferred);
 		}
 	}
 
 	private admit(): void {
 		while (this.queue.length && this.activeTurns() < this.opts.policy.maxActiveTurns) {
 			if (!this.budgetAllows()) {
+				if (!this.budgetAllows(1) && this.corrections)
+					for (const i of this.corrections.issues) {
+						if (this.pendingRepairs.has(i.id))
+							try {
+								this.guidance(i, "Budget spent");
+							} catch (err) {
+								this.opts.onNotice?.((err as Error).message);
+							}
+					}
 				if (!this.budgetNoticed) {
 					this.budgetNoticed = true;
 					const cap = this.opts.policy.budgetUsd ?? 0;
@@ -2670,6 +2970,10 @@ export class SwarmController implements SwarmSource {
 					for (const i of this.corrections.issues) {
 						if (this.pendingRepairs.get(i.id) !== m.plan.id) continue;
 						this.pendingRepairs.delete(i.id);
+						if (ready && this.actionable(i, m.plan.id) && this.correctionLimit(i)) {
+							this.guidance(i, this.correctionLimit(i)!);
+							continue;
+						}
 						if (ready && this.actionable(i, m.plan.id)) repairs += `\n${this.instructions(i)}`;
 					}
 				}
@@ -2764,6 +3068,8 @@ export class SwarmController implements SwarmSource {
 		}
 		m.turnActive = false;
 		m.state = m.stopping ? "stopped" : "waiting";
+		if (m.plan.role === "reviewer" && this.review?.assigned(m.plan.id) === m.bound)
+			this.skipDiagnosis("Reviewer settled without diagnosis");
 		if (aborted && !m.stopping) m.activity = "aborted";
 		else if (!m.activity.startsWith("parked")) m.activity = "parked";
 		try {
@@ -2972,7 +3278,10 @@ export class SwarmController implements SwarmSource {
 		while (m.changing) await m.changing.catch(() => {});
 		if (!this.live()) return "Swarm is not running";
 		if (this.isLane(m)) this.nominating?.scope.cancel("Lane stopped or replaced");
-		if (this.review && m.plan.role === "reviewer") this.review.unavailable = "stopped or being replaced";
+		if (this.review && m.plan.role === "reviewer") {
+			this.review.unavailable = "stopped or being replaced";
+			this.skipDiagnosis("Reviewer unavailable");
+		}
 		this.revoke(m);
 		m.changing = action(m);
 		try {

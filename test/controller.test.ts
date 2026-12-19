@@ -2411,6 +2411,185 @@ describe("SwarmController with real Pi children", () => {
 			expect(bugs(c).issues).toMatchObject([{ stage: "route", repairs: 0 }]);
 			expect(c.board.entries.find((e) => e.text.includes("BUG-1"))?.to).toEqual(["coordinator"]);
 		}, 60000);
+		const handoff = { reproduced: "four instead of five", regression: "added probe", summary: "landed fix" };
+		it.each(["assign", "escalated", "budget", "unavailable", "failed", "late", "terminal", "unread", "exit"])(
+			"corrections cap edits across replacement and misleading repeats (%s)",
+			async (outcome) => {
+				const original = planning.preflight;
+				vi.spyOn(planning, "preflight").mockImplementation((p) => original(p, false));
+				const cwd = repo(),
+					p = reviewed(),
+					notices: string[] = [],
+					repairWakes: string[] = [];
+				p.corrections = true;
+				p.members.push({ ...p.members[1]!, id: "other" });
+				if (outcome === "assign") p.tasks = [{ ...tracked[0]!, owner: "worker-1" }];
+				const c = controller(cwd, { maxActiveTurns: 1 }, [], undefined, undefined, {
+					plan: p,
+					onNotice: (n) => notices.push(n),
+				});
+				const current = () => (existsSync(join(c.runDir, "corrections.json")) ? bugs(c).issues[0] : undefined);
+				const stage = (s: string) => current()?.stage === s;
+				const park = { tool: "swarm_wait" };
+				let attempt = 0;
+				hook = (r) => {
+					const i = current();
+					if (r.member === "inspect") {
+						if (outcome === "unread") return park;
+						if (outcome === "terminal" && r.step === 1)
+							return {
+								tool: "submit_review",
+								args: { ...reviewIds(r.lastUser), verdict: "approved", findings: [], rechecks: [] },
+							};
+						if (!r.step) return { tool: "read_review_candidate", args: reviewIds(r.lastUser) };
+						if (r.step === 1 && i?.stage === "diagnose")
+							return {
+								tool: "diagnose_correction",
+								args: { id: i.id, expectedVersion: i.version, note: "wrong fallback branch" },
+							};
+						return park;
+					}
+					if (!r.step) return { tool: "read_board" };
+					if (r.member === "verifier") {
+						if (r.step === 1) {
+							attempt++;
+							return runCheck;
+						}
+						if (r.step === 2 || r.step === 3)
+							return {
+								...failure,
+								args: { ...failure.args, attemptId: `E-${attempt}`, actual: `case ${r.step} returned four` },
+							};
+						return park;
+					}
+					if (i?.stage !== "repair" || !r.lastUser.includes("BUG-1")) return park;
+					if (r.step === 1) {
+						repairWakes.push(r.member);
+						landFile(cwd, c.branch, "probe.cjs", `// fix ${i.repairs}\nprocess.exit(1)`);
+					}
+					if (p.tasks) {
+						const t = c.snapshot().tasks!.rows[0]!;
+						const ref = { id: t.id, expectedVersion: t.version };
+						if (t.state === "todo") return { tool: "claim_task", args: ref };
+						if (["claimed", "changes_requested"].includes(t.state))
+							return { tool: "update_task", args: { ...ref, action: t.state === "claimed" ? "start" : "resume" } };
+						if (t.state === "in_progress") return { tool: "complete_task", args: { ...ref, note: "landed" } };
+					}
+					if (r.step < 6) return { tool: "submit_fix", args: { ...handoff, id: i.id, expectedVersion: i.version } };
+					return park;
+				};
+				const escalate = vi.fn(async (id: string) => {
+					if (outcome === "escalated") await c.replace(id);
+					if (outcome === "late") await c.stop();
+					return outcome === "late" ? "escalated" : outcome;
+				});
+				Object.defineProperty(c, "requestWorkerEscalation", {
+					configurable: true,
+					value: outcome === "assign" ? undefined : escalate,
+				});
+				try {
+					await c.start();
+					await until(() => parked(c, "worker-1") && parked(c, "other"));
+					landFile(cwd, c.branch, "probe.cjs", "process.exit(1)");
+					await c.reviewCandidate();
+					await until(() => stage("retest") && parked(c, "worker-1") && c.idle(), 15000, "first repair");
+					if (outcome === "exit") await c.stopMember("inspect");
+					await c.reviewCandidate();
+					await until(
+						() => stage("decide") && (outcome === "exit" || parked(c, "inspect")) && c.idle(),
+						15000,
+						"diagnosis",
+					);
+					if (["terminal", "unread", "exit"].includes(outcome)) {
+						expect(current()?.diagnosis).toMatch(/reviewer/i);
+						expect(c.snapshot().review?.reports).toHaveLength(outcome === "terminal" ? 2 : 0);
+						expect(c.snapshot().members.find((m) => m.id === "inspect")?.wakes).toBe(outcome === "exit" ? 1 : 2);
+						return;
+					}
+					expect(current()).toMatchObject({ repairs: 1, diagnosisUsed: true, diagnosis: "wrong fallback branch" });
+					expect(c.snapshot().review?.reports).toHaveLength(0);
+					c.setCoordinatorBusy(true);
+					const ref = { id: "BUG-1", expectedVersion: current()!.version };
+					if (outcome === "assign") {
+						await expect(
+							c.correction({ op: "route_correction", ...ref, action: "assign", to: "other" }),
+						).rejects.toThrow(/handoff_task/);
+						await c.task({
+							op: "handoff_task",
+							id: "T-1",
+							to: "other",
+							expectedVersion: c.snapshot().tasks!.rows[0]!.version,
+							note: "fix recurrence",
+						});
+						await c.correction({ op: "route_correction", ...ref, action: "assign", to: "other" });
+					} else {
+						const decision = c.correction({ op: "route_correction", ...ref, action: "escalate" });
+						if (outcome === "late") {
+							await expect(decision).rejects.toThrow();
+							expect(repairWakes).toHaveLength(1);
+							return;
+						}
+						await decision;
+						expect(escalate).toHaveBeenCalledExactlyOnceWith("worker-1", "BUG-1");
+						if (outcome !== "escalated") {
+							expect(current()).toMatchObject({ stage: "decide", repairs: 1 });
+							expect(repairWakes).toHaveLength(1);
+							return;
+						}
+					}
+					c.setCoordinatorBusy(false);
+					await until(() => stage("retest") && current()?.repairs === 2, 15000, "second repair");
+					await c.reviewCandidate();
+					await until(() => stage("guidance") && parked(c, "verifier"), 15000, "guidance");
+					expect(repairWakes).toEqual(["worker-1", outcome === "assign" ? "other" : "worker-1"]);
+					expect(notices.filter((n) => n.includes("BUG-1"))).toHaveLength(1);
+					const stages = bugs(c)
+						.history.map((t) => t.issue?.stage)
+						.filter((s) => s && s !== "route");
+					expect(stages.filter((s, n) => s !== stages[n - 1])).toEqual([
+						"repair",
+						"retest",
+						"diagnose",
+						"decide",
+						"repair",
+						"retest",
+						"guidance",
+					]);
+					if (outcome === "assign") {
+						await until(() => c.idle());
+						c.setCoordinatorBusy(true);
+						const retest = {
+							op: "route_correction",
+							id: "BUG-1",
+							expectedVersion: current()!.version,
+							action: "retest",
+						} as const;
+						await expect(c.correction(retest)).rejects.toThrow(/changed delivery/);
+						landFile(cwd, c.branch, "probe.cjs", "// user fix\nprocess.exit(1)");
+						await c.correction(retest);
+						c.setCoordinatorBusy(false);
+						await c.reviewCandidate();
+						await until(() => stage("guidance") && parked(c, "verifier"), 15000, "user retest");
+						expect(current()?.repairs).toBe(2);
+						expect(repairWakes).toHaveLength(2);
+						expect(notices.filter((n) => n.includes("BUG-1"))).toHaveLength(1);
+					}
+					expect((await c.stop()).completion?.status).toBe("incomplete");
+				} finally {
+					Reflect.deleteProperty(c, "requestWorkerEscalation");
+				}
+			},
+			90000,
+		);
+		it("corrections stop dispatch at attempt eight", async () => {
+			const { c, wake } = await checked("folder", "process.exit(1)", { corrections: true });
+			await wake(...Array(8).fill(runCheck), {
+				...failure,
+				args: { ...failure.args, binding: undefined, attemptId: "E-8" },
+			});
+			expect(bugs(c).issues).toMatchObject([{ stage: "guidance", repairs: 0 }]);
+			expect(c.snapshot().members.find((m) => m.id === "worker-1")?.wakes).toBe(1);
+		}, 60000);
 		it("routes approved edits only to affected members, rebriefs replacements and fences old reports", async () => {
 			const extra = { ...plan().members[1]!, id: "other" };
 			const scopeChanged = vi.fn(() => ["worker-1"]);

@@ -18,6 +18,10 @@ export type Issue = Defect & {
 	repairs: 0 | 1 | 2;
 	diagnosisUsed: boolean;
 } & {
+	handoff?: { reproduced: string; regression: string; summary: string };
+	diagnosis?: string;
+	escalation?: "pending" | "failed" | "budget" | "unavailable" | "escalated";
+	guidance?: string;
 	fix?: DeliveryRevision;
 	afterAttempt?: number;
 	closure?: { revision: DeliveryRevision; attemptIds: string[]; verifier: MemberId };
@@ -40,6 +44,11 @@ interface Transition extends Actor {
 export const sameBinding = (a?: Binding, b?: Binding) =>
 	a?.criterionId === b?.criterionId && a?.criterionRevision === b?.criterionRevision;
 
+export function sameDelivery(a: DeliveryRevision, b: DeliveryRevision) {
+	return a.kind === "git"
+		? b.kind === "git" && a.commit === b.commit
+		: b.kind === "folder" && a.manifest === b.manifest;
+}
 export class CorrectionRegistry {
 	private state: CorrectionSnapshot = { schemaVersion: 1, serial: 0, observations: [], issues: [], history: [] };
 	private pending?: CorrectionSnapshot;
@@ -132,7 +141,19 @@ export class CorrectionRegistry {
 			diagnosisUsed: false,
 		};
 		if (!prior) issues.push(issue);
+		// Rewording or re-running an outstanding failure does not nominate another editor.
+		const previousOwner = issue.owner;
+		const previousTask = issue.taskId;
 		Object.assign(issue, defect, { version: issue.version + 1 });
+		if (prior && issue.repairs && issue.stage !== "superseded") {
+			issue.owner = previousOwner;
+			issue.taskId = previousTask;
+		}
+		if (issue.stage === "closed" || issue.stage === "superseded") {
+			issue.closure = undefined;
+			issue.stage = issue.repairs ? "retest" : "route";
+		}
+
 		next.history.at(-1)!.issue = structuredClone(issue);
 		this.save(next);
 		return structuredClone(issue);
