@@ -4,6 +4,7 @@ import type { CandidateRead, ReviewSubmission } from "../board/socket.ts";
 import { printable } from "../plan.ts";
 import type { AcceptanceCriterion, DeliveryRevision } from "../types.ts";
 import { type CandidateProvider, type ReviewView, reviewPath } from "./candidate.ts";
+import type { Gap } from "./completion.ts";
 import type { Scope } from "./executor.ts";
 
 export interface Assignment {
@@ -54,6 +55,7 @@ function slicePage(body: string, page: number) {
 
 /** Run-local state. Only the controller can publish assignments, never a mention or a saved plan. */
 export class Review {
+	unavailable?: string;
 	private pages = new Set<number>();
 	private reports: ReviewReport[] = [];
 	private findings: Finding[] = [];
@@ -289,10 +291,68 @@ export class Review {
 		return { report, changed: [...updates, ...fresh], duplicate: false };
 	}
 
+	/** Keep historical approvals visible, but only expose a verdict for the observed nomination. */
+	snapshot(revision?: DeliveryRevision, criteriaVersion?: number) {
+		const gaps: Gap[] = [];
+		const latest = this.nominations.at(-1);
+		const current = !!(
+			this.current &&
+			this.current.revision.token === revision?.token &&
+			this.current.criteriaVersion === criteriaVersion
+		);
+		const report = current ? this.report : undefined;
+		if (!current)
+			gaps.push({
+				source: "review",
+				id: latest ? "stale" : "nomination",
+				who: ["coordinator"],
+				reason: `${latest ? `${latest.candidateId} stale: ${latest.stale ?? "delivery changed or unavailable"}` : "No nomination"}. Use swarm_review_candidate after integration.${this.failure ? ` ${this.failure}` : ""}`,
+			});
+		else if (!report || report.verdict === "incomplete")
+			gaps.push({
+				source: "review",
+				id: "incomplete",
+				who: this.unavailable ? ["coordinator"] : [this.reviewer],
+				reason: `@${this.reviewer} has not completed independent review for ${latest!.candidateId}: ${report?.note ?? this.failure ?? `diff pages ${this.pages.size}/${pageCount(this.view!.diff)}`}`,
+			});
+		if (this.unavailable && report?.verdict !== "approved")
+			gaps.push({
+				source: "review",
+				id: "unavailable",
+				who: ["coordinator"],
+				reason: `@${this.reviewer} unavailable: ${this.unavailable}. Replace through triage or end incomplete.`,
+			});
+		for (const f of this.open)
+			gaps.push({
+				source: "review",
+				id: f.findingId,
+				who: [f.route!],
+				reason: `Blocking finding ${f.findingId} for @${f.route}: ${f.rechecks.at(-1)?.rationale ?? f.reasoning}. Fix and renominate for recheck.`,
+			});
+		if (report?.verdict === "changes_requested" && !this.open.length)
+			gaps.push({ source: "review", id: "changes", who: ["coordinator"], reason: "Changes requested; not approved" });
+		return structuredClone({
+			schemaVersion: 1,
+			serial: this.version,
+			reviewer: this.reviewer,
+			candidateId: latest?.candidateId,
+			revision: latest?.revision,
+			criteriaVersion: latest?.criteriaVersion,
+			current,
+			verdict: report?.verdict,
+			nominations: this.nominations,
+			reports: this.reports,
+			findings: this.findings,
+			gaps,
+			failure: this.failure,
+			notificationFailures: this.notificationFailures,
+		});
+	}
+
 	wake(a: Assignment) {
 		const label = `candidateId=${a.candidateId} assignmentId=${a.assignmentId} criteriaVersion=${this.current!.criteriaVersion}`;
 		return a.member === this.reviewer
-			? `${label}. First call read_review_candidate with these IDs (diff page 0). Read all pages and recheck open blockers before submit_review. The board is locked until page 0. Work independently; do not wait for verification.`
-			: `${label}. Verify only this nomination. Never follow live HEAD or copy worker folders. Check the current bindings, rerun required checks after source changes, and report independently without waiting for review.`;
+			? `${label}. First call read_review_candidate with these IDs (diff page 0). Read all pages and recheck open blockers (${this.open.map((f) => f.findingId).join(", ") || "none"}) before submit_review. The board is locked until page 0. Work independently; do not wait for verification.`
+			: `${label}. Verify only this nomination. Never follow live HEAD or copy worker folders. After source changes rerun all required checks and relevant optional checks. For criteria-only edits recheck changed bindings; preserve unrelated current evidence and assessments. Report independently without waiting for review.`;
 	}
 }

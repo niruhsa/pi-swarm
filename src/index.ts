@@ -769,6 +769,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
+				...(plan.members.some((m) => m.role === "reviewer")
+					? [
+							"Workers implement and hand off to you. Reviewer and verifier wait for swarm_review_candidate; nominate only after integration. Clarify requirements with the user and route disputed findings to workers. No approval or verification yet.",
+						]
+					: []),
 				"Members are starting now. Nothing has landed or been verified yet, so the run is not done. Reply in one line and end your turn; members' posts will wake you.",
 				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member) and read_board to catch up.",
 				...(prompt.includes(rule) ? [] : [rule]),

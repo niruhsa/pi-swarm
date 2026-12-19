@@ -1,6 +1,7 @@
 import type { DeliveryRevision } from "../types.ts";
 import type { AcceptanceSnapshot } from "./acceptance.ts";
 import type { Candidate } from "./candidate.ts";
+import type { Review } from "./review.ts";
 import type { Actor, Receipt, Verification } from "./verification.ts";
 
 export interface Judgment extends Actor {
@@ -25,7 +26,9 @@ export interface VerificationSummary {
 	checks: { checkId: string; required: boolean; state: string; eligible: boolean; latest?: Readonly<Receipt> }[];
 	judgment?: Judgment & { current: boolean };
 }
+export type ReviewSummary = ReturnType<Review["snapshot"]>;
 export interface Assessment {
+	review?: ReviewSummary;
 	candidate?: Candidate;
 	gaps: Gap[];
 	version: number;
@@ -56,7 +59,7 @@ export function assess(
 	verifier: string,
 	candidate: Candidate | undefined,
 	gaps: Gap[],
-	facts: { judgment?: Judgment; acceptance?: AcceptanceSnapshot },
+	facts: { judgment?: Judgment; acceptance?: AcceptanceSnapshot; review?: ReviewSummary },
 ): Assessment {
 	const revision = candidate?.revision;
 	for (const g of candidate?.gaps ?? []) gaps.push({ source: "delivery", ...g });
@@ -115,8 +118,14 @@ export function assess(
 				who: verification.busy ? [] : [verifier],
 			});
 	}
+	const { review } = facts;
+	if (review) {
+		if (!review.current) for (const g of gaps) g.who = g.who.filter((id) => id !== verifier);
+		gaps.push(...review.gaps);
+	}
 	return {
 		candidate,
+		...(review ? { review, candidateId: review.current ? review.candidateId : undefined } : {}),
 		gaps,
 		version: verification.version,
 		verification: structuredClone(summary),
@@ -141,6 +150,7 @@ export function disposition(final: Assessment, accepted: Assessment | undefined,
 			final.version !== accepted.version ||
 			final.criteriaVersion !== accepted.criteriaVersion ||
 			final.acceptance?.serial !== accepted.acceptance?.serial ||
+			final.review?.serial !== accepted.review?.serial ||
 			final.candidateId !== accepted.candidateId
 		)
 			gaps.push({

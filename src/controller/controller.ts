@@ -39,6 +39,7 @@ import {
 	type Gap,
 	type Judgment,
 	matches,
+	type ReviewSummary,
 	type VerificationSummary,
 } from "./completion.ts";
 import { bounded, Scope } from "./executor.ts";
@@ -160,6 +161,7 @@ export interface RunResults {
 	completion?: Completion;
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
+	review?: ReviewSummary;
 	runId: string;
 	swarm: string;
 	goal: string;
@@ -289,6 +291,7 @@ export function promptVars(
 			undefined,
 			!!plan.checks?.length,
 			!!plan.criteria,
+			ofRole("reviewer")[0],
 		),
 		finish_now: finishNow(),
 	};
@@ -306,14 +309,18 @@ export function finishRule(
 	timed?: { leftMs: number; warnMinutes: number },
 	checked = false,
 	structured = false,
+	reviewer?: string,
 ): string {
-	const signed = structured
+	const verification = structured
 		? `all required checks pass on current delivery and every mandatory criterion is verified by @${verifier} via report_acceptance with current evidence or explicitly waived by the user. Use list_acceptance; Bash, handoffs and posts are not evidence`
 		: checked
 			? `all required approved checks pass on current delivery and @${verifier} submits sufficient coverage via submit_verification (Bash and board posts are not evidence)`
 			: branch
 				? `@${verifier} has signed off on a commit of \`${branch}\`, saying which commit`
 				: `@${verifier} has signed off on the workers' files as they are now`;
+	const signed = reviewer
+		? `${verification}. Also require independent approval from @${reviewer} on the current nomination with no open blockers. Use swarm_review_candidate when integrated delivery is ready and again after fixes or approved scope edits. Delegate ambiguous blockers; only reviewer rechecks resolve them. A waiver or post cannot substitute for approval`
+		: verification;
 	if (!timed) return `Call swarm_finish when ${signed}.`;
 	return [
 		`This run has a time budget: about ${minutesOf(timed.leftMs)} minutes remain.`,
@@ -490,7 +497,7 @@ export class SwarmController implements SwarmSource {
 	private nominating?: { scope: Scope; result: Promise<{ candidateId: string; duplicate: boolean; warning?: string }> };
 	private judgment?: Judgment;
 	private accepted?: Assessment;
-	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance">;
+	private finalFacts?: Pick<RunResults, "completion" | "verification" | "acceptance" | "review">;
 	private closing = false;
 	private startup?: Promise<void>;
 
@@ -1044,7 +1051,12 @@ export class SwarmController implements SwarmSource {
 				m.activity = wasStopping
 					? "stopped"
 					: `exited (${code ?? "signal"}) ${stderr.split("\n").filter(Boolean).at(-1) ?? ""}`;
-				if (!wasStopping && this.phase === "running") {
+				if (!wasStopping && this.live() && this.review && m.plan.role === "reviewer") {
+					this.review.unavailable = m.activity;
+					this.notice(`@${m.plan.id} exited unexpectedly: ${m.activity}. Replace via triage if review is unfinished.`, [
+						"coordinator",
+					]);
+				} else if (!wasStopping && this.phase === "running") {
 					this.board.postSync("system", { kind: "system", text: `@${m.plan.id} exited unexpectedly: ${m.activity}` });
 				}
 				this.pump();
@@ -1660,6 +1672,7 @@ export class SwarmController implements SwarmSource {
 			leftMs === undefined ? undefined : { leftMs, warnMinutes: this.opts.policy.warnMinutes },
 			!!this.verification,
 			!!this.acceptance,
+			this.review?.reviewer,
 		);
 	}
 
@@ -1983,7 +1996,10 @@ export class SwarmController implements SwarmSource {
 		);
 		const action =
 			member?.plan.role === "worker"
-				? " Use report_acceptance kind implemented with a handoff note for your own work, not a pass."
+				? " Use report_acceptance kind implemented with a handoff note for your own work, not a pass." +
+					(this.review
+						? " Hand integrated files, reproduction commands and limitations to @coordinator for nomination. For fixes include finding IDs and reproducible cases; posts cannot close blockers."
+						: "")
 				: "";
 		return `\n\nCurrent criteria: ${labels.join("; ")}. Use list_acceptance for authoritative requirements, revisions, assignments and gaps, not old briefs.${action}`;
 	}
@@ -2442,6 +2458,8 @@ export class SwarmController implements SwarmSource {
 		if (!m) return `@${id} is not a member`;
 		while (m.changing) await m.changing.catch(() => {});
 		if (!this.live()) return "Swarm is not running";
+		if (this.isLane(m)) this.nominating?.scope.cancel("Lane stopped or replaced");
+		if (this.review && m.plan.role === "reviewer") this.review.unavailable = "stopped or being replaced";
 		this.revoke(m);
 		m.changing = action(m);
 		try {
@@ -2471,6 +2489,7 @@ export class SwarmController implements SwarmSource {
 				await m.child?.stop(2000);
 				return "Swarm is ending";
 			}
+			if (this.review && m.plan.role === "reviewer") this.review.unavailable = undefined;
 			this.review?.replace(id, m.generation);
 			this.board.cursors.set(id, 0);
 			this.clearStall();
@@ -2493,7 +2512,7 @@ export class SwarmController implements SwarmSource {
 			m.state = "stopped";
 			m.activity = "stopped by you";
 			if (!this.live()) return "Swarm is ending";
-			this.notice(`stopped @${id}`);
+			this.notice(`stopped @${id}`, this.isLane(m) ? ["coordinator"] : []);
 			this.emit();
 			return `Stopped @${id}`;
 		});
@@ -2540,11 +2559,17 @@ export class SwarmController implements SwarmSource {
 				if (m.turnActive || m.queued || m.changing)
 					gaps.push({ source: "readiness", id: m.plan.id, reason: `@${m.plan.id} is still working`, who: [] });
 		if (v.busy) gaps.push({ source: "readiness", id: "check", reason: "Executor still working", who: [] });
+		if (this.nominating)
+			gaps.push({ source: "readiness", id: "nomination", reason: "Candidate capture still working", who: [] });
 		if (this.acceptance) this.observed = candidate?.revision;
 		if (!final) this.reconcileReview();
 		return assess(v, this.verifierId, candidate, gaps, {
 			judgment: this.judgment,
 			acceptance: this.acceptance?.snapshot(v, candidate?.revision),
+			review: this.review?.snapshot(
+				candidate?.gaps.length ? undefined : candidate?.revision,
+				this.acceptance?.criteriaVersion,
+			),
 		});
 	}
 
@@ -2797,13 +2822,19 @@ export class SwarmController implements SwarmSource {
 				completion: disposition(final, this.accepted, endedBy),
 				verification: final.verification,
 				...(final.acceptance ? { acceptance: final.acceptance } : {}),
+				...(final.review ? { review: final.review } : {}),
 			};
 		} else if (this.plan.checks?.length) {
+			const review = this.review?.snapshot();
 			this.finalFacts = {
+				...(review ? { review } : {}),
 				...(this.acceptance ? { acceptance: this.acceptance.snapshot() } : {}),
 				completion: {
 					status: "incomplete",
-					gaps: [{ source: "lifecycle", id: "startup", reason: summary ?? "Failed start", who: ["coordinator"] }],
+					gaps: [
+						{ source: "lifecycle", id: "startup", reason: summary ?? "Failed start", who: ["coordinator"] },
+						...(review?.gaps ?? []),
+					],
 				},
 				verification: {
 					checks: this.plan.checks.map((c) => ({
@@ -2824,7 +2855,11 @@ export class SwarmController implements SwarmSource {
 		const line = `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · ${trail}`;
 		if (this.finalFacts) {
 			if (moved) this.notice(moved);
-			this.notice(`${completionText(this.finalFacts.completion)} ${line}`);
+			const review = this.finalFacts.review;
+			const warning = this.notice(
+				`${completionText(this.finalFacts.completion)} ${review ? `Review ${review.candidateId ?? "not nominated"}: ${review.verdict ?? "incomplete"}. ` : ""}${line}`,
+			);
+			if (review && warning) review.notificationFailures.push(warning);
 		} else {
 			this.board.postSync("system", { kind: "system", text: line });
 			if (moved) this.board.postSync("system", { kind: "system", text: moved });

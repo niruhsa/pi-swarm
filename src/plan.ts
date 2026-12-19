@@ -183,7 +183,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 
 export const EVIDENCE_ENABLED = true;
 export const CRITERIA_ENABLED = true;
-export const REVIEW_ENABLED = false;
+export const REVIEW_ENABLED = true;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
@@ -422,5 +422,6 @@ export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): stri
 				]),
 		"By default propose criteria and checks for approval. Cover every explicit requirement and relevant regression, one observable outcome per criterion. Name its worker owner ID, concrete expected result, mandatory true or false, and specific verification procedure with approved checkIds. IDs are assigned automatically.",
 		"Use checks {id,required,argv,result}: node-test-tap for node --test --test-reporter=tap, exit-code for non-test probes or builds. required means independently run-wide, even after a waiver. Checks run on isolated delivery, not the user's checkout. Without criteria, include at least one required check if checks are proposed.",
+		"Only when the user asks for independent review, add one separate reviewer with a review brief alongside the verifier, criteria and checks. Have workers hand integrated files, limitations and reproduction commands to @coordinator for nomination. An independent test author, if requested, is a separate tests-only worker deriving cases from the requirements, not a reviewer or verifier.",
 		"Do not start editing yourself.",
 	].join("\n");

@@ -38,7 +38,7 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 
 - `/swarm <goal>` asks your session's model for members, briefs, checks and acceptance criteria. Review the proposed requirements and commands before Start. Nothing runs until you approve.
 - Each member is a Pi process on your session's model, and your session is the coordinator. Members post to a shared board, and an `@mention` wakes the member it names. A member waiting for a mention makes no model calls.
-- In a git repository, each member works in its own worktree and lands commits on the branch `swarm/<run-id>/main`, and your own checkout is left as it is: the verifier examines a private copy of the landed commit (a following detached checkout for legacy runs), and members' git is pinned to their own worktrees. Anywhere else, each member works in its own subfolder, and the subfolders are copied into `swarm-output/<run-id>/` at the end.
+- In the default Git layout workers use separate worktrees and land commits on `swarm/<run-id>/main`, leaving your checkout alone. The verifier examines a private copy of the landed commit (a following detached checkout for legacy runs). Outside Git, worker and verifier subfolders are collected under `swarm-output/<run-id>/` at the end. Review and check scratch files are never deliverables.
 - Keeping members to their own folder is a guardrail, not a sandbox. File edits, `cd` and writes outside it, and git commands that would switch a checkout, move a teammate's branch or one outside the run, or change git's config or remotes are refused when Pi can see them in the command; a script or program run by bash is not confined. If your checkout changed during a run anyway, the board and the end-of-run message say what changed.
 - The coordinator requests `swarm_finish` after verification. A worker handoff is not a pass. With structured criteria, every mandatory behavior needs current verifier evidence or your explicit waiver.
 - A monitor flags members that stall. Each run's board and files stay in `.pi/swarms/<run-id>/`.
@@ -70,6 +70,22 @@ The verifier must also assess coverage on that revision. A passing test alone, a
 Try `/swarm plan <file.json>` with the [structured sum example](docs/structured-smoke-plan.json). Check each numbered row's owner, expected behavior, verification procedure, linked checks and required/optional flag. Edit a criterion before Start if the plan missed the intended behavior. The controller validates references, not whether the proposal covers your entire goal.
 
 During a run, `/swarm criteria` lets you confirm one amendment or waiver at a time. A waiver needs a reason and excuses only that requirement, never a run-wide required check. Read `results.json` → `acceptance` for verified, waived and outstanding rows, including optional misses. A mandatory waiver yields `complete-with-waivers` only if all other gates pass. Checks without criteria use one standalone coverage judgment; the [legacy smoke plan](docs/smoke-plan.json) uses neither. See [criteria and revisions](docs/swarm-md.md#structured-acceptance-criteria).
+
+## Optional independent review
+
+Ask `/swarm` for independent review, or add this entry to `members` in a **copy** of the [structured plan](docs/structured-smoke-plan.json) and use `/swarm plan <file.json>`:
+
+```json
+{
+	"id": "inspect",
+	"role": "reviewer",
+	"brief": "Review the change for missing cases, regressions and incorrect assumptions."
+}
+```
+
+Check the extra member, cost and gate before Start. Exactly one reviewer and one verifier, approved criteria and checks are required. This is a separate non-author session on the same model, not another test runner. An independent test author, if wanted, is an ordinary worker with a tests-only brief.
+
+The coordinator calls `swarm_review_candidate` after integration. Both lanes inspect the same pinned delivery under existing turn and budget limits. Blocking findings require fixes and explicit rechecks on a fresh nomination; suggestions never block. Only `results.json` → `completion` says whether all gates passed. Inspect `review` for current versus historical verdicts, owners and gaps. See [review tools and recovery](docs/swarm-md.md#independent-review).
 
 ## Learn more
 

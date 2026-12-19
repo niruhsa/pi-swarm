@@ -281,6 +281,7 @@ describe("extension wiring", () => {
 			"read_board",
 			"swarm_finish",
 			"swarm_plan",
+			"swarm_review_candidate",
 		]);
 		expect(f.active()).not.toContain("list_acceptance");
 		expect(f.active()).toEqual(["read", "bash"]);
@@ -339,28 +340,59 @@ describe("extension wiring", () => {
 		expect(f.userMessages[0]).toContain("swarm_plan");
 	});
 
-	it("round trips the reviewer roster without restoring a saved decision or enabling premature Start", async () => {
-		const f = fakePi();
-		const args = f.planArgs();
-		const input = savedPlanInput({
-			...args,
-			members: [...args.members, { id: "Inspect", role: "reviewer", brief: "Check sums" }],
-			checks: [{ id: "sum", argv: ["node", "sum.mjs"], required: true, result: "exit-code" }],
-			criteria: [
-				{
-					owner: "worker-1",
-					mandatory: true,
-					expected: "sum is five",
-					verification: { procedure: "observe", checkIds: ["sum"] },
-				},
-			],
-		});
-		const plan = buildPlan(input, fixturePlan().model);
-		expect(buildPlan(savedPlanInput({ ...plan, findings: ["fake"] }), plan.model)).toEqual(plan);
-		expect(plan.members.find((m) => m.id === "inspect")?.role).toBe("reviewer");
-		await expect(f.tool("swarm_plan", input)).rejects.toThrow(/not enabled yet/);
-		expect(f.seen.opts).toBeUndefined();
-	});
+	it.skipIf(process.platform === "win32")(
+		"round trips the reviewer roster, edits before approval and only activates nomination while live",
+		async () => {
+			const f = fakePi();
+			const args = f.planArgs();
+			const input = savedPlanInput({
+				...args,
+				members: [...args.members, { id: "Inspect", role: "reviewer", brief: "Check sums" }],
+				checks: [{ id: "sum", argv: ["node", "sum.mjs"], required: true, result: "exit-code" }],
+				criteria: [
+					{
+						owner: "worker-1",
+						mandatory: true,
+						expected: "sum is five",
+						verification: { procedure: "observe", checkIds: ["sum"] },
+					},
+				],
+			});
+			const plan = buildPlan(input, fixturePlan().model);
+			expect(buildPlan(savedPlanInput({ ...plan, findings: ["fake"] }), plan.model)).toEqual(plan);
+			expect(plan.members.find((m) => m.id === "inspect")?.role).toBe("reviewer");
+			f.answer(() => "Cancel");
+			await f.tool("swarm_plan", input);
+			expect(f.card()).toContain("Independent reviewer @inspect");
+			expect(f.seen.opts).toBeUndefined();
+			expect(f.active()).not.toContain("swarm_review_candidate");
+			for (const saved of [true, false]) {
+				const live = fakePi();
+				let edit = true;
+				Object.assign(live.ctx.ui, { editor: async () => "Inspect overflow" });
+				live.answer((choices) => {
+					if (choices.includes("@inspect")) return "@inspect";
+					if (edit) {
+						edit = false;
+						return "Edit a brief";
+					}
+					expect(saved ? live.messages.at(-1)?.content : live.card()).toContain("Inspect overflow");
+					return choices[0];
+				});
+				if (saved) {
+					writeFileSync(join(live.ctx.cwd, "review.json"), JSON.stringify(plan));
+					await live.commands.get("swarm")!.handler("plan review.json", live.ctx);
+				} else await live.tool("swarm_plan", input);
+				expect(live.seen.opts?.plan.members.find((m) => m.role === "reviewer")).toMatchObject({
+					id: "inspect",
+					brief: "Inspect overflow",
+				});
+				expect(live.active()).toContain("swarm_review_candidate");
+				live.seen.endOnItsOwn?.();
+				expect(live.active()).not.toContain("swarm_review_candidate");
+			}
+		},
+	);
 
 	it("normalizes immutable definitions, not saved authority, and rejects malformed or unsupported plans", async () => {
 		const f = fakePi();

@@ -1,6 +1,6 @@
 # pi-swarm feature overview
 
-**pi-swarm** splits a coding task across a small team. Your existing Pi session coordinates the work. Workers and a verifier run as separate Pi processes using the same model, whether hosted or [served locally with llama.cpp](docs/quickstart-llama-cpp-mac.md).
+**pi-swarm** splits a coding task across a small team. Your existing Pi session coordinates the work. Workers, a verifier and an optional independent reviewer run as separate Pi processes using the same model, whether hosted or [served locally with llama.cpp](docs/quickstart-llama-cpp-mac.md).
 
 ```text
 /swarm Have one worker implement sum(a, b) in sum.mjs and another write sum.test.mjs. Ask the verifier to run node --test and report the result.
@@ -9,7 +9,7 @@
 ## From goal to verified work
 
 1. **Review the plan.** Check roles, briefs, workspaces, estimated cost, acceptance criteria and commands. Edit a brief or criterion, change the workspace arrangement where supported, or cancel. No workers start until you approve.
-2. **Work in parallel.** Workers claim files and share progress on a local board. Everyone can read posts, but by default only `@mentioned` teammates wake up. Waiting members make no model calls. Give the coordinator new instructions throughout the run.
+2. **Work in parallel.** Workers claim files and share progress on a local board. By default, mentions wake teammates. Reviewers see their assigned diff before discussion. Waiting members make no model calls. Give the coordinator new instructions throughout the run.
 3. **Check the result.** The verifier checks the program against the goal and sends failures back to their owners. Without approved checks, the normal Git workflow requires landed work and a verifier sign-off on the latest team commit; this legacy sign-off does not prove a command passed.
 4. **Review the handoff.** Read the coordinator's summary and inspect the work before merging. By default, you decide when to merge and run it yourself.
 
@@ -25,13 +25,22 @@ The planner proposes one observable outcome per requirement or regression. Compa
 
 Only you can change scope or waive a specific requirement with a reason. An approved edit resets that row alone; changing delivered code invalidates all evidence but keeps user waivers and historical handoffs. Waivers never count as passes or excuse required checks. See [criteria and revisions](docs/swarm-md.md#structured-acceptance-criteria). Checked plans without criteria still use one standalone verifier judgment.
 
+## Independent review
+
+Request a `reviewer` in the roster only when the additional session is worth its cost. The [approval and tool contract](docs/swarm-md.md#independent-review) requires checks and structured criteria. The verifier investigates actual behavior; the reviewer asks whether the change is right. Neither can supply the other's decision.
+
+1. Workers tell the coordinator what landed, how to reproduce it and what's missing. The coordinator nominates the integrated delivery with `swarm_review_candidate`.
+2. Both sessions get separate assignments for the same full commit or merged worker manifest and effective criteria. With two free turns they can overlap; with one they run sequentially. The reviewer sees the goal, requirements and diff before new discussion.
+3. Blocking findings go to a unique worker folder owner or the coordinator for delegation. A fix needs a fresh nomination, new verification on the changed source and explicit reviewer disposition of every open blocker. Suggestions are advisory. Scope edits require review again, but preserve unrelated current verifier facts. A waiver cannot approve review.
+4. Inspect `results.json` → `review` for assignments, reports, finding IDs, rechecks, routes and remaining gaps. Historical approval is not current approval. Treat `review-C-*.diff` and transcripts as sensitive source. The common `completion` assessment also checks actual final delivery; it can remain incomplete even after an approval.
+
 ## Where the work goes
 
-| Starting point                 | Workspace and output                                                                                                                                                                                                                                                |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Git repository with commits    | Workers get separate worktrees based on `HEAD` and land commits on `swarm/<run-id>/main`. Legacy plans may share a checkout. Checked plans require worker worktrees and use independent copies of the landed commit for checks and verifier judgment.               |
-| Git repository without commits | Worktrees start from a snapshot of your files. Shared checkout mode is unavailable.                                                                                                                                                                                 |
-| Outside Git                    | Each member gets a folder. At shutdown outputs are collected under `swarm-output/<run-id>/<member>/`. Checked inputs are regular, non-generated worker files only. Conflicting paths, empty worker folders and missing or skipped worker inputs prevent completion. |
+| Starting point                 | Workspace and output                                                                                                                                                                                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Git repository with commits    | Workers get separate worktrees based on `HEAD` and land commits on `swarm/<run-id>/main`. Legacy plans may share a checkout. Checked plans require worker worktrees and use independent copies of the landed commit for checks and verifier judgment.        |
+| Git repository without commits | Worktrees start from a snapshot of your files. Shared checkout mode is unavailable.                                                                                                                                                                          |
+| Outside Git                    | Worker and verifier folders are collected at shutdown under `swarm-output/<run-id>/<member>/`. Checked inputs are regular, non-generated worker files only. Conflicting paths, empty worker folders and missing or skipped worker inputs prevent completion. |
 
 Workspace checks reject out-of-bounds edits and unsafe Git operations they can detect, but cannot confine programs launched by Bash. Detected changes to your checkout are reported. Cleanup removes clean worktrees and keeps branches and dirty worktrees for review.
 

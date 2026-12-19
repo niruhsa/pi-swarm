@@ -428,6 +428,254 @@ it.skipIf(process.platform === "win32").each(["saved standalone", "generated cri
 	60000,
 );
 
+// Same saved CLI plan, with a deliberately incomplete probe and overconfident verifier in both runs.
+// A real edge case is exercised independently against the delivered object after each finish.
+async function parserRun(review: boolean) {
+	const cwd = mkdtempSync(join(tmpdir(), "swarm-parser-"));
+	const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	git("init", "-q", "-b", "main");
+	git("config", "user.name", "t");
+	git("config", "user.email", "t@example.com");
+	git("commit", "-q", "--allow-empty", "-m", "base");
+	const initial = git("rev-parse", "HEAD");
+	mkdirSync(join(cwd, ".pi"));
+	writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+	const plan = {
+		id: "parse-cli",
+		goal: "Print JSON fields from comma separated input. Empty input means no fields.",
+		members: [
+			{ id: "impl", role: "worker", brief: "Land parse.cjs and hand off to coordinator" },
+			{ id: "verifier", role: "verifier", brief: "Exercise parser" },
+			...(review ? [{ id: "inspect", role: "reviewer", brief: "Inspect parser edge cases" }] : []),
+		],
+		checks: [
+			{
+				id: "parse",
+				required: true,
+				result: "exit-code",
+				argv: [
+					"node",
+					"-e",
+					`require('node:assert/strict').deepEqual(JSON.parse(require('node:child_process').execFileSync(process.execPath,['parse.cjs','a,b'])),['a','b'])`,
+				],
+			},
+		],
+		criteria: [
+			{
+				owner: "impl",
+				expected: "JSON fields, including [] for empty input",
+				mandatory: true,
+				verification: { procedure: "Compare CLI output on ordinary and empty input", checkIds: ["parse"] },
+			},
+		],
+	};
+	writeFileSync(join(cwd, "parser.json"), JSON.stringify(plan));
+	const stub = new StubModel((r) => {
+		const { member, step, lastUser } = r;
+		if (member === "coordinator") {
+			if (!step && lastUser.includes("Board posts for you")) {
+				if (review && lastUser.includes("ready for nomination")) return { tool: "swarm_review_candidate" };
+				if (review && lastUser.includes("F-1 open"))
+					return { tool: "post_message", args: { text: "@impl fix F-1, empty input must give []" } };
+				if (
+					lastUser.includes("reported verified") &&
+					(!review || lastUser.includes("C-2 independent review: approved"))
+				)
+					return { tool: "swarm_finish", args: { summary: "Parser handoff" } };
+			}
+			return { text: "Standing by." };
+		}
+		if (member === "inspect") {
+			const ids = {
+				candidateId: /candidateId=(C-\d+)/.exec(lastUser)?.[1],
+				assignmentId: /assignmentId=(L-\d+)/.exec(lastUser)?.[1],
+			};
+			if (!step) return { tool: "read_review_candidate", args: ids };
+			if (step === 1) {
+				const fixed = String(r.messages.at(-1)?.content).includes("input.length");
+				return {
+					tool: "submit_review",
+					args: {
+						...ids,
+						verdict: fixed ? "approved" : "changes_requested",
+						findings: fixed
+							? []
+							: [
+									{
+										severity: "blocking",
+										path: "parse.cjs",
+										line: 1,
+										criterionId: "AC-1",
+										reasoning: "split always returns at least one field",
+										scenario: "empty input gives [empty string] instead of []",
+									},
+								],
+						rechecks: fixed
+							? [
+									{
+										findingId: "F-1",
+										disposition: "resolved",
+										path: "parse.cjs",
+										line: 1,
+										rationale: "Length guard emits []",
+									},
+								]
+							: [],
+					},
+				};
+			}
+			return { tool: "swarm_wait" };
+		}
+		if (!step) return { tool: "read_board" };
+		if (member === "impl") {
+			if (step === 1) {
+				const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+				const expr = r.turn ? 'input.length ? input.split(",") : []' : 'input.split(",")';
+				return {
+					tool: "bash",
+					args: {
+						command: `echo 'const input = process.argv[2]; console.log(JSON.stringify(${expr}));' > parse.cjs && git add parse.cjs && git commit -qm parser && git push -q . HEAD:${branch}`,
+					},
+				};
+			}
+			if (step === 2 && review)
+				return {
+					tool: "post_message",
+					args: { text: `@coordinator ${r.turn ? "F-1 fixed; " : ""}ready for nomination` },
+				};
+		} else {
+			if (step === 1) return { tool: "run_verification_check", args: { checkId: "parse" } };
+			if (step === 2) {
+				const receipt = JSON.parse(String(r.messages.at(-1)?.content ?? "{}"));
+				return {
+					tool: "report_acceptance",
+					args: {
+						criterionId: "AC-1",
+						expectedCriterionRevision: 1,
+						kind: "verified",
+						revision: receipt.revision?.token,
+						attemptIds: [receipt.attemptId],
+						note: "Observed two comma separated fields",
+					},
+				};
+			}
+		}
+		return { tool: "swarm_wait" };
+	});
+	const url = await stub.start();
+	const child = spawn(
+		process.execPath,
+		[
+			CLI,
+			"--mode",
+			"rpc",
+			"--no-session",
+			"--no-extensions",
+			"-e",
+			resolve("src/index.ts"),
+			"--provider",
+			"huggingface",
+			"--model",
+			"Qwen/Qwen3.8-27B:wafer",
+		],
+		{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(mkdtempSync(join(tmpdir(), "parser-home-")), url) } },
+	);
+	const send = (message: unknown) => child.stdin.write(`${JSON.stringify(message)}\n`);
+	let card = "",
+		approved = false,
+		stderr = "",
+		finished = false;
+	let prompt: { id: string; options: string[] } | undefined;
+	child.stderr.on("data", (s) => {
+		stderr += s;
+	});
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		const rec = JSON.parse(line);
+		if (rec.message?.customType === "swarm-plan") card = rec.message.content;
+		if (rec.type === "extension_ui_request" && rec.method === "select") prompt = rec;
+		if (prompt && card) {
+			approved =
+				card.includes("AC-1") &&
+				card.includes("Independent reviewer @inspect") === review &&
+				!existsSync(join(cwd, ".pi", "swarms"));
+			send({ type: "extension_ui_response", id: prompt.id, value: prompt.options[0] });
+			prompt = undefined;
+		}
+		if (
+			rec.type === "agent_settled" &&
+			stub.requests.some(
+				(r) =>
+					r.member === "coordinator" &&
+					r.lastUser.includes("reported verified") &&
+					(!review || r.lastUser.includes("C-2 independent review: approved")),
+			)
+		)
+			finished = true;
+	});
+	try {
+		send({ type: "prompt", id: "1", message: "/swarm plan parser.json" });
+		const dir = join(cwd, ".pi", "swarms"),
+			deadline = Date.now() + 45000;
+		for (;;) {
+			const name = existsSync(dir) && readdirSync(dir).find((n) => n.startsWith("parse-cli-"));
+			if (finished && name && existsSync(join(dir, name, "results.json"))) {
+				const result = JSON.parse(readFileSync(join(dir, name, "results.json"), "utf8"));
+				expect(approved, card).toBe(true);
+				expect(result.completion.status).toBe("complete");
+				expect(git("rev-parse", "HEAD")).toBe(initial);
+				const source = git("show", `${result.branch.commit}:parse.cjs`);
+				const empty = execFileSync(process.execPath, ["-e", source, "parse.cjs", ""], { encoding: "utf8" }).trim();
+				const metrics = {
+					review,
+					falseCompletions: Number(empty !== "[]"),
+					firstPassFindings: result.review?.reports[0].findingIds.length ?? 0,
+					memberTurns: Object.values(result.members as Record<string, { turns: number }>).reduce(
+						(n, m) => n + m.turns,
+						0,
+					),
+					costUsd: result.totals.costUsd,
+					wallMs: result.wallMs,
+				};
+				return { result, metrics };
+			}
+			if (Date.now() > deadline || child.exitCode !== null)
+				throw new Error(
+					`Parser stalled: ${stderr.slice(-400)} ${JSON.stringify(stub.requests.map((r) => [r.member, r.step, r.messages.at(-1)])).slice(-3000)}`,
+				);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+	} finally {
+		child.stdin.end();
+		child.kill("SIGTERM");
+		await stub.stop();
+	}
+}
+
+it.skipIf(process.platform === "win32")(
+	"compares a saved parser CLI with and without review: blocker, fix, two fresh decisions and finish",
+	async () => {
+		const control = await parserRun(false),
+			reviewed = await parserRun(true);
+		expect(control.result).not.toHaveProperty("review");
+		expect(control.metrics.falseCompletions).toBe(1);
+		expect(reviewed.metrics).toMatchObject({ falseCompletions: 0, firstPassFindings: 1 });
+		expect(reviewed.result.review).toMatchObject({
+			candidateId: "C-2",
+			verdict: "approved",
+			findings: [{ findingId: "F-1", status: "resolved" }],
+			reports: [{ verdict: "changes_requested" }, { verdict: "approved" }],
+		});
+		expect(reviewed.result.verification.checks[0].latest).toMatchObject({
+			candidateId: "C-2",
+			attemptId: "E-2",
+			status: "passed",
+		});
+		expect(reviewed.result.acceptance.rows[0].assessment).toMatchObject({ candidateId: "C-2", attemptIds: ["E-2"] });
+		console.info("Saved parser comparison", control.metrics, reviewed.metrics);
+	},
+	120000,
+);
+
 // The loop from a real run: swarm_finish is refused (no sign-off), and the coordinator, mid-turn,
 // keeps calling tools. The verifier cannot answer while the coordinator holds the only turn, so
 // unless the coordinator's turn ends, it never does. Each shape is what the coordinator sends in

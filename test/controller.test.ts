@@ -23,7 +23,7 @@ import {
 	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
-import * as planning from "../src/plan.ts";
+import * as folders from "../src/controller/folders.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -1479,9 +1479,6 @@ describe("SwarmController with real Pi children", () => {
 			});
 			p.checks = [check];
 			p.criteria = [criterion];
-			// Until R4 activate only inside this test, retaining all layout and roster validation.
-			const validate = planning.preflight;
-			vi.spyOn(planning, "preflight").mockImplementation((input) => validate(input, false));
 			return p;
 		}
 
@@ -1706,15 +1703,274 @@ describe("SwarmController with real Pi children", () => {
 				expect(blockers).toHaveLength(1);
 				expect(blockers[0]?.to).toEqual([mode === "folder" ? "worker-1" : "coordinator"]);
 				expect(c.snapshot().acceptance?.counts.verified).toBe(1);
+				expect((await c.finishCheck()).join()).toContain("review/F-1");
+				waive(c);
+				expect((await c.finishCheck()).join()).toContain("review/F-1");
+				const waiver = c.snapshot().acceptance!;
+				c.amendAcceptance({
+					action: "revoke",
+					runId: c.runId,
+					serial: waiver.serial,
+					criteriaVersion: 1,
+					criterionId: "AC-1",
+					criterionRevision: 1,
+				});
+				await until(() => parked(c, "worker-1") && parked(c, "verifier"));
 				land("console.log(5) // fixed");
 				await c.reviewCandidate();
 				await until(() => requests.length >= 12 && parked(c, "inspect") && parked(c, "verifier"));
 				expect(JSON.stringify(requests[8]?.messages.at(-1))).toContain("F-1");
 				expect(c.board.entries.filter((e) => e.text.includes("independent review: approved"))).toHaveLength(1);
 				expect(c.snapshot().acceptance?.rows[0]?.assessment).toMatchObject({ candidateId: "C-2", attemptIds: ["E-2"] });
+				const result = (await c.finish("reviewed")) as RunResults;
+				expect(result.completion).toMatchObject({ status: "complete" });
+				expect(result.review).toMatchObject({
+					current: true,
+					candidateId: "C-2",
+					verdict: "approved",
+					findings: [
+						{ findingId: "F-1", status: "resolved" },
+						{ findingId: "F-2", status: "suggestion" },
+					],
+				});
+				expect(result.review?.reports).toHaveLength(2);
+				expect(result.checkout?.changes ?? []).toEqual([]);
+				expect(existsSync(join(c.runDir, "review-C-2.diff"))).toBe(true);
+				if (result.output) expect(existsSync(join(result.output.dir, "inspect"))).toBe(false);
 			},
 			60000,
 		);
+
+		const approveReview: Script = (r) => {
+			if (r.member !== "inspect") return verifyCandidate(r);
+			const ids = reviewIds(r.lastUser);
+			if (!r.step) return { tool: "read_review_candidate", args: ids };
+			if (r.step === 1)
+				return { tool: "submit_review", args: { ...ids, verdict: "approved", findings: [], rechecks: [] } };
+			return { tool: "swarm_wait" };
+		};
+		async function forReview(folder = false, code = "console.log(5)", script = approveReview) {
+			const cwd = folder ? mkdtempSync(join(tmpdir(), "review-lifecycle-")) : repo();
+			const c = controller(cwd, {}, [], undefined, undefined, { plan: reviewed(folder), finishGraceMs: 1000 });
+			hook = script;
+			await c.start();
+			await until(() => parked(c, "worker-1"));
+			const path = join(c.runDir, "folders", "worker-1", "probe.cjs");
+			if (folder) writeFileSync(path, code);
+			else landFile(cwd, c.branch, "probe.cjs", code);
+			const state = c as unknown as {
+				provider: CandidateProvider;
+				server: { path: string };
+				members: Map<string, { admitted?: number; capability: string; child: { stop(ms: number): Promise<void> } }>;
+			};
+			const nominate = async () => {
+				await c.reviewCandidate();
+				await until(() => parked(c, "inspect") && parked(c, "verifier"));
+			};
+			return { cwd, c, state, path, nominate };
+		}
+		it("requires renewed review after a scope edit but preserves unrelated assessment and receipt provenance", async () => {
+			const { c, nominate } = await forReview();
+			await nominate();
+			expect(await c.finishCheck()).toEqual([]);
+			const view = await c.listAcceptance();
+			c.amendAcceptance({
+				runId: c.runId,
+				serial: view.serial,
+				criteriaVersion: 1,
+				criterionId: "AC-2",
+				criterionRevision: 0,
+				action: "add",
+				criterion: { ...criterion, id: "AC-2", mandatory: false, expected: "extra case" },
+			});
+			expect((await c.finishCheck()).join()).toContain("review/stale");
+			hook = (r) => (r.member === "verifier" ? { tool: r.step ? "swarm_wait" : "read_board" } : approveReview(r));
+			await nominate();
+			const result = (await c.finish("done")) as RunResults;
+			expect(result).toMatchObject({
+				completion: { status: "complete" },
+				review: { candidateId: "C-2", criteriaVersion: 2, verdict: "approved" },
+				verification: { checks: [{ latest: { candidateId: "C-1", attemptId: "E-1" } }] },
+			});
+			expect(result.acceptance?.rows[0]?.assessment?.candidateId).toBe("C-1");
+			expect(result.acceptance?.rows[1]?.status).toBe("pending");
+		}, 60000);
+		it("keeps failed evidence outstanding despite approval, including after a notification failure", async () => {
+			const { c, nominate } = await forReview(false, "process.exit(2)");
+			const post = c.board.postSync.bind(c.board);
+			vi.spyOn(c.board, "postSync").mockImplementation((author, draft, options) => {
+				if (draft.text.includes("independent review: approved")) throw new Error("notice failure");
+				return post(author, draft, options);
+			});
+			await nominate();
+			const gaps = (await c.finishCheck()).join();
+			expect(gaps).toContain("probe: failed");
+			expect(gaps).not.toContain("review/");
+			expect(await c.finish("blocked", "probe fails")).toMatchObject({
+				outcome: "done",
+				completion: { status: "incomplete" },
+				review: { verdict: "approved", notificationFailures: ["Saved; board notification failed"] },
+			});
+		}, 60000);
+		it("preserves review on cleanup and ignores verifier-output skips but not identical worker skips or errors", async () => {
+			for (const mode of ["verifier", "identical", "error"]) {
+				const { c, cwd, path, nominate } = await forReview(true);
+				await nominate();
+				const dir = join(cwd, "swarm-output", c.runId);
+				const worker = join(dir, "worker-1");
+				mkdirSync(worker, { recursive: true });
+				if (mode === "identical") cpSync(path, join(worker, "probe.cjs"));
+				mkdirSync(join(dir, "verifier"));
+				writeFileSync(join(dir, "verifier", "note"), "existing");
+				writeFileSync(join(c.runDir, "folders", "verifier", "note"), "extra");
+				writeFileSync(join(c.runDir, "scratch", "inspect", "review-only"), "never export");
+				if (mode === "error")
+					vi.spyOn(folders, "collectFolder").mockImplementationOnce(() => {
+						throw new Error("disk full");
+					});
+				const result = (await c.finish("ok")) as RunResults;
+				expect(result.review?.verdict).toBe("approved");
+				expect(result.completion?.status).toBe(mode === "verifier" ? "complete" : "incomplete");
+				expect(result.completion?.gaps.some((g) => g.id === "export")).toBe(mode !== "verifier");
+				expect(result.output?.skipped).toContain("verifier/note");
+				if (mode === "error") expect(result.output?.error).toContain("disk full");
+				expect(existsSync(join(dir, "inspect"))).toBe(false);
+			}
+		}, 90000);
+		it("marks both historical on delivery drift after accepted finish and freezes results across usage rewrites", async () => {
+			const { c, cwd, nominate } = await forReview();
+			await nominate();
+			c.board.subscribe((e) => {
+				if (e.kind === "result" && e.from === "coordinator") landFile(cwd, c.branch, "late", "late");
+			});
+			c.setCoordinatorBusy(true);
+			const result = (await c.finish("ok")) as RunResults;
+			expect(result).toMatchObject({
+				completion: { status: "incomplete" },
+				review: { current: false, reports: [{ verdict: "approved" }] },
+				verification: { checks: [{ state: "stale" }] },
+			});
+			expect(result.review?.verdict).toBeUndefined();
+			expect(result.review?.gaps[0]?.id).toBe("stale");
+			const before = JSON.stringify(result.review);
+			c.recordCoordinatorUsage({ ...ZERO_USAGE, input: 123 });
+			expect(JSON.stringify(JSON.parse(readFileSync(join(c.runDir, "results.json"), "utf8")).review)).toBe(before);
+		}, 60000);
+		it("cancels nomination on stop, never publishes partial assignments or late approvals", async () => {
+			const { c, state } = await forReview(true);
+			const spy = vi
+				.spyOn(state.provider, "reviewView")
+				.mockImplementationOnce((_c, _p, scope) => scope.wait(new Promise<never>(() => {})));
+			const denied = expect(c.reviewCandidate()).rejects.toThrow(/ending|revoked/);
+			await until(() => spy.mock.calls.length === 1);
+			const result = await c.stop();
+			await denied;
+			expect(result).toMatchObject({
+				completion: { status: "incomplete" },
+				review: { nominations: [], reports: [], gaps: [{ id: "nomination" }] },
+			});
+			expect(result.members.inspect?.wakes).toBe(0);
+		}, 60000);
+		it("requires fresh diff access on replacement, refuses old capability and leaves unexpected exit actionable", async () => {
+			const { c, state } = await forReview(true, undefined, (r) =>
+				r.member === "inspect" ? { tool: "swarm_wait", delayMs: 3000 } : verifyCandidate(r),
+			);
+			c.post({ text: "@inspect do not inject" });
+			await c.reviewCandidate();
+			const member = state.members.get("inspect")!;
+			await until(() => !!member.admitted);
+			const client = new BoardClient(state.server.path, "inspect", member.capability);
+			const ids = { candidateId: "C-1", assignmentId: "L-1" };
+			try {
+				expect(await c.deliver("inspect")).toMatch(/deferred/);
+				await expect(client.request({ op: "read" })).rejects.toThrow(/diff page 0/);
+				expect(await client.request({ op: "park" })).toMatchObject({ parked: true, unread: [] });
+				expect(c.board.cursors.get("inspect")).toBe(0);
+				await expect(
+					client.request({ op: "run_verification_check", nonce: "a".repeat(32), checkId: "probe" }),
+				).rejects.toThrow(/Reviewer/);
+				await client.request({ op: "read_review_candidate", ...ids, nonce: "a".repeat(32) });
+				await member.child.stop(500);
+				expect((await c.finishCheck()).join()).toContain("review/unavailable");
+				hook = (r) =>
+					r.member === "inspect" && !r.step
+						? { tool: "read_board", delayMs: 400 }
+						: r.member === "inspect" && r.step === 1
+							? { tool: "read_review_candidate", args: reviewIds(r.lastUser) }
+							: r.member === "inspect" && r.step === 2
+								? {
+										tool: "submit_review",
+										args: { ...reviewIds(r.lastUser), verdict: "approved", findings: [], rechecks: [] },
+									}
+								: { tool: "swarm_wait" };
+				await c.replace("inspect");
+				await until(() => !!member.admitted);
+				await expect(
+					client.request({ op: "submit_review", ...ids, verdict: "approved", findings: [], rechecks: [] }),
+				).rejects.toThrow(/expired|Unauthorized/);
+				await until(() => parked(c, "inspect"));
+				expect(
+					stub.requests.findLast((r) => r.member === "inspect" && r.step === 1)?.messages.at(-1)?.content,
+				).toContain("diff page 0");
+				expect(await c.finish("recovered")).toMatchObject({
+					completion: { status: "complete" },
+					review: { reports: [{ generation: 2, assignmentId: "L-3" }] },
+				});
+			} finally {
+				client.close();
+			}
+		}, 60000);
+		it("never substitutes a parked or stopped reviewer, including in final round or stop racing finish", async () => {
+			const park: Script = (r) => (r.member === "inspect" ? { tool: "swarm_wait" } : verifyCandidate(r));
+			const { c, nominate } = await forReview(true, undefined, park);
+			await nominate();
+			expect((await c.finishCheck()).join()).toContain("review/incomplete");
+			await c.stopMember("inspect");
+			c.finalRound();
+			const result = (await c.finish("time up")) as RunResults;
+			expect(result.completion?.status).toBe("incomplete");
+			expect(result.review?.reports).toEqual([]);
+			expect(result.review?.gaps.map((g) => g.id)).toEqual(["incomplete", "unavailable"]);
+			const other = await forReview(true, undefined, (r) =>
+				r.member === "inspect" ? { tool: "swarm_wait", delayMs: 3000 } : verifyCandidate(r),
+			);
+			await other.c.reviewCandidate();
+			await until(() => !!other.state.members.get("inspect")?.admitted);
+			const finishing = other.c.finish("wait");
+			expect(await other.c.stop()).toMatchObject({
+				outcome: "stopped",
+				review: { reports: [] },
+				completion: { status: "incomplete" },
+			});
+			expect(await finishing).toHaveProperty("refused");
+		}, 90000);
+		it("records missing review on early blocker, held budget and failed start", async () => {
+			const { c } = await forReview(true);
+			expect(await c.finish("blocked", "unavailable")).toMatchObject({
+				outcome: "done",
+				completion: { status: "incomplete" },
+				review: { gaps: [{ id: "nomination" }] },
+			});
+			const held = controller(repo(), { budgetUsd: 0.000001 }, [], undefined, undefined, { plan: reviewed() });
+			await held.start();
+			await until(() => !!held.results);
+			expect(held.results?.cannotGoOn?.missing.join()).toContain("review/nomination");
+			const failed = track(
+				new SwarmController({
+					cwd: repo(),
+					plan: reviewed(),
+					policy: DEFAULT_POLICY,
+					pi: { command: "missing-review-bin", args: [] },
+					memberExtension: MEMBER_EXT,
+				}),
+			);
+			await expect(failed.start()).rejects.toThrow(/Could not start/);
+			expect(failed.results).toMatchObject({
+				outcome: "failed",
+				completion: { status: "incomplete" },
+				review: { reports: [] },
+			});
+		}, 90000);
 
 		async function checked(
 			kind: "git" | "folder" | "unborn" = "git",
