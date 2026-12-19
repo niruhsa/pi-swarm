@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AcceptanceRow, AcceptanceSnapshot } from "../controller/acceptance.ts";
+import { taskOperation } from "../task-tools.ts";
 import type { BoardEntry, MemberId } from "../types.ts";
 import type { BoardDraft, BoardPage } from "./store.ts";
 
@@ -75,6 +76,7 @@ export const reviewSchema = Type.Object(
 );
 export type ReviewSubmission = Type.Static<typeof reviewSchema>;
 const Operation = Type.Union([
+	taskOperation,
 	Type.Object({ op: Type.Literal("read_review_candidate"), ...candidateSchema.properties, nonce }, strict),
 	Type.Object({ op: Type.Literal("cancel_review_read"), nonce }, strict),
 	Type.Object({ op: Type.Literal("submit_review"), ...reviewSchema.properties }, strict),

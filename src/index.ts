@@ -28,6 +28,7 @@ import {
 } from "./plan.ts";
 import { DEFAULT_POLICY, loadPolicy, type SwarmPolicy } from "./policy.ts";
 import { FixtureSource, type SwarmSource } from "./source.ts";
+import { registerTaskTools, taskGuide, taskTools } from "./task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -97,6 +98,7 @@ export const checkoutWarning = (r: Ended): string =>
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
+	task?: SwarmController["task"];
 	reviewCandidate?(signal?: AbortSignal): Promise<{ candidateId: string; duplicate: boolean; warning?: string }>;
 	listAcceptance?(): Promise<AcceptanceSnapshot>;
 	amendAcceptance?(change: Amendment): string;
@@ -319,6 +321,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The pages read_board returned in this turn, by position asked for (after, limit), with the last
 		// post each held: the same position again with no newer post is a poll, not progress.
 		const pagesThisTurn = new Map<string, number>();
+		const taskPages = new Map<string, string>();
+		let registeredTasks = false;
 		/**
 		 * Count one wait in the coordinator's turn. At the limit, its turn ends here (the same latch as
 		 * the post limit's) and the note says why; below it, the note says to end the turn instead.
@@ -349,14 +353,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// Keep the tray and footer status in step with whichever source is showing.
 		const refresh = () => {
 			const snap = active();
-			if (
-				live &&
-				(snap?.phase === "done" || snap?.phase === "stopped") &&
-				pi.getActiveTools().some((t) => t === "list_acceptance" || t === "swarm_review_candidate")
-			)
-				pi.setActiveTools(
-					pi.getActiveTools().filter((tool) => tool !== "list_acceptance" && tool !== "swarm_review_candidate"),
-				);
+			if (live && (snap?.phase === "done" || snap?.phase === "stopped")) {
+				const scoped = ["list_acceptance", "swarm_review_candidate", ...(snap.plan.tasks ? taskTools : [])];
+				const activeTools = pi.getActiveTools();
+				if (activeTools.some((t) => scoped.includes(t)))
+					pi.setActiveTools(activeTools.filter((t) => !scoped.includes(t)));
+			}
 			const ctx = uiCtx;
 			if (!ctx?.hasUI) return;
 			if (!snap || snap.phase === "stopped" || snap.phase === "done") {
@@ -476,6 +478,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			repliesSinceTurnEnd = 0;
 			waits = 0;
 			pagesThisTurn.clear();
+			taskPages.clear();
 			lastAcceptance = undefined;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
@@ -587,7 +590,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			let plan = initial;
 			for (;;) {
 				if (stale()) return;
-				plan = preflight(plan, false);
+				plan = preflight(plan);
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
 				show(structuredClone(plan), cardId);
 				const choices = startChoices(plan);
@@ -750,11 +753,31 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			swarm.recordCoordinatorUsage(turnUsage);
 			await swarm.start();
 			startedCards.add(cardId);
+			if (plan.tasks && running() && !registeredTasks) {
+				registerTaskTools(pi, true, async (req) => {
+					const current = needLive();
+					if (!current.task || !current.snapshot().plan.tasks) throw new Error("No task registry");
+					const result = await current.task(req);
+					if (result.endTurn) turnEnd ??= result.endTurn;
+					if (req.op === "list_tasks") {
+						const key = JSON.stringify([req.id, req.state, req.owner]);
+						const page = JSON.stringify(result.data);
+						if (taskPages.get(key) === page) {
+							const w = waited("Tasks unchanged.");
+							return { data: { tasks: result.data, note: w.note }, endTurn: w.endTurn ? w.note : undefined };
+						}
+						taskPages.set(key, page);
+					}
+					return result;
+				});
+				registeredTasks = true;
+			}
 			pi.setActiveTools([
 				...new Set([
 					...pi.getActiveTools(),
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
+					...(plan.tasks && running() ? taskTools : []),
 					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);
@@ -769,6 +792,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const rule = swarm.finishRule?.() ?? "Call swarm_finish once @verifier has signed off.";
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
+				...(plan.tasks ? [taskGuide] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				...(plan.members.some((m) => m.role === "reviewer")
 					? [

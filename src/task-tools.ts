@@ -1,4 +1,6 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 
 const strict = { additionalProperties: false };
 const id = Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" });
@@ -58,3 +60,59 @@ export type TaskOperation = { [K in TaskTool]: { op: K } & Type.Static<(typeof t
 export const taskOperation = Type.Unsafe<TaskOperation>(
 	Type.Union(taskTools.map((op) => Type.Object({ op: Type.Literal(op), ...taskParameters[op].properties }, strict))),
 );
+export function isTaskOperation(req: unknown): req is TaskOperation {
+	return Value.Check(taskOperation, req);
+}
+
+export const taskGuide =
+	"Use list_tasks (owner: mine) for current assignments and versions. Claim before starting; use update_task to start, block or resume. complete_task submits for review, not proof or run completion. Mention downstream owners yourself; dependencies never wake them. Do not poll.";
+const descriptions: Record<TaskTool, string> = {
+	list_tasks:
+		"Read current tasks, versions, dependencies, blockers and result references without reading the board. Filter owner by member ID or mine.",
+	claim_task:
+		"Claim an available or reserved todo at its current version. Waiting is allowed; start only once dependencies are submitted.",
+	update_task:
+		"Owner: start, block with a concrete note, or resume. Coordinator: reopen with a reason. Never changes approved criteria.",
+	handoff_task:
+		"Transfer open work to an available member. Note what is ready, what remains and where to find it. No files move.",
+	complete_task:
+		"Owner: submit with a handoff note, optionally citing full Git commits or paths in your own output. Coordinator: close only a currently verified task.",
+	request_help:
+		"Ask a teammate for help via the board, once per task version. Defaults to coordinator; coordinator must specify to. Does not block or transfer work.",
+};
+export interface TaskReply {
+	data: unknown;
+	endTurn?: string;
+	error?: boolean;
+}
+export function registerTaskTools(
+	pi: ExtensionAPI,
+	coordinator: boolean,
+	execute: (req: TaskOperation) => Promise<TaskReply>,
+) {
+	for (const op of taskTools)
+		pi.registerTool({
+			name: op,
+			label: op.replaceAll("_", " "),
+			description: descriptions[op],
+			parameters: taskParameters[op],
+			defaultActive: !coordinator,
+			executionMode: "sequential",
+			async execute(_id, params) {
+				const req = { ...params, op };
+				if (!isTaskOperation(req)) throw new Error("Invalid task operation");
+				const result = await execute(req);
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify(result.data) + (result.endTurn ? `\n${result.endTurn}` : ""),
+						},
+					],
+					details: result.data,
+					...(result.endTurn ? { terminate: true } : {}),
+					...(result.error ? { isError: true } : {}),
+				};
+			},
+		});
+}

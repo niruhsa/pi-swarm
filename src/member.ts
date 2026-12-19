@@ -12,6 +12,7 @@ import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
+import { registerTaskTools, type TaskReply } from "./task-tools.ts";
 import type { BoardEntry } from "./types.ts";
 
 export { landsAt, toolPath };
@@ -106,6 +107,7 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
 	delete process.env.PI_SWARM_CAPABILITY;
 	pi.on("session_shutdown", () => board.close());
+	if (process.env.PI_SWARM_TASKS === "1") registerTaskTools(pi, false, (req) => board.request<TaskReply>(req));
 	const reviewer = process.env.PI_SWARM_REVIEWER === "1";
 	if (reviewer) {
 		pi.registerTool({

@@ -65,6 +65,16 @@ describe("checkMonitor", () => {
 		expect(second.stall?.rules).toEqual(["mention unread > 2m"]);
 	});
 
+	it("only retries an unread handoff, never infers dependency wakes from task notices", () => {
+		const notices = [
+			{ ...post(1, "system", [], NOW - 90000, "T-1 review @verifier"), kind: "system" as const },
+			{ ...post(2, "system", ["worker-1"], NOW - 90000, "T-2 handoff"), kind: "system" as const },
+		];
+		expect(checkMonitor(input([member("worker-1", { unread: [2] }), member("verifier")], notices)).rewake).toEqual([
+			"worker-1",
+		]);
+	});
+
 	it("alerts when every member is parked with nothing unread and the swarm isn't done", () => {
 		const posts = [post(1, "worker-1", [], NOW - 6 * MIN)];
 		const f = checkMonitor(input([member("worker-1"), member("verifier")], posts));

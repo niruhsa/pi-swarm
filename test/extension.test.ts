@@ -84,6 +84,7 @@ function fakeFactory(
 				seen.leftMs === undefined
 					? "Call swarm_finish when @verifier has signed off."
 					: `This run has a time budget: about ${seen.leftMs / 60_000} minutes remain.`,
+			task: async (req) => ({ data: { op: req.op, rows: [] } }),
 			stopMember: async (id) => `Stopped @${id}`,
 			post: (d) => {
 				const e = {
@@ -393,6 +394,21 @@ describe("extension wiring", () => {
 			}
 		},
 	);
+
+	it("activates task tools only during tracked runs and charges unchanged reads to the shared turn latch", async () => {
+		const f = fakePi();
+		const tools = ["list_tasks", "claim_task", "update_task", "complete_task", "handoff_task", "request_help"];
+		await f.tool("swarm_plan", { ...f.planArgs(), tasks: [{ id: "T-1", description: "decode" }] });
+		expect(f.active()).toEqual(expect.arrayContaining(tools));
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		await f.tool("list_tasks", {});
+		await f.tool("list_tasks", {});
+		await f.tool("read_board", {});
+		expect(await f.tool("list_tasks", {})).toMatchObject({ terminate: true });
+		f.seen.endOnItsOwn?.();
+		expect(f.active().filter((t) => tools.includes(t))).toEqual([]);
+		await expect(f.tool("list_tasks", {})).rejects.toThrow(/No swarm/);
+	});
 
 	it("shows task definitions before Start via both approval paths; Cancel never constructs a swarm", async () => {
 		for (const saved of [true, false]) {

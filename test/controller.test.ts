@@ -1444,6 +1444,149 @@ describe("SwarmController with real Pi children", () => {
 		};
 	};
 
+	describe("task registry", () => {
+		afterEach(() => {
+			hook = undefined;
+			vi.restoreAllMocks();
+		});
+		const tasks = [
+			{ id: "T-1", description: "parse" },
+			{ id: "T-2", owner: "verifier", dependsOn: ["T-1"], description: "test" },
+		];
+		const handoff = {
+			op: "handoff_task",
+			id: "T-1",
+			expectedVersion: 1,
+			to: "worker-1",
+			note: "parser in src; finish tests with @verifier",
+		} as const;
+		const snapshot = (c: SwarmController) => JSON.parse(readFileSync(join(c.runDir, "tasks.json"), "utf8"));
+		it("two real child claims compete once; reads leave board cursors untouched and result posts cannot change rows", async () => {
+			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, { plan: { ...plan(), tasks } });
+			let release!: () => void;
+			const waiting = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const claimants = new Set<string>();
+			const replies: string[] = [];
+			hook = (r) => {
+				if (!r.step) {
+					claimants.add(r.member);
+					if (claimants.size === 2) release();
+					return { tool: "claim_task", args: { id: "T-1", expectedVersion: 1 }, waitFor: waiting };
+				}
+				if (r.step === 1) {
+					replies.push(JSON.stringify(r.messages.at(-1)));
+					return { tool: "list_tasks", args: { owner: "mine" } };
+				}
+				if (r.step === 2) {
+					replies.push(`cursor:${c.board.cursors.get(r.member)}`);
+					return { tool: "read_board" };
+				}
+				return { tool: "swarm_wait" };
+			};
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			expect(replies.filter((v) => v === "cursor:0")).toHaveLength(2);
+			expect(replies.join()).toContain("now v2");
+			expect(snapshot(c).serial).toBe(1);
+			c.board.postSync("worker-1", { text: "T-1 verified", kind: "result" });
+			c.board.postSync("verifier", { text: "T-1 done" });
+			expect(snapshot(c).rows[0].state).toBe("claimed");
+			expect(c.board.entries.filter((e) => e.text.includes("claim_task"))).toHaveLength(1);
+			expect(JSON.parse(readFileSync(join(c.runDir, "plan.json"), "utf8")).tasks).toEqual(tasks);
+		}, 60000);
+
+		it.each([false, true])(
+			"keeps logical owner and workspace across stop, stale IPC and replacement (folder=%s)",
+			async (folder) => {
+				const cwd = folder ? mkdtempSync(join(tmpdir(), "swarm-task-")) : repo();
+				const c = controller(
+					cwd,
+					{ maxActiveTurns: 1, board: { wake: ["channel", "thread"] } },
+					[],
+					undefined,
+					undefined,
+					{ plan: { ...(folder ? folderPlan() : plan()), tasks } },
+				);
+				hook = (r) => (!r.step ? { tool: "read_board" } : { tool: "swarm_wait" });
+				await c.start();
+				await until(() => parked(c, "worker-1") && parked(c, "verifier") && c.idle());
+				c.setCoordinatorBusy(true);
+				const state = c as unknown as { server: { path: string }; members: Map<string, { capability: string }> };
+				const client = new BoardClient(state.server.path, "worker-1", state.members.get("worker-1")!.capability);
+				const work = join(c.runDir, folder ? "folders" : "worktrees", "worker-1", "partial.txt");
+				writeFileSync(work, "unfinished");
+				const before = c.snapshot().members.find((m) => m.id === "worker-1")!.wakes;
+				await c.task(handoff);
+				expect(c.board.entries.at(-1)).toMatchObject({ to: ["worker-1"] });
+				expect(c.board.entries.at(-1)?.wake).toBeUndefined();
+				expect(c.board.entries.at(-1)?.text).not.toContain("@verifier");
+				expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(before);
+				await c.stopMember("worker-1");
+				expect(await c.task({ op: "list_tasks", id: "T-1" })).toMatchObject({
+					data: { rows: [{ owner: "worker-1", ownerAvailable: false }] },
+				});
+				await c.replace("worker-1");
+				c.setCoordinatorBusy(false);
+				await until(() => parked(c, "worker-1") && c.idle());
+				expect(stub.requests.findLast((r) => r.member === "worker-1")?.lastUser).toContain("T-1 v2 claimed");
+				try {
+					await expect(
+						client.request({ op: "update_task", action: "start", id: "T-1", expectedVersion: 2 }),
+					).rejects.toThrow(/expired/);
+				} finally {
+					client.close();
+				}
+				expect(readFileSync(work, "utf8")).toBe("unfinished");
+				expect(snapshot(c).serial).toBe(1);
+				const result = await c.stop();
+				expect(readFileSync(folder ? join(result.output!.dir, "worker-1", "partial.txt") : work, "utf8")).toBe(
+					"unfinished",
+				);
+			},
+			90000,
+		);
+
+		it("delivers a late handoff in park, deduplicates help and never rolls back a failed projection", async () => {
+			const notices: string[] = [];
+			const c = controller(repo(), { maxActiveTurns: 3 }, [], undefined, undefined, {
+				plan: { ...plan(), tasks },
+				onNotice: (s) => notices.push(s),
+			});
+			let late = "";
+			let sent: Promise<unknown> | undefined;
+			hook = (r) => {
+				if (!r.step) return { tool: "read_board" };
+				if (r.member === "worker-1" && !r.turn) {
+					if (r.step === 1) sent = c.task(handoff);
+					if (r.step === 2) late = JSON.stringify(r.messages.at(-1));
+				}
+				return { tool: "swarm_wait" };
+			};
+			c.setCoordinatorBusy(true);
+			await c.start();
+			await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+			await sent;
+			expect(late).toMatch(/not parked.*T-1 v2/);
+			const help = { op: "request_help", id: "T-1", to: "verifier", reason: "need examples" } as const;
+			const first = await c.task(help);
+			expect(await c.task(help)).toMatchObject({ data: { ...(first.data as object), duplicate: true } });
+			expect(c.board.entries.filter((e) => e.text.includes("need examples"))).toHaveLength(1);
+			vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+				throw new Error("board offline");
+			});
+			const result = await c.task({ ...handoff, expectedVersion: 2, to: "coordinator" });
+			expect(result.data).toMatchObject({
+				warning: expect.stringContaining("notification failed"),
+				row: { version: 3 },
+			});
+			expect(notices.at(-1)).toMatch(/notification failed/);
+			expect(snapshot(c).rows[0].owner).toBe("coordinator");
+			await expect(c.task({ ...handoff, expectedVersion: 2 })).rejects.toThrow(/v3/);
+		}, 60000);
+	});
+
 	describe.skipIf(process.platform === "win32")("checked delivery", () => {
 		afterEach(() => {
 			hook = undefined;

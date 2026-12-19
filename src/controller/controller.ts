@@ -11,6 +11,7 @@ import { preflight } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
 import type { SwarmSource } from "../source.ts";
+import { isTaskOperation, type TaskOperation, type TaskReply, taskGuide } from "../task-tools.ts";
 import {
 	addUsage,
 	type BoardEntry,
@@ -64,6 +65,7 @@ import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
+import { TaskRegistry } from "./tasks.ts";
 import { Verification } from "./verification.ts";
 
 export interface ControllerOptions {
@@ -393,7 +395,10 @@ export function memberPrompt(
 	branch: string,
 	noGit = false,
 ): string {
-	return memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit));
+	return (
+		memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit)) +
+		(plan.tasks ? `\n\n${taskGuide}` : "")
+	);
 }
 
 export class SwarmController implements SwarmSource {
@@ -489,6 +494,8 @@ export class SwarmController implements SwarmSource {
 	private provider?: CandidateProvider;
 	private verification?: Verification;
 	private acceptance?: Acceptance;
+	private tasks?: TaskRegistry;
+	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
 	private unavailable?: string;
 	private observing?: Promise<void>;
@@ -776,9 +783,27 @@ export class SwarmController implements SwarmSource {
 			Object.defineProperty(plan, "criteria", { value: approved.criteria, writable: false, configurable: false });
 			this.acceptance = new Acceptance(this.runDir, plan);
 		}
+		if (approved.tasks) {
+			Object.defineProperty(plan, "tasks", { value: approved.tasks, writable: false, configurable: false });
+			this.tasks = new TaskRegistry(this.runDir, plan, (id) => {
+				const m = this.members.get(id);
+				return (
+					id === "coordinator" ||
+					!!(
+						m?.child &&
+						!m.stopping &&
+						!m.child.exited &&
+						m.state !== "starting" &&
+						m.state !== "killed" &&
+						m.state !== "stopped"
+					)
+				);
+			});
+		}
 		const reviewer = plan.members.find((m) => m.role === "reviewer");
 		if (reviewer) this.review = new Review(reviewer.id, this.verifierId, this.runDir);
 		try {
+			this.tasks?.initialize();
 			this.acceptance?.initialize();
 			this.startup = this.startMembers(plan);
 			await this.startup;
@@ -992,7 +1017,9 @@ export class SwarmController implements SwarmSource {
 			memberSystemPrompt(this.prompts, m.plan.role, {
 				...promptVars(plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 				...this.finishVars(),
-			}) + this.verificationBrief(m),
+			}) +
+				this.verificationBrief(m) +
+				(this.tasks ? `\n\n${taskGuide}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.role === "reviewer"
 				? ["--no-builtin-tools", "--no-mcp", "--no-context-files"]
@@ -1001,7 +1028,7 @@ export class SwarmController implements SwarmSource {
 					: []),
 		];
 		const gen = m.generation;
-		m.capability = plan.checks?.length ? randomBytes(32).toString("hex") : undefined;
+		m.capability = plan.checks?.length || this.tasks ? randomBytes(32).toString("hex") : undefined;
 		const scratch = join(this.runDir, "scratch", m.plan.id);
 		mkdirSync(scratch, { recursive: true });
 		const child = new RpcChild({
@@ -1014,6 +1041,7 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_SOCKET: socket,
 				PI_SWARM_MEMBER: m.plan.id,
 				PI_SWARM_CAPABILITY: m.capability,
+				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
 					this.verification && m.plan.role === "verifier" ? (this.acceptance ? "criteria" : "standalone") : undefined,
 				PI_SWARM_ACCEPTANCE: this.acceptance && m.plan.role !== "reviewer" ? "1" : undefined,
@@ -1325,8 +1353,67 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
+	/** Parent-only entry point. The caller cannot choose an actor or carry authority into another turn. */
+	async task(req: TaskOperation): Promise<TaskReply> {
+		const turn = this.coordinatorTurn;
+		const guard = () => {
+			if (!this.live() || !this.coordinatorBusy || turn !== this.coordinatorTurn)
+				throw new Error("No live coordinator turn");
+		};
+		guard();
+		if (!isTaskOperation(req)) throw new Error("Invalid task request");
+		return this.taskRequest("coordinator", structuredClone(req), guard);
+	}
+
+	private async taskRequest(actor: string, req: TaskOperation, guard: () => void): Promise<TaskReply> {
+		const tasks = this.tasks;
+		if (!tasks) throw new Error("Task tracking not enabled");
+		guard();
+		if (req.op === "list_tasks") return { data: tasks.list(actor, req) };
+		if (req.op === "request_help") {
+			const help = tasks.help(actor, req);
+			const prior = this.helpPosts.get(help.key);
+			if (prior) {
+				const after = actor === "coordinator" ? await this.afterCoordinatorPost("Already requested help") : undefined;
+				return { data: { post: prior, duplicate: true }, endTurn: after?.note };
+			}
+			if (this.helpPosts.size >= 32) throw new Error("Help cap reached; consolidate requests on the board");
+			const draft = { to: [help.to], text: help.text.replaceAll("@", "＠") };
+			let post: number | undefined;
+			let failed: string | undefined;
+			try {
+				if (actor === "coordinator") post = this.post(draft).seq;
+				else {
+					this.board.checkRules(actor, draft.text);
+					post = this.board.postSync(actor, draft).seq;
+					this.members.get(actor)!.posts++;
+				}
+				this.helpPosts.set(help.key, post);
+			} catch (err) {
+				failed = (err as Error).message;
+			}
+			const after = actor === "coordinator" ? await this.afterCoordinatorPost(failed) : undefined;
+			if (failed && !after) throw new Error(failed);
+			return { data: failed ? { failed } : { post }, error: !!failed, endTurn: after?.note };
+		}
+		if (req.op === "complete_task" && req.contributions?.length)
+			throw new Error("Contribution tracking not enabled yet");
+		const row = tasks.mutate(actor, req);
+		const warning = this.notice(
+			`${row.id} v${row.version} ${req.op} → ${row.state} by @${actor} · owner @${row.owner}`,
+			req.op === "handoff_task" ? [req.to] : [],
+		);
+		this.emit();
+		return { data: { row, warning } };
+	}
+
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
+		if (isTaskOperation(req)) {
+			if (m.plan.role === "reviewer" && !this.review?.discussion)
+				throw new Error("Open diff page 0 before task discussion");
+			return this.taskRequest(m.plan.id, req, guard);
+		}
 		const v = this.verification;
 		const binding = m.bound ? { candidateId: m.bound.candidateId, assignmentId: m.bound.assignmentId } : {};
 		const actor = { actor: m.plan.id, generation: m.generation, ...binding };
@@ -1434,7 +1521,7 @@ export class SwarmController implements SwarmSource {
 	private handle: BoardHandler = async (member, req, capability) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
-		const turn = this.plan.checks?.length ? this.fence(m, capability) : undefined;
+		const turn = this.plan.checks?.length || this.tasks ? this.fence(m, capability) : undefined;
 		const guard =
 			turn && this.isLane(m)
 				? () => {
@@ -1785,7 +1872,8 @@ export class SwarmController implements SwarmSource {
 
 	/** What members have done so far: their last post, and the team branch's head or the workers' files. */
 	private async progress(): Promise<string> {
-		const posted = Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0));
+		const last = Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0));
+		const posted = this.tasks ? `${last}:${this.tasks.serial}` : last;
 		if (this.verification) {
 			if (this.acceptance) await this.refreshAcceptance();
 			const revision = this.acceptance
@@ -2033,8 +2121,20 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
+	private taskBrief(m: Member) {
+		if (!this.tasks) return "";
+		const rows = this.tasks.list(m.plan.id, { op: "list_tasks", owner: "mine" }).rows.filter((r) => r.state !== "done");
+		const labels = rows
+			.slice(0, 8)
+			.map(
+				(r) =>
+					`${r.id} v${r.version} ${r.state}${r.blocker && m.plan.role !== "reviewer" ? `: ${r.blocker.slice(0, 100)}` : ""}${r.waitingOn.length ? ` blocked by ${r.waitingOn.map((d) => d.id).join(",")}` : ""}`,
+			);
+		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}Use list_tasks for full details; do not reclaim owned work.`;
+	}
+
 	private wakeMessage(m: Member, latest?: Followed): string {
-		if (m.bound) return this.review!.wake(m.bound);
+		if (m.bound) return this.review!.wake(m.bound) + this.taskBrief(m);
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
@@ -2046,6 +2146,7 @@ export class SwarmController implements SwarmSource {
 			this.checkoutNote(latest),
 			wake,
 			m.plan.role === "worker" ? this.criteriaBrief(m) : "",
+			this.taskBrief(m),
 		]
 			.filter(Boolean)
 			.join("\n\n");

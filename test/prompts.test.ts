@@ -34,6 +34,16 @@ const plan = buildPlan(
 const dir = () => mkdtempSync(join(tmpdir(), "swarm-md-"));
 
 describe("SWARM.md", () => {
+	it("adds task guidance only for tracked swarms even with project overrides", () => {
+		const cwd = dir();
+		writeFileSync(join(cwd, "SWARM.md"), "## role: worker\nProject custom instructions.");
+		const prompts = loadPrompts(cwd, {});
+		const render = (p: typeof plan) => memberPrompt(p, p.members[1]!, cwd, prompts, "swarm/test/main");
+		expect(render(plan)).not.toContain("list_tasks");
+		expect(render({ ...plan, tasks: [{ id: "T-1", description: "build" }] })).toMatch(
+			/list_tasks.*complete_task.*never wake/,
+		);
+	});
 	it("bundles every section and tool text, with known placeholders only", () => {
 		const p = loadPrompts(dir(), {});
 		expect(Object.keys(p.sections).sort()).toEqual([...SECTIONS, ...SECTIONS.map((s) => `${s}${NO_GIT}`)].sort());

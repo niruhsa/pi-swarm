@@ -131,6 +131,12 @@ describe("board socket", () => {
 		try {
 			for (const req of [
 				{ op: "oops" },
+				{ op: "list_tasks", actor: "coordinator" },
+				{ op: "claim_task", id: "T-1", expectedVersion: 1, owner: "worker-1" },
+				{ op: "handoff_task", id: "T-1", expectedVersion: 0, to: "worker-1", note: "transfer" },
+				{ op: "update_task", id: "T-1", expectedVersion: 1, action: "done" },
+				{ op: "complete_task", id: "T-1", expectedVersion: 1, note: "ready", revision: "forged" },
+				{ op: "request_help", id: "T-1", reason: "x".repeat(501) },
 				{ op: "read_review_candidate", candidateId: "C-1", assignmentId: "L-1", nonce: "a".repeat(32), page: -1 },
 				...[
 					{ actor: "inspect" },

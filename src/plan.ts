@@ -251,7 +251,7 @@ export function savedPlanInput(value: unknown): PlanInput {
 export const EVIDENCE_ENABLED = true;
 export const CRITERIA_ENABLED = true;
 export const REVIEW_ENABLED = true;
-export const TASKS_ENABLED = false;
+export const TASKS_ENABLED = true;
 
 /** Shared preflight, also called for direct controller starts. Returns an independent approved copy. */
 export function preflight(input: SwarmPlan, starting = true): SwarmPlan {
