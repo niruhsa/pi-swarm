@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { resolveRoute } from "../src/models.ts";
 import { buildPlan, hostedModelFrom, type PlanInput } from "../src/plan.ts";
+import { applyPolicy, DEFAULT_POLICY } from "../src/policy.ts";
 
 const root = join(import.meta.dirname, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -51,7 +53,7 @@ async function registry(path: string): Promise<ModelRegistry> {
 		modelsPath: path,
 		authPath: join(dir, "auth.json"),
 		modelsStorePath: join(dir, "models-store.json"),
-		refreshOnCreate: false,
+		allowModelNetwork: false,
 	});
 	return new ModelRegistry(runtime);
 }
@@ -66,6 +68,16 @@ const slug = (heading: string) =>
 const anchors = (md: string) => [...md.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1] ?? ""));
 
 describe("llama.cpp docs", () => {
+	it("resolves the Settings reviewer example with the offline catalogue", async () => {
+		const settings = read("docs/swarm-md.md").split("## Settings")[1]!;
+		const raw = JSON.parse(all(/```json\n([\s\S]*?)```/g, settings)[0]!);
+		const policy = applyPolicy(DEFAULT_POLICY, raw, "example", (warning) => {
+			throw new Error(warning);
+		});
+		expect(policy.roleModels?.reviewer).toEqual({ provider: "llamacpp", id: "qwen3.5-9b" });
+		expect(resolveRoute(policy.roleModels!.reviewer!, await registry(modelsPath)).view.exposure).toBe("local");
+	});
+
 	it("models.json passes Pi's own schema and defines every documented llamacpp model", async () => {
 		const reg = await registry(modelsPath);
 		expect(reg.getError()).toBeUndefined();

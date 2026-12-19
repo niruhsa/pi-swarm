@@ -1,6 +1,6 @@
 # llama.cpp backend
 
-A swarm can run on a model served by llama.cpp (`llama serve`) instead of a hosted provider. Pi talks to it as a custom `openai-completions` provider, and members inherit the coordinator's provider and model like any other.
+A swarm can run on a model served by llama.cpp (`llama serve`) instead of a hosted provider. Pi talks to it as a custom `openai-completions` provider, and all inference roles inherit the model selected before planning. You can also [pin just the reviewer](swarm-md.md#role-models) to this server. Count only roles using it when sizing local slots. Keep the literal loopback address in the example. A provider name or zero price alone cannot establish where requests go.
 
 ## Provider config
 
