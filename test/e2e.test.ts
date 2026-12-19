@@ -797,6 +797,13 @@ async function parserRun(review: boolean, tracked = false) {
 			if (at === 6) return { tool: "complete_task", args: { id, expectedVersion: row().version, note: "landed" } };
 			if (member === "impl" && at === 7)
 				return { tool: "post_message", args: { text: "@coordinator ready for nomination" } };
+			if (member === "impl" && !r.turn && at === 8) {
+				const sourcePost = Number(/Posted #(\d+)/.exec(String(r.messages.at(-1)?.content))?.[1]);
+				return {
+					tool: "publish_contract",
+					args: { sourcePost, taskIds: ["T-1"], text: "Contract marker: empty input returns []" },
+				};
+			}
 			return { tool: "swarm_wait" };
 		}
 		if (tracked && member === "verifier" && lastUser.includes("C-2")) {
@@ -921,6 +928,23 @@ async function parserRun(review: boolean, tracked = false) {
 						.split("\n")
 						.map((s) => JSON.parse(s));
 					expect(posts.filter((e) => e.text.includes("F-1 open"))).toMatchObject([{ to: ["impl"] }]);
+					const nomination = posts.find((e) => e.from === "impl" && e.text.includes("ready for nomination"));
+					const knowledge = JSON.parse(readFileSync(join(dir, name, "knowledge.json"), "utf8"));
+					expect(knowledge.records).toMatchObject([
+						{
+							id: "K-1",
+							kind: "contract",
+							sourcePost: nomination.seq,
+							author: "impl",
+							sourceAuthor: "impl",
+							taskIds: ["T-1"],
+						},
+					]);
+					const fix = stub.requests.find((r) => r.member === "impl" && r.turn === 1);
+					expect(fix?.lastUser).toContain("Contract marker: empty input returns []");
+					const initialReview = stub.requests.find((r) => r.member === "inspect")!;
+					expect(initialReview.system + initialReview.lastUser).not.toContain("Contract marker");
+					expect(result.knowledge).toMatchObject({ sequence: 1, activeCount: 1, notificationFailures: [] });
 					expect(result.members.impl.wakes).toBe(2);
 					const registry = JSON.parse(readFileSync(join(dir, name, "tasks.json"), "utf8"));
 					expect(registry.rows[0].history).toEqual(

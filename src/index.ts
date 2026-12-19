@@ -15,7 +15,8 @@ import { type ControllerOptions, SwarmController } from "./controller/controller
 import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { parseBash } from "./guard.ts";
-import { formatEntry, formatPage, postedText } from "./member.ts";
+import { knowledgeGuide, knowledgeTools, registerKnowledgeTools } from "./knowledge-tools.ts";
+import { formatEntry, formatPage, knowledgeRefresh, postedText } from "./member.ts";
 import {
 	buildPlan,
 	hasFileAccess,
@@ -100,6 +101,8 @@ export const checkoutWarning = (r: Ended): string =>
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
 	task?: SwarmController["task"];
+	knowledgeTool?: SwarmController["knowledgeTool"];
+	coordinatorKnowledge?: SwarmController["coordinatorKnowledge"];
 	reviewCandidate?(signal?: AbortSignal): Promise<{ candidateId: string; duplicate: boolean; warning?: string }>;
 	listAcceptance?(): Promise<AcceptanceSnapshot>;
 	amendAcceptance?(change: Amendment): string;
@@ -322,6 +325,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The pages read_board returned in this turn, by position asked for (after, limit), with the last
 		// post each held: the same position again with no newer post is a poll, not progress.
 		const pagesThisTurn = new Map<string, number>();
+		const knowledgePages = new Map<string, string>();
 		const taskPages = new Map<string, string>();
 		let registeredTasks = false;
 		/**
@@ -351,11 +355,24 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return p === "running" || p === "stalled" ? live : undefined;
 		};
 
+		const knowledge = knowledgeRefresh(
+			pi,
+			() => {
+				const run = running();
+				return run?.snapshot().plan.tasks ? run : undefined;
+			},
+			(run) => run.coordinatorKnowledge?.() ?? "",
+		);
+
 		// Keep the tray and footer status in step with whichever source is showing.
 		const refresh = () => {
 			const snap = active();
 			if (live && (snap?.phase === "done" || snap?.phase === "stopped")) {
-				const scoped = ["list_acceptance", "swarm_review_candidate", ...(snap.plan.tasks ? taskTools : [])];
+				const scoped = [
+					"list_acceptance",
+					"swarm_review_candidate",
+					...(snap.plan.tasks ? [...taskTools, ...knowledgeTools] : []),
+				];
 				const activeTools = pi.getActiveTools();
 				if (activeTools.some((t) => scoped.includes(t)))
 					pi.setActiveTools(activeTools.filter((t) => !scoped.includes(t)));
@@ -466,6 +483,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 		});
 		pi.on("session_shutdown", async () => {
+			knowledge.clear();
 			approvalEpoch++;
 			trayTui = undefined;
 			uiCtx = undefined;
@@ -480,6 +498,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			waits = 0;
 			pagesThisTurn.clear();
 			taskPages.clear();
+			knowledgePages.clear();
 			lastAcceptance = undefined;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
@@ -497,6 +516,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 		// Compaction is charged too (its usage is in the session, which results.json reads).
 		pi.on("session_compact", (event) => {
+			knowledge.compact();
 			const delta = fromPiUsage((event.compactionEntry as { usage?: PiUsage }).usage);
 			turnUsage = addUsage(turnUsage, delta);
 			usageTarget?.recordCoordinatorUsage(delta);
@@ -771,6 +791,21 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					return result;
 				});
+				registerKnowledgeTools(pi, "coordinator", async (req) => {
+					const current = needLive();
+					if (!current.knowledgeTool || !current.snapshot().plan.tasks) throw new Error("No shared knowledge registry");
+					const result = await current.knowledgeTool(req);
+					if (!("text" in req)) {
+						const key = JSON.stringify(req, Object.keys(req).sort());
+						const page = createHash("sha256").update(JSON.stringify(result.data)).digest("hex");
+						if (knowledgePages.get(key) === page) {
+							const w = waited("Shared knowledge unchanged.");
+							return { data: { ...(result.data as object), note: w.note }, endTurn: w.endTurn ? w.note : undefined };
+						}
+						knowledgePages.set(key, page);
+					}
+					return result;
+				});
 				registeredTasks = true;
 			}
 			pi.setActiveTools([
@@ -778,7 +813,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					...pi.getActiveTools(),
 					...COORDINATOR_TOOLS,
 					...(plan.criteria && running() ? ["list_acceptance"] : []),
-					...(plan.tasks && running() ? enabledTaskTools(hasFileAccess(plan)) : []),
+					...(plan.tasks && running() ? [...enabledTaskTools(hasFileAccess(plan)), ...knowledgeTools] : []),
 					...(plan.members.some((m) => m.role === "reviewer") && running() ? ["swarm_review_candidate"] : []),
 				]),
 			]);
@@ -793,7 +828,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const rule = swarm.finishRule?.() ?? "Call swarm_finish once @verifier has signed off.";
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
-				...(plan.tasks ? [taskGuideFor(plan)] : []),
+				...(plan.tasks ? [taskGuideFor(plan), knowledgeGuide("coordinator")] : []),
 				...(hasFileAccess(plan) ? [fileAccessGuide(true, !!plan.noGit)] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
 				...(plan.members.some((m) => m.role === "reviewer")

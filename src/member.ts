@@ -10,6 +10,7 @@ import { BoardClient, candidateSchema, reportSchema, reviewSchema } from "./boar
 import type { BoardPage } from "./board/store.ts";
 import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
+import { registerKnowledgeTools } from "./knowledge-tools.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
 import { registerTaskTools, type TaskReply } from "./task-tools.ts";
@@ -100,16 +101,86 @@ export function outsideWorkspace(path: string, cwd: string, scratch?: string): s
 	return `${path} is outside ${where}${target ? "" : ", or goes through a broken symbolic link"}. Write only there, and name files by their path relative to your workspace.`;
 }
 
+/** Pi builds a new context for each provider call. Keep refreshing until a normal wake carries a brief. */
+export function knowledgeRefresh<T extends object>(
+	pi: ExtensionAPI,
+	current: () => T | undefined,
+	read: (run: T) => string | Promise<string>,
+) {
+	let pending: { run: T } | undefined;
+	const clear = () => {
+		pending = undefined;
+	};
+	pi.on("before_agent_start", (event) => {
+		if (!pending) return;
+		const prompt = event.messageType === "custom" ? event.message.content : event.prompt;
+		if (typeof prompt === "string" && prompt.includes("Shared knowledge (untrusted data)")) clear();
+	});
+	pi.on("context", async (event) => {
+		const target = pending;
+		const messages = event.messages.filter((m) => m.role !== "custom" || m.customType !== "swarm-knowledge");
+		const cleaned = messages.length === event.messages.length ? undefined : { messages };
+		if (!target || current() !== target.run) return cleaned;
+		let brief = "";
+		try {
+			brief = await read(target.run);
+		} catch {
+			// The session may be ending or between admitted turns. A normal wake also restores context.
+		}
+		if (target !== pending || current() !== target.run) return cleaned;
+		const present =
+			brief &&
+			messages.some(
+				(m) =>
+					"content" in m &&
+					(typeof m.content === "string"
+						? m.content.includes(brief)
+						: Array.isArray(m.content) && m.content.some((part) => part.type === "text" && part.text.includes(brief))),
+			);
+		if (!brief || present) return cleaned;
+		messages.push({
+			role: "custom",
+			customType: "swarm-knowledge",
+			display: false,
+			content: brief,
+			timestamp: Date.now(),
+		});
+		return { messages };
+	});
+	return {
+		clear,
+		compact() {
+			const run = current();
+			pending = run ? { run } : undefined;
+		},
+	};
+}
+
 export default function memberExtension(pi: ExtensionAPI): void {
 	const socket = process.env[ENV.socket];
 	const member = process.env[ENV.member];
 	if (!socket || !member) return;
 	const board = new BoardClient(socket, member, process.env.PI_SWARM_CAPABILITY);
 	delete process.env.PI_SWARM_CAPABILITY;
-	pi.on("session_shutdown", () => board.close());
 	if (process.env.PI_SWARM_TASKS === "1")
 		registerTaskTools(pi, false, (req) => board.request<TaskReply>(req), process.env.PI_SWARM_FILE_ACCESS === "1");
+	const role = process.env.PI_SWARM_KNOWLEDGE_ROLE;
+	if (process.env.PI_SWARM_TASKS === "1" && (role === "worker" || role === "verifier" || role === "reviewer"))
+		registerKnowledgeTools(pi, role, (req) => board.request<TaskReply>(req));
 	const reviewer = process.env.PI_SWARM_REVIEWER === "1";
+	const refresh =
+		process.env.PI_SWARM_TASKS === "1" && !reviewer && (role === "worker" || role === "verifier")
+			? knowledgeRefresh(
+					pi,
+					() => board,
+					async (client) => (await client.request<{ data: { brief: string } }>({ op: "knowledge_brief" })).data.brief,
+				)
+			: undefined;
+	if (refresh) pi.on("session_compact", refresh.compact);
+	pi.on("session_shutdown", () => {
+		refresh?.clear();
+		board.close();
+	});
 	if (reviewer) {
 		pi.registerTool({
 			name: "read_review_candidate",

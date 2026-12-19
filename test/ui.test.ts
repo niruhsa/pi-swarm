@@ -228,7 +228,12 @@ describe("plan card", () => {
 		const p = toggleWorkspaces({ ...fixturePlan(), tasks });
 		expect(p.tasks).toEqual(tasks);
 		const rows = planLines(plainKit, p, policy, { started: false, expanded: false }, 32);
-		expect(rows.every((l) => visibleWidth(l) <= 32)).toBe(true);
+		for (const lines of [rows, taskLines(p, 32)]) {
+			expect(lines.every((l) => visibleWidth(l) <= 32)).toBe(true);
+			expect(lines.join(" ").replace(/\s+/g, " ")).toContain(
+				"Tasks enable shared knowledge in knowledge.json. Contract changes notify affected owners.",
+			);
+		}
 		for (const label of [
 			"exclusive",
 			"src/p.ts",

@@ -40,6 +40,25 @@ describe("SWARM.md", () => {
 		const prompts = loadPrompts(cwd, {});
 		const render = (p: typeof plan) => memberPrompt(p, p.members[1]!, cwd, prompts, "swarm/test/main");
 		expect(render(plan)).not.toContain("list_tasks");
+		expect(render(plan)).not.toContain("search_knowledge");
+		for (const noGit of [false, true]) {
+			for (const role of ["worker", "verifier", "reviewer"] as const) {
+				const text = memberPrompt(
+					{ ...plan, tasks: [{ id: "T-1", description: "build" }] },
+					{ ...plan.members[1]!, role },
+					cwd,
+					prompts,
+					"branch",
+					noGit,
+				);
+				expect(text).toContain("search_knowledge");
+				if (role === "reviewer") {
+					expect(text).toContain("page 0");
+					expect(text).not.toContain("share_discovery");
+				} else expect(text).toContain("sourcePost");
+				expect(text.includes("publish_contract")).toBe(role === "worker");
+			}
+		}
 		expect(render({ ...plan, tasks: [{ id: "T-1", description: "build" }] })).toMatch(
 			/list_tasks.*complete_task.*never wake/,
 		);

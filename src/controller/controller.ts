@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type BoardHandler, type BoardReply, BoardServer, type Operation } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
+import { isKnowledgeOperation, type KnowledgeOperation, knowledgeGuide } from "../knowledge-tools.ts";
 import { formatEntry } from "../member.ts";
 import { hasFileAccess, preflight, taskPath } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
@@ -64,6 +65,7 @@ import {
 	type Worktree,
 } from "./git.ts";
 import { JudgmentLane } from "./judgment.ts";
+import { KnowledgeRegistry } from "./knowledge.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
 import { FileReports } from "./ownership.ts";
 import { type Assignment, Review, type ReviewTasks } from "./review.ts";
@@ -185,6 +187,13 @@ export interface RunResults {
 	verification?: VerificationSummary;
 	acceptance?: AcceptanceSnapshot;
 	tasks?: TaskSummary;
+	knowledge?: {
+		schemaVersion: 1;
+		path: "knowledge.json";
+		sequence: number;
+		activeCount: number;
+		notificationFailures: number[];
+	};
 	review?: ReviewSummary;
 	runId: string;
 	swarm: string;
@@ -425,7 +434,7 @@ export function memberPrompt(
 ): string {
 	return (
 		memberSystemPrompt(noGit ? withoutGit(prompts) : prompts, m.role, promptVars(plan, m, cwd, branch, noGit)) +
-		(plan.tasks ? `\n\n${taskGuideFor(plan)}` : "") +
+		(plan.tasks ? `\n\n${taskGuideFor(plan)}\n${knowledgeGuide(m.role)}` : "") +
 		(m.role === "worker" && hasFileAccess(plan) ? `\n\n${fileAccessGuide(false, noGit)}` : "")
 	);
 }
@@ -544,6 +553,8 @@ export class SwarmController implements SwarmSource {
 	private reports = new FileReports();
 	private baselines = new Map<string, ManifestEntry[]>();
 	private previewing = new Set<string>();
+	private knowledge?: KnowledgeRegistry;
+	private knowledgeNotificationFailures: number[] = [];
 	private finalTasks?: { summary: TaskSummary; snapshot: TaskSnapshot };
 	private helpPosts = new Map<string, number>();
 	private observed?: DeliveryRevision;
@@ -869,6 +880,7 @@ export class SwarmController implements SwarmSource {
 				},
 				this.clock,
 			);
+			this.knowledge = new KnowledgeRegistry(this.runDir, this.board, this.tasks, plan, this.clock);
 		}
 		const reviewer = plan.members.find((m) => m.role === "reviewer");
 		if (reviewer) this.review = new Review(reviewer.id, this.verifierId, this.runDir);
@@ -1111,7 +1123,7 @@ export class SwarmController implements SwarmSource {
 				...this.finishVars(),
 			}) +
 				this.verificationBrief(m) +
-				(this.tasks ? `\n\n${taskGuideFor(plan)}` : "") +
+				(this.tasks ? `\n\n${taskGuideFor(plan)}\n${knowledgeGuide(m.plan.role)}` : "") +
 				(m.plan.role === "worker" && hasFileAccess(plan) ? `\n\n${fileAccessGuide(false, this.noGit)}` : ""),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.role === "reviewer"
@@ -1137,6 +1149,7 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_PREVIEW_CAPABILITY: undefined,
 				PI_SWARM_PREVIEW_NODE: undefined,
 				PI_SWARM_PREVIEW_CLIENT: undefined,
+				PI_SWARM_KNOWLEDGE_ROLE: this.tasks ? m.plan.role : undefined,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_FILE_ACCESS: hasFileAccess(plan) && m.plan.role === "worker" ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
@@ -1667,6 +1680,52 @@ export class SwarmController implements SwarmSource {
 		return this.taskRequest("coordinator", structuredClone(req), guard);
 	}
 
+	async knowledgeTool(req: KnowledgeOperation): Promise<TaskReply> {
+		const turn = this.coordinatorTurn;
+		const guard = () => {
+			if (!this.live() || !this.coordinatorBusy || turn !== this.coordinatorTurn)
+				throw new Error("No live coordinator turn");
+		};
+		guard();
+		if (!isKnowledgeOperation(req)) throw new Error("Invalid knowledge request");
+		return this.knowledgeRequest("coordinator", req, guard);
+	}
+
+	// No await between the final turn fence, publication and routing.
+	private knowledgeRequest(actor: string, req: KnowledgeOperation, guard: () => void): TaskReply {
+		guard();
+		const registry = this.knowledge;
+		if (!registry || !this.tasks) throw new Error("Shared knowledge not enabled");
+		if (!("text" in req)) return { data: registry.query(req) };
+		const { record, duplicate, change } = registry.commit(actor, req);
+		const warnings: string[] = [];
+		if (change && !duplicate) {
+			try {
+				this.onContractCommit(registry);
+			} catch (err) {
+				warnings.push(`Saved ${record.id}, contract observer failed: ${String(err)}`);
+			}
+			const recipients = new Set<string>();
+			for (const row of this.tasks.list(actor, { op: "list_tasks" }).rows) {
+				if (!change.affectedTaskIds.includes(row.id)) continue;
+				const owner = row.owner && row.ownerAvailable ? row.owner : "coordinator";
+				if (owner !== actor) recipients.add(owner);
+			}
+			if (recipients.size) {
+				const warning = this.notice(
+					`${record.id} r${record.revision} · ${change.affectedTaskIds.join(", ")} · Look up this contract with read_decisions.`,
+					[...recipients],
+					record.id,
+				);
+				if (warning) {
+					this.knowledgeNotificationFailures.push(change.sequence);
+					warnings.push(warning);
+				}
+			}
+		}
+		return { data: { record, duplicate, ...(warnings.length ? { warning: warnings.join(" ") } : {}) } };
+	}
+
 	private async taskRequest(actor: string, req: TaskOperation, guard: () => void): Promise<TaskReply> {
 		const tasks = this.tasks;
 		if (!tasks) throw new Error("Task tracking not enabled");
@@ -1761,6 +1820,19 @@ export class SwarmController implements SwarmSource {
 
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
+		if (req.op === "knowledge_brief") {
+			if (!this.knowledge) throw new Error("Shared knowledge not enabled");
+			return { data: { brief: this.knowledge.brief(m.plan.id) } };
+		}
+		if (isKnowledgeOperation(req)) {
+			if (m.plan.role === "reviewer") {
+				if ("text" in req) throw new Error("Reviewer cannot write shared knowledge");
+				if (!this.review?.discussion) throw new Error("Open diff page 0 before reading shared knowledge");
+				await this.provider!.ready(undefined, this.assertBound(m).revision).finally(() => this.reconcileReview());
+				guard();
+			}
+			return this.knowledgeRequest(m.plan.id, req, guard);
+		}
 		if (isTaskOperation(req)) {
 			if (m.plan.role === "reviewer" && !this.review?.discussion)
 				throw new Error("Open diff page 0 before task discussion");
@@ -1903,7 +1975,14 @@ export class SwarmController implements SwarmSource {
 		guard?.();
 		if (req.op !== "post" && req.op !== "park" && req.op !== "read") {
 			if (!guard) throw new Error("No structured operations enabled");
-			if (req.op === "list_tasks" || req.op === "check_files") return this.operation(m, req, guard);
+			if (
+				req.op === "knowledge_brief" ||
+				req.op === "list_tasks" ||
+				req.op === "check_files" ||
+				req.op === "read_decisions" ||
+				req.op === "search_knowledge"
+			)
+				return this.operation(m, req, guard);
 			return this.operation(m, req, guard).finally(() => this.reconcileReview());
 		}
 		if (req.op === "post") {
@@ -1952,12 +2031,13 @@ export class SwarmController implements SwarmSource {
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
-			const note = this.isLane(m)
+			const assignment = this.isLane(m)
 				? this.review!.wake(m.bound!)
 				: guard && m.plan.role === "verifier" && this.lane
 					? await this.prepareLane(m, guard)
 					: this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
 			guard?.();
+			const note = [assignment, this.knowledge?.brief(member)].filter(Boolean).join("\n\n");
 			this.board.markRead(member, unread.at(-1)!);
 			return note ? { parked: false, unread: entries, note } : { parked: false, unread: entries };
 		}
@@ -2098,6 +2178,10 @@ export class SwarmController implements SwarmSource {
 		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars()) + this.criteriaBrief();
 	}
 
+	coordinatorKnowledge(): string {
+		return this.live() ? (this.knowledge?.brief("coordinator") ?? "") : "";
+	}
+
 	/**
 	 * SWARM.md's `wake: coordinator`, sent with the board posts that wake the coordinator: the finish
 	 * rule and the next action. Empty when a project switches the section off.
@@ -2106,7 +2190,8 @@ export class SwarmController implements SwarmSource {
 		const wake = section(this.prompts, "wake: coordinator", this.coordinatorVars()) ?? "";
 		return (
 			(this.verification && !wake.includes(this.finishRule()) ? `${wake} ${this.finishRule()}` : wake) +
-			this.criteriaBrief()
+			this.criteriaBrief() +
+			this.knowledgeNote("coordinator")
 		);
 	}
 
@@ -2726,8 +2811,13 @@ export class SwarmController implements SwarmSource {
 		return `\n\nYour outstanding tasks (${rows.length}): ${labels.join("; ") || "none"}. ${m.plan.role === "reviewer" ? "Open diff page 0 first. " : ""}${interests ? `File access: ${interests}. ` : ""}Use list_tasks for full details; do not reclaim owned work.`;
 	}
 
+	private knowledgeNote(actor: string) {
+		const brief = this.knowledge?.brief(actor);
+		return brief ? `\n\n${brief}` : "";
+	}
+
 	private wakeMessage(m: Member, latest?: Followed): string {
-		if (m.bound) return this.review!.wake(m.bound) + this.taskBrief(m);
+		if (m.bound) return this.review!.wake(m.bound) + this.taskBrief(m) + this.knowledgeNote(m.plan.id);
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
@@ -2740,6 +2830,7 @@ export class SwarmController implements SwarmSource {
 			wake,
 			m.plan.role === "worker" ? this.criteriaBrief(m) : "",
 			this.taskBrief(m),
+			this.knowledge?.brief(m.plan.id),
 		]
 			.filter(Boolean)
 			.join("\n\n");
@@ -3101,7 +3192,7 @@ export class SwarmController implements SwarmSource {
 		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 		await m.child.send({
 			type: "steer",
-			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}`,
+			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}${this.knowledgeNote(id)}`,
 		});
 		guard?.();
 		if (guard) this.assertBound(m);
@@ -3684,6 +3775,17 @@ export class SwarmController implements SwarmSource {
 		};
 		const results: RunResults = {
 			...this.finalFacts,
+			...(this.knowledge?.sequence
+				? {
+						knowledge: {
+							schemaVersion: 1,
+							path: "knowledge.json",
+							sequence: this.knowledge.sequence,
+							activeCount: this.knowledge.activeCount,
+							notificationFailures: [...this.knowledgeNotificationFailures],
+						},
+					}
+				: {}),
 			...(this.finalTasks ? { tasks: this.finalTasks.summary } : {}),
 			runId: this.runId,
 			swarm: this.plan.id,

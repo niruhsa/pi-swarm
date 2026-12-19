@@ -28,6 +28,8 @@ import { Scope } from "../src/controller/executor.ts";
 import * as folders from "../src/controller/folders.ts";
 import { taskContributions, validateTaskInputs } from "../src/controller/task-delivery.ts";
 import type { Verification } from "../src/controller/verification.ts";
+
+import { buildPlan, savedPlanInput } from "../src/plan.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -2128,6 +2130,259 @@ describe("SwarmController with real Pi children", () => {
 				verifier.close();
 			}
 		}, 60000);
+
+		describe("shared knowledge", () => {
+			const start = async (tracked = true) => {
+				const c = controller(
+					mkdtempSync(join(tmpdir(), "swarm-knowledge-")),
+					{ maxActiveTurns: 1, board: { wake: ["channel", "thread"] } },
+					[],
+					undefined,
+					undefined,
+					{ plan: { ...folderPlan(), tasks: tracked ? [tasks[0]!, { ...tasks[1]!, owner: "worker-1" }] : undefined } },
+				);
+				hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+				await c.start();
+				await until(() => parked(c, "worker-1") && parked(c, "verifier") && c.idle());
+				return c;
+			};
+			const contract = (sourcePost: number) => ({
+				op: "publish_contract" as const,
+				text: "private @verifier detail",
+				taskIds: ["T-1", "T-2"],
+				sourcePost,
+			});
+			it("starts with fresh knowledge from a saved task plan in the same folder after stop", async () => {
+				const cwd = mkdtempSync(join(tmpdir(), "swarm-knowledge-rerun-"));
+				let plan: SwarmPlan = { ...folderPlan(), tasks };
+				hook = (r) => ({ tool: r.step ? "swarm_wait" : "read_board" });
+				for (const text of ["old", "fresh"]) {
+					const c = controller(cwd, {}, [], undefined, undefined, { plan });
+					await c.start();
+					await until(() => parked(c, "worker-1") && parked(c, "verifier"));
+					c.setCoordinatorBusy(true);
+					expect(c.coordinatorKnowledge()).toBe("");
+					expect(await c.knowledgeTool({ op: "search_knowledge", history: true })).toEqual({ data: { rows: [] } });
+					expect(existsSync(join(c.runDir, "knowledge.json"))).toBe(false);
+					const sourcePost = c.board.postSync("coordinator", { text }).seq;
+					expect(
+						await c.knowledgeTool({ op: "record_decision", kind: "decision", sourcePost, taskIds: [], text }),
+					).toMatchObject({ data: { record: { id: "K-1", text } } });
+					await c.stop();
+					expect(JSON.parse(readFileSync(join(c.runDir, "knowledge.json"), "utf8")).records).toMatchObject([{ text }]);
+					const saved = JSON.parse(readFileSync(join(c.runDir, "plan.json"), "utf8"));
+					expect(saved).not.toHaveProperty("knowledge");
+					plan = buildPlan(savedPlanInput(saved), plan.model, { git: false });
+				}
+			}, 60000);
+			it("requires live approval and an active coordinator turn", async () => {
+				for (const tracked of [false, true]) {
+					const c = await start(tracked);
+					const req = contract(c.board.postSync("coordinator", { text: "source" }).seq);
+					const before = c.board.last;
+					await expect(c.knowledgeTool(req)).rejects.toThrow(/turn/);
+					c.setCoordinatorBusy(true);
+					if (!tracked) await expect(c.knowledgeTool(req)).rejects.toThrow(/enabled/);
+					await expect(c.knowledgeTool({ ...req, author: "worker-1" } as never)).rejects.toThrow(/Invalid/);
+					expect(c.board.last).toBe(before);
+					expect(existsSync(join(c.runDir, "knowledge.json"))).toBe(false);
+					expect((await c.stop()).knowledge).toBeUndefined();
+					await expect(c.knowledgeTool(req)).rejects.toThrow(/turn/);
+				}
+			}, 60000);
+			it("fences socket capabilities and worker role, then falls back to coordinator for missing owners", async () => {
+				const c = await start();
+				c.setCoordinatorBusy(true);
+				await c.task(handoff);
+				await c.task({ ...handoff, id: "T-2", to: "verifier" });
+				await c.stopMember("verifier");
+				const sourcePost = c.board.postSync("worker-1", { text: "source" }).seq;
+				const state = c as unknown as {
+					server: { path: string };
+					members: Map<string, { capability: string; admitted?: number }>;
+				};
+				const member = state.members.get("worker-1")!;
+				const connect = (token = member.capability) => new BoardClient(state.server.path, "worker-1", token);
+				const old = connect(),
+					forged = connect("a".repeat(64));
+				hook = () => ({ tool: "swarm_wait", delayMs: 2000 });
+				await c.replace("worker-1");
+				c.setCoordinatorBusy(false);
+				await until(() => !!member.admitted);
+				const current = connect();
+				try {
+					const before = c.board.last;
+					for (const client of [old, forged])
+						await expect(client.request(contract(sourcePost))).rejects.toThrow(/expired/);
+					await expect(
+						current.request({ ...contract(sourcePost), op: "record_decision", kind: "decision" }),
+					).rejects.toThrow(/coordinator/);
+					expect(existsSync(join(c.runDir, "knowledge.json"))).toBe(false);
+					expect(c.board.last).toBe(before);
+					await current.request(contract(sourcePost));
+					expect(c.board.entries.at(-1)?.to).toEqual(["coordinator"]);
+				} finally {
+					for (const client of [old, forged, current]) client.close();
+				}
+			}, 60000);
+			it("refreshes current knowledge on handoff, active delivery, late park and replacement without unread posts", async () => {
+				const c = await start();
+				const from = stub.requests.length;
+				c.setCoordinatorBusy(true);
+				const sourcePost = c.board.postSync("coordinator", { text: "source" }).seq;
+				const decision = {
+					op: "record_decision",
+					kind: "decision",
+					sourcePost,
+					taskIds: ["T-1"],
+					text: "old marker",
+				} as const;
+				const seed = { ...decision, taskIds: ["T-1"] };
+				await c.knowledgeTool(seed);
+				await c.knowledgeTool({ ...seed, text: "current marker", supersede: { id: "K-1", expectedRevision: 1 } });
+				await c.knowledgeTool({ ...seed, kind: "constraint", text: "global marker", taskIds: [] });
+				await c.knowledgeTool({ ...seed, text: "unrelated marker", taskIds: ["T-2"] });
+				await c.task({ ...handoff, id: "T-2", to: "verifier" });
+				await c.task(handoff);
+				expect(c.coordinatorWake()).toContain("unrelated marker");
+				const state = c as unknown as {
+					server: { path: string };
+					members: Map<string, { capability: string; child: { send(req: { message: string }): Promise<void> } }>;
+				};
+				const member = state.members.get("worker-1")!;
+				let release!: () => void;
+				const barrier = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				hook = (r) =>
+					r.member === "worker-1"
+						? { tool: "swarm_wait", waitFor: barrier }
+						: { tool: r.step ? "swarm_wait" : "read_board" };
+				c.setCoordinatorBusy(false);
+				const requests = () => stub.requests.slice(from).filter((r) => r.member === "worker-1");
+				const client = new BoardClient(state.server.path, "worker-1", member.capability);
+				try {
+					await until(() => requests().length > 0);
+					const first = requests()[0]!;
+					expect(first.lastUser).toContain("K-1 r2");
+					expect(first.lastUser).toContain("global marker");
+					expect(first.lastUser).not.toMatch(/old marker|unrelated marker/);
+					expect(first.system).not.toContain("current marker");
+					const before = snapshot(c);
+					const cursor = c.board.cursors.get("worker-1");
+					const wakes = c.snapshot().members.map((m) => m.wakes);
+					expect(await client.request({ op: "knowledge_brief" })).toMatchObject({
+						data: { brief: expect.stringContaining("current marker") },
+					});
+					expect(snapshot(c)).toEqual(before);
+					expect(c.board.cursors.get("worker-1")).toBe(cursor);
+					expect(c.snapshot().members.map((m) => m.wakes)).toEqual(wakes);
+					expect(await client.request({ op: "park" })).toMatchObject({
+						parked: false,
+						note: expect.stringContaining("current marker"),
+					});
+					c.board.postSync("coordinator", { text: "@worker-1 late" });
+					const sent = vi.spyOn(member.child, "send");
+					expect(await c.deliver("worker-1")).toContain("Delivered");
+					expect(sent.mock.calls.at(-1)?.[0].message).toContain("current marker");
+				} finally {
+					release();
+					client.close();
+				}
+				await until(() => parked(c, "worker-1") && c.idle());
+				expect(c.board.unreadFor("worker-1")).toEqual([]);
+				const count = requests().length;
+				await c.replace("worker-1");
+				await until(() => requests().length > count);
+				expect(requests().at(-1)?.lastUser).toContain("K-1 r2");
+			}, 60000);
+			it("routes once after commit using live owners, even on removal and observer failure", async () => {
+				const c = await start();
+				c.setCoordinatorBusy(true);
+				await c.task(handoff);
+				const req = contract(c.board.postSync("coordinator", { text: "source" }).seq);
+				const before = c.board.last;
+				const wakes = c.snapshot().members.map((m) => m.wakes);
+				const observations: unknown[] = [];
+				const observer = vi.spyOn(c, "onContractCommit").mockImplementation(function (this: SwarmController, feed) {
+					observations.push([
+						this === c,
+						feed.activeContract("K-1")?.revision,
+						feed.contractChangesSince(0).length,
+						c.board.last - before,
+					]);
+					if (observations.length === 2) throw new Error("listener offline");
+				});
+				try {
+					renameSync(c.runDir, `${c.runDir}-moved`);
+					try {
+						await expect(c.knowledgeTool(req)).rejects.toThrow();
+					} finally {
+						renameSync(`${c.runDir}-moved`, c.runDir);
+					}
+					expect(observations).toEqual([]);
+					const first = await c.knowledgeTool(req);
+					expect(first.data).not.toHaveProperty("change");
+					expect(c.board.last).toBe(before + 1);
+					const entry = c.board.entries.at(-1)!;
+					expect(entry.to).toEqual(["worker-1"]);
+					expect(entry.wake).toBeUndefined();
+					expect(entry.text).not.toContain("@verifier");
+					expect(entry.kind).toBe("system");
+					await c.knowledgeTool(req);
+					await c.knowledgeTool({ ...req, op: "record_decision", kind: "decision" });
+					await c.knowledgeTool({ ...req, op: "share_discovery", kind: "discovery" });
+					expect(c.board.last).toBe(before + 1);
+					await c.task({ ...handoff, id: "T-2", to: "verifier" });
+					const edit = { ...req, taskIds: ["T-1"], supersede: { id: "K-1", expectedRevision: 1 } };
+					expect(await c.knowledgeTool(edit)).toMatchObject({
+						data: { warning: expect.stringMatching(/listener offline/) },
+					});
+					expect(c.board.entries.at(-1)?.to.sort()).toEqual(["verifier", "worker-1"]);
+					expect(observations).toEqual([
+						[true, 1, 1, 0],
+						[true, 2, 2, 2],
+					]);
+					expect(c.snapshot().members.map((m) => m.wakes)).toEqual(wakes);
+					c.setCoordinatorBusy(false);
+					await until(() => parked(c, "worker-1") && parked(c, "verifier") && c.idle());
+				} finally {
+					observer.mockRestore();
+				}
+			}, 60000);
+			it.each(["stopped", "failed", "done"])(
+				"retains a failed notice and durable history on %s",
+				async (outcome) => {
+					const c = await start();
+					c.setCoordinatorBusy(true);
+					const req = contract(c.board.postSync("coordinator", { text: "source" }).seq);
+					vi.spyOn(c.board, "postSync").mockImplementationOnce(() => {
+						throw new Error("offline");
+					});
+					expect(await c.knowledgeTool(req)).toMatchObject({
+						data: { warning: expect.stringContaining("notification failed") },
+					});
+					expect(await c.knowledgeTool(req)).toMatchObject({ data: { duplicate: true } });
+					expect(await c.knowledgeTool({ op: "read_decisions" })).toMatchObject({ data: { rows: [{ id: "K-1" }] } });
+					if (outcome === "failed")
+						await (c as unknown as { shutdown(outcome: string): Promise<RunResults> }).shutdown("failed");
+					else if (outcome === "done") await c.finish("partial", "manual intervention");
+					else await c.stop();
+					expect(c.results).toMatchObject({
+						outcome,
+						knowledge: {
+							schemaVersion: 1,
+							path: "knowledge.json",
+							sequence: 1,
+							activeCount: 1,
+							notificationFailures: [1],
+						},
+					});
+					expect(JSON.parse(readFileSync(join(c.runDir, "knowledge.json"), "utf8")).records).toHaveLength(1);
+				},
+				60000,
+			);
+		});
 		it("two real child claims compete once; reads leave board cursors untouched and result posts cannot change rows", async () => {
 			const c = controller(repo(), { maxActiveTurns: 2 }, [], undefined, undefined, { plan: { ...plan(), tasks } });
 			let release!: () => void;
@@ -2783,9 +3038,17 @@ describe("SwarmController with real Pi children", () => {
 				return { tool: "submit_review", args: { ...ids, verdict: "approved", findings: [], rechecks: [] } };
 			return { tool: "swarm_wait" };
 		};
-		async function forReview(folder = false, code = "console.log(5)", script = approveReview) {
+		async function forReview(
+			folder = false,
+			code = "console.log(5)",
+			script = approveReview,
+			tasks?: SwarmPlan["tasks"],
+		) {
 			const cwd = folder ? mkdtempSync(join(tmpdir(), "review-lifecycle-")) : repo();
-			const c = controller(cwd, {}, [], undefined, undefined, { plan: reviewed(folder), finishGraceMs: 1000 });
+			const c = controller(cwd, {}, [], undefined, undefined, {
+				plan: { ...reviewed(folder), tasks },
+				finishGraceMs: 1000,
+			});
 			hook = script;
 			await c.start();
 			await until(() => parked(c, "worker-1"));
@@ -2910,6 +3173,55 @@ describe("SwarmController with real Pi children", () => {
 				review: { nominations: [], reports: [], gaps: [{ id: "nomination" }] },
 			});
 			expect(result.members.inspect?.wakes).toBe(0);
+		}, 60000);
+		it("shared knowledge locks reviewer reads again after replacement", async () => {
+			const { c, state } = await forReview(
+				true,
+				undefined,
+				(r) => (r.member === "inspect" ? { tool: "swarm_wait", delayMs: 3000 } : verifyCandidate(r)),
+				[{ id: "T-1", description: "parse", owner: "worker-1" }],
+			);
+			c.setCoordinatorBusy(true);
+			await c.knowledgeTool({
+				op: "record_decision",
+				kind: "decision",
+				text: "secret marker",
+				taskIds: [],
+				sourcePost: c.board.postSync("coordinator", { text: "source" }).seq,
+			});
+			c.setCoordinatorBusy(false);
+			const from = stub.requests.length;
+			await c.reviewCandidate();
+			const member = state.members.get("inspect")!;
+			for (const generation of [1, 2]) {
+				await until(() => !!member.admitted);
+				const client = new BoardClient(state.server.path, "inspect", member.capability);
+				try {
+					await expect(client.request({ op: "search_knowledge" })).rejects.toThrow(/page 0/);
+					expect(await client.request({ op: "knowledge_brief" })).toEqual({ data: { brief: "" } });
+					await until(() => stub.requests.slice(from).filter((r) => r.member === "inspect").length >= generation);
+					const first = stub.requests.findLast((r) => r.member === "inspect")!;
+					expect(first.lastUser + first.system).not.toContain("secret marker");
+					if (generation === 2) {
+						await until(() => stub.requests.slice(from).some((r) => r.member === "verifier"));
+						expect(stub.requests.findLast((r) => r.member === "verifier")?.lastUser).toContain("secret marker");
+					}
+					if (generation === 2) break;
+					await client.request({
+						op: "read_review_candidate",
+						candidateId: "C-1",
+						assignmentId: "L-1",
+						nonce: "a".repeat(32),
+					});
+					expect(await client.request({ op: "read_decisions" })).toMatchObject({
+						data: { rows: [{ text: "secret marker" }] },
+					});
+					await c.stopMember("inspect");
+					await c.replace("inspect");
+				} finally {
+					client.close();
+				}
+			}
 		}, 60000);
 		it("requires fresh diff access on replacement, refuses old capability and leaves unexpected exit actionable", async () => {
 			const { c, state } = await forReview(true, undefined, (r) =>
