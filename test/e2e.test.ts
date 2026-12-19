@@ -169,6 +169,8 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 				if (rec.type === "tool_execution_update" && rec.toolName === "swarm_plan")
 					card = rec.partialResult?.content?.[0]?.text ?? "";
 				if (rec.type === "message_end" && rec.message?.customType === "swarm-plan") card = rec.message.content ?? "";
+				if (rec.type === "extension_ui_request" && rec.method === "confirm")
+					child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: rec.id, confirmed: true })}\n`);
 				if (rec.type === "extension_ui_request" && rec.method === "select") {
 					selects.push(rec.title ?? "");
 					prompt = { id: rec.id, options: rec.options, timer: setTimeout(answer, 3000) };
@@ -218,6 +220,10 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			expect(final.members["worker-1"].costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.members.verifier.costUsd).toBeCloseTo(4 * PER, 9);
 			expect(final.totals.costUsd).toBeCloseTo(12 * PER, 9);
+			expect(final).toMatchObject({ costIncomplete: false, outstandingUsd: 0 });
+			for (const id of ["coordinator", "worker-1", "verifier"]) {
+				expect(final.members[id].generations).toMatchObject([{ attempts: stub.count(id), outstandingUsd: 0 }]);
+			}
 			// Every token category, for the coordinator (from its session) and the members (from their stats).
 			expect(final.members.coordinator).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
 			expect(final.members["worker-1"]).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
@@ -356,7 +362,12 @@ it.skipIf(process.platform === "win32").each(["saved standalone", "generated cri
 			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
 			if (rec.type === "tool_execution_update" && rec.toolName === "swarm_plan")
 				card = rec.partialResult?.content?.[0]?.text ?? "";
-			if (rec.type === "extension_ui_request" && rec.method === "select") prompt = rec;
+			if (rec.type === "extension_ui_request" && rec.method === "confirm")
+				send({ type: "extension_ui_response", id: rec.id, confirmed: true });
+			if (rec.type === "extension_ui_request" && rec.method === "select") {
+				prompt = rec;
+				if (rec.title.includes("swarm_plan")) card = rec.title;
+			}
 			// Pi can flush the partial result just after opening the dialog. Never approve without reading it.
 			if (prompt && card) {
 				approved =
@@ -592,8 +603,10 @@ it.skipIf(process.platform === "win32")(
 			const rec = JSON.parse(line);
 			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
 			if (rec.type === "extension_ui_request") {
-				if (rec.method === "select" && rec.options?.[0]?.startsWith("Start  ·")) start = rec;
-				else if (JSON.stringify(rec).includes(new URL(url).host)) {
+				if (rec.method === "select" && rec.options?.[0]?.startsWith("Start  ·")) {
+					card = rec.title;
+					start = rec;
+				} else if (JSON.stringify(rec).includes(new URL(url).host)) {
 					if (rec.method === "confirm") send({ type: "extension_ui_response", id: rec.id, confirmed: true });
 					if (rec.method === "select")
 						send({
@@ -877,7 +890,12 @@ async function parserRun(review: boolean, tracked = false) {
 	createInterface({ input: child.stdout }).on("line", (line) => {
 		const rec = JSON.parse(line);
 		if (rec.message?.customType === "swarm-plan") card = rec.message.content;
-		if (rec.type === "extension_ui_request" && rec.method === "select") prompt = rec;
+		if (rec.type === "extension_ui_request" && rec.method === "confirm")
+			send({ type: "extension_ui_response", id: rec.id, confirmed: true });
+		if (rec.type === "extension_ui_request" && rec.method === "select") {
+			prompt = rec;
+			if (rec.title.includes("swarm_plan")) card = rec.title;
+		}
 		if (prompt && card) {
 			approved =
 				card.includes("AC-1") &&
@@ -1143,8 +1161,10 @@ it.skipIf(process.platform === "win32")(
 				const loopback = new URL(url).hostname === "127.0.0.1" && JSON.stringify(rec).includes(new URL(url).host);
 				if (rec.method === "confirm") send({ type: "extension_ui_response", id: rec.id, confirmed: loopback });
 				if (rec.method === "select") {
-					if (rec.options.some((s: string) => s.startsWith("Start  ·"))) prompt = rec;
-					else
+					if (rec.options.some((s: string) => s.startsWith("Start  ·"))) {
+						card = rec.title;
+						prompt = rec;
+					} else
 						send({
 							type: "extension_ui_response",
 							id: rec.id,
@@ -1328,6 +1348,8 @@ async function loop(s: Shape, settings: Record<string, unknown>) {
 			if (rec.type === "agent_settled") settled++;
 			if (rec.type === "tool_execution_end")
 				results.push({ toolName: rec.toolName, text: rec.result?.content?.[0]?.text ?? "" });
+			if (rec.type === "extension_ui_request" && rec.method === "confirm")
+				child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: rec.id, confirmed: true })}\n`);
 			if (rec.type === "extension_ui_request" && rec.method === "select")
 				child.stdin.write(
 					`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
@@ -1429,3 +1451,44 @@ describe("a coordinator that keeps calling tools in real Pi", () => {
 		expect(r.settled).toBe(2);
 	}, 120_000);
 });
+
+it("declines hosted planning before any HTTP request", async () => {
+	const stub = new StubModel(script);
+	const cwd = mkdtempSync(join(tmpdir(), "swarm-decline-"));
+	const child = spawn(
+		process.execPath,
+		[
+			CLI,
+			"--mode",
+			"rpc",
+			"--no-session",
+			"--no-extensions",
+			"-e",
+			resolve("src/index.ts"),
+			"--provider",
+			"huggingface",
+			"--model",
+			"Qwen/Qwen3.8-27B:wafer",
+		],
+		{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(cwd, await stub.start()) } },
+	);
+	try {
+		let declined = false;
+		const send = (o: unknown) => child.stdin.write(`${JSON.stringify(o)}\n`);
+		send({ id: "1", type: "prompt", message: "/swarm private goal" });
+		for await (const line of createInterface({ input: child.stdout })) {
+			const rec = JSON.parse(line);
+			if (rec.method === "confirm") {
+				declined = true;
+				send({ type: "extension_ui_response", id: rec.id, confirmed: false });
+			}
+			if (rec.type === "response" && rec.id === "1") break;
+		}
+		expect(declined).toBe(true);
+		expect(stub.requests).toHaveLength(0);
+	} finally {
+		child.stdin.end();
+		child.kill();
+		await stub.stop();
+	}
+}, 20000);

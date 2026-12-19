@@ -6,7 +6,7 @@ import type { HostedModel } from "../src/types.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
-import { planLines, SNAPSHOT_NOTICE, startChoices, taskLines, toggleWorkspaces } from "../src/ui/plan.ts";
+import { modelRows, planLines, SNAPSHOT_NOTICE, startChoices, taskLines, toggleWorkspaces } from "../src/ui/plan.ts";
 import { statusText, trayLines } from "../src/ui/tray.ts";
 import { TriageView } from "../src/ui/triage.ts";
 
@@ -426,4 +426,33 @@ it("wraps scheduled handoffs and reruns for inspection", () => {
 	);
 	expect(lines.every((line) => visibleWidth(line) <= 32)).toBe(true);
 	for (const label of ["Hard", "Soft", "parse empty input", "parse-test"]) expect(lines.join(" ")).toContain(label);
+});
+
+it("narrow approval shows full destinations and unknown estimates", () => {
+	const plan = fixturePlan();
+	plan.models = {
+		reviewer: {
+			...HOSTED,
+			model: "org/review",
+			route: "https://review.example",
+			exposure: "unknown",
+			priceKnown: false,
+		},
+	};
+	const rows = modelRows(plan, 35);
+	expect(rows.join("")).toContain("org/review:wafer");
+	expect(rows.join("")).toContain("unknown");
+	expect(rows.every((r) => visibleWidth(r) <= 35)).toBe(true);
+});
+it("uses the member window and labels unknown costs in a mixed roster", () => {
+	const snap = fixtureSnapshot("stall");
+	const worker = snap.members.find((m) => m.role === "worker")!;
+	worker.model = { ...HOSTED, model: "review-v2", priceKnown: false, exposure: "unknown", contextWindow: 16384 };
+	worker.contextTokens = 8192;
+	expect(
+		new TriageView(snap).render(plainKit, 150).find((line) => line.includes(worker.id) && line.includes("/16")),
+	).toContain("50%");
+	const tray = trayLines(plainKit, snap, policy, 120).join(" ");
+	expect(tray).toContain("mixed");
+	expect(tray).toContain("incomplete");
 });

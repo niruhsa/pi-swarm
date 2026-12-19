@@ -1,6 +1,8 @@
 // 7a: the plan card shown before anything runs.
 
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { requestReserve } from "../model-budget.ts";
+import { estimateCost } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { type AcceptanceCriterion, fullModelId, isSpawnedRole, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
@@ -122,6 +124,23 @@ export function checkLines(plan: SwarmPlan, width: number): string[] {
 	return rows.flatMap((row) => row.match(new RegExp(`.{1,${Math.max(1, width)}}`, "g")) ?? []);
 }
 
+export function modelRows(plan: SwarmPlan, width: number): string[] {
+	if (!plan.models) return [];
+	const rows = Object.entries(plan.models).flatMap(([role, r]) => {
+		const conditional = role === "workerEscalation";
+		const count = plan.members.filter((m) => m.role === role).length;
+		return [
+			`${conditional ? "worker escalation (conditional)" : `${role} × ${count}`} · ${r.provider} / ${fullModelId(r)}`,
+			`${r.route} · ${r.exposure} · ${r.contextWindow} context`,
+			`${conditional ? "per worker" : "estimate"} ${r.priceKnown ? usd(estimateCost(r, conditional ? 1 : count)) : "unknown"} · request/retry reserve ${r.priceKnown ? usd(requestReserve(r)) : "unknown"}`,
+		];
+	});
+	rows.push(
+		"monitor · 0 model calls",
+		`Roster estimate ${plan.estimatedCostUsd === undefined ? "unknown" : usd(plan.estimatedCostUsd)} · cap ${plan.budgetUsd === undefined ? "none" : usd(plan.budgetUsd)}`,
+	);
+	return rows.flatMap((row) => wrapTextWithAnsi(row, Math.max(1, width)));
+}
 export function planLines(
 	kit: RenderKit,
 	plan: SwarmPlan,
@@ -153,11 +172,13 @@ export function planLines(
 	wrapTextWithAnsi(plan.goal, Math.max(20, width - 11)).forEach((g, i) => {
 		lines.push((i === 0 ? label("goal") : " ".repeat(11)) + g);
 	});
-	lines.push(
-		label("model") +
-			fullModelId(m) +
-			t.fg("muted", ` · ${routeLabel(m)} for every member and retry · ${tokens(m.contextWindow)} context`),
-	);
+	if (plan.models) lines.push(...modelRows(plan, width));
+	else
+		lines.push(
+			label("model") +
+				fullModelId(m) +
+				t.fg("muted", ` · ${routeLabel(m)} for every member and retry · ${tokens(m.contextWindow)} context`),
+		);
 	const shared = plan.members.some((x) => x.workspace.kind === "shared");
 	lines.push(
 		plan.noGit
@@ -170,7 +191,7 @@ export function planLines(
 	if (!plan.noGit) lines.push(label("merge") + mergeLabel(policy));
 	const cap = policy.budgetUsd ? ` · stops at ${usd(policy.budgetUsd)}` : "";
 	// A local model has no per-token price, so there is no cost to estimate.
-	if (plan.estimatedCostUsd !== undefined && (m.price.input > 0 || m.price.output > 0)) {
+	if (!plan.models && plan.estimatedCostUsd !== undefined && (m.price.input > 0 || m.price.output > 0)) {
 		lines.push(
 			label("cost") +
 				`about ${usd(plan.estimatedCostUsd)}` +
@@ -218,8 +239,9 @@ export function startChoices(plan: SwarmPlan): string[] {
 	const worktrees = plan.members.filter((m) => m.workspace.kind === "worktree").length;
 	const shared = plan.members.some((m) => m.workspace.kind === "shared");
 	return [
-		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
+		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${plan.models ? "approved role models" : fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
+		...(plan.models ? ["Inspect models"] : []),
 		...(plan.criteria ? ["Edit a criterion"] : []),
 		...(plan.tasks?.length ? ["Inspect tasks"] : []),
 		...(plan.checks?.length ? ["Inspect approved commands"] : []),

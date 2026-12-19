@@ -99,10 +99,12 @@ it.skipIf(process.platform === "win32")(
 			if (rec.message?.customType === "swarm-plan") card = rec.message.content;
 			if (rec.type === "extension_ui_request") {
 				const value = rec.options?.find((s: string) => s.startsWith("Start  ·"));
-				if (value) start = { id: rec.id, value };
-				else if (rec.method === "select" || rec.method === "confirm") {
+				if (value) {
+					card = rec.title;
+					start = { id: rec.id, value };
+				} else if (rec.method === "select" || rec.method === "confirm") {
 					const prompt = JSON.stringify(rec);
-					const trusted = prompt.includes(url) || prompt.includes(cwd);
+					const trusted = prompt.includes(new URL(url).origin) || prompt.includes(cwd);
 					const choice = trusted ? rec.options?.find((s: string) => /^(allow|approve|yes|trust)/i.test(s)) : undefined;
 					send({ type: "extension_ui_response", id: rec.id, confirmed: trusted, value: choice, cancelled: !trusted });
 				}

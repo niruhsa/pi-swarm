@@ -106,12 +106,27 @@ const Operation = Type.Union([
 export type Operation = Type.Static<typeof Operation>;
 const nat = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const actor = Type.String({ minLength: 1, maxLength: 128 });
+const modelRequest = Type.Object(
+	{
+		op: Type.Literal("model_request"),
+		nonce,
+		fingerprint: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+		reason: Type.Union([
+			Type.Literal("user"),
+			Type.Literal("continuation"),
+			Type.Literal("retry"),
+			Type.Literal("direct"),
+		]),
+	},
+	strict,
+);
 const Frame = Type.Object(
 	{
 		id: nat,
 		member: actor,
 		capability: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })),
 		req: Type.Union([
+			modelRequest,
 			Operation,
 			Type.Object(
 				{
@@ -146,6 +161,7 @@ const Frame = Type.Object(
 const MAX_FRAME = 1024 * 1024;
 
 export type BoardRequest =
+	| Type.Static<typeof modelRequest>
 	| Operation
 	/**
 	 * `tested`: the commit the member's checkout was at when its last bash command ended (none: no

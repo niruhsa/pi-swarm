@@ -32,12 +32,12 @@ And ask for a team:
 /swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.
 ```
 
-The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. A hosted model works the same way: start Pi with its `--provider` and `--model`, then run `/swarm`.
+The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what success looks like. For a hosted model, start Pi with its `--provider` and `--model`. Review the destination and the session history you may share before allowing planning.
 
 ## How /swarm works
 
-- `/swarm <goal>` asks your session's model for members, briefs, checks and acceptance criteria. Review the proposed requirements and commands before Start. Nothing runs until you approve.
-- Each member is a Pi process on your session's model, and your session is the coordinator. Members post to a shared board, and an `@mention` wakes the member it names. A member waiting for a mention makes no model calls.
+- `/swarm <goal>` asks the coordinator for members, briefs, checks and acceptance criteria. Planning can cost money. Review requirements, commands, model destinations and cost estimates before Start. Hosted or uncertain routes require separate permission for the run.
+- Your session coordinates the run. Workers, the verifier and the optional reviewer have separate Pi sessions. Each role defaults to your original model. [Role settings](docs/swarm-md.md#role-models) can override it or enable a worker escalation. Members post to a shared board, and an `@mention` wakes the member it names. A member waiting for a mention makes no model calls.
 - In the default Git layout workers use separate worktrees and land commits on `swarm/<run-id>/main`, leaving your checkout alone. The verifier examines a private copy of the landed commit (a following detached checkout for legacy runs). Outside Git, worker and verifier subfolders are collected under `swarm-output/<run-id>/` at the end. Review and check scratch files are never deliverables.
 - Keeping members to their own folder is a guardrail, not a sandbox. File edits, `cd` and writes outside it, and git commands that would switch a checkout, move a teammate's branch or one outside the run, or change git's config or remotes are refused when Pi can see them in the command; a script or program run by bash is not confined. If your checkout changed during a run anyway, the board and the end-of-run message say what changed.
 - The coordinator requests `swarm_finish` after verification. A worker handoff is not a pass. With structured criteria, every mandatory behavior needs current verifier evidence or your explicit waiver.
@@ -91,7 +91,7 @@ Ask `/swarm` for independent review, or add this entry to `members` in a **copy*
 }
 ```
 
-Check the extra member, cost and gate before Start. Exactly one reviewer and one verifier, approved criteria and checks are required. This is a separate non-author session on the same model, not another test runner. An independent test author, if wanted, is an ordinary worker with a tests-only brief.
+Check the extra member, cost and gate before Start. Exactly one reviewer and one verifier, approved criteria and checks are required. The reviewer works independently on the original model by default. See the [optional reviewer comparison](docs/reviewer-comparison.md) for a way to evaluate a different family. An independent test author, if wanted, is an ordinary worker with a tests-only brief.
 
 In `/swarm board`, press **Tab** until you reach **Code review**. This read-only tab shows the reviewer before the first nomination, then follows the candidate, verdict and findings. Use **↑/↓** or **k/j** to select a finding or review history, **Enter** to expand, the same movement keys to scroll and **Esc** to collapse or leave. Open blockers carry over to new candidates. Stale and superseded approvals apply only to earlier work.
 

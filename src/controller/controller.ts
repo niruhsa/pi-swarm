@@ -10,6 +10,8 @@ import { LocalBoard } from "../board/store.ts";
 import { type CorrectionOperation, isCorrectionOperation, triage } from "../correction-tools.ts";
 import { isKnowledgeOperation, type KnowledgeOperation, knowledgeGuide } from "../knowledge-tools.ts";
 import { formatEntry } from "../member.ts";
+import type { ModelGate } from "../model-gate.ts";
+import { physicalFingerprint } from "../models.ts";
 import { hasFileAccess, preflight, taskPath } from "../plan.ts";
 import type { SwarmPolicy } from "../policy.ts";
 import { loadPrompts, memberSystemPrompt, type SwarmPrompts, section, type Vars, withoutGit } from "../prompts.ts";
@@ -19,12 +21,17 @@ import {
 	addUsage,
 	type BoardEntry,
 	type DeliveryRevision,
+	fromPiUsage,
 	fullModelId,
 	isSpawnedRole,
 	type MemberId,
 	type MemberState,
 	type MemberView,
+	type ModelGeneration,
+	type PiUsage,
 	type PlanMember,
+	type RouteKey,
+	type RouteView,
 	type StallReport,
 	type SwarmPlan,
 	type SwarmSnapshot,
@@ -101,6 +108,7 @@ import {
 import { type Binding, type Receipt, Verification } from "./verification.ts";
 
 export interface ControllerOptions {
+	gate: ModelGate;
 	cwd: string;
 	plan: SwarmPlan;
 	policy: SwarmPolicy;
@@ -154,9 +162,27 @@ export interface PiCommand {
 	args: string[];
 }
 
-type EscalationResult = "escalated" | "unavailable" | "budget" | "failed";
-type EscalationHost = { requestWorkerEscalation?(id: MemberId, issueId: string): Promise<EscalationResult> };
+interface Requests {
+	sequence: number;
+	held?: string;
+	pending?: string;
+	direct?: string;
+	sent: string[];
+	nonces: Set<string>;
+}
+function requests(): Requests {
+	return { sequence: 0, sent: [], nonces: new Set() };
+}
+
+type Escalation = "escalated" | "unavailable" | "budget" | "failed";
 interface Member {
+	history: ModelGeneration[];
+	reason: ModelGeneration["reason"];
+	escalating?: boolean;
+	route: RouteKey;
+	account: Requests;
+	compacting?: RpcChild;
+
 	plan: PlanMember;
 	child?: RpcChild;
 	state: MemberState;
@@ -221,7 +247,20 @@ export interface RunResults {
 	wallMs: number;
 	commit?: string;
 	policy: SwarmPolicy;
-	members: Record<MemberId, Usage & { wakes: number; turns: number; toolErrors: number; posts: number; reads: number }>;
+	costIncomplete: boolean;
+	outstandingUsd: number;
+	members: Record<
+		MemberId,
+		Usage & {
+			model: RouteView;
+			generations: ModelGeneration[];
+			wakes: number;
+			turns: number;
+			toolErrors: number;
+			posts: number;
+			reads: number;
+		}
+	>;
 	/** Workers and verifiers that never posted. */
 	silent: MemberId[];
 	/** The team's shared branch and its last commit. */
@@ -470,7 +509,8 @@ export class SwarmController implements SwarmSource {
 	private monitorCheckedAt: number | undefined;
 	private coordinatorBusy = false;
 	private budgetNoticed = false;
-	private maxTurnCost = 0;
+	private escalations = new Map<string, { id: string; result: Promise<Escalation> }>();
+
 	private commit: string | undefined;
 	private root = "";
 	private clock: () => number;
@@ -638,7 +678,19 @@ export class SwarmController implements SwarmSource {
 		const review = this.reviewSnapshot();
 		const views: MemberView[] = plan.members.map((pm) => {
 			const m = this.members.get(pm.id);
+			const model = pm.role === "monitor" ? undefined : this.opts.gate.binding(m?.route ?? pm.role).view;
+			const outstandingUsd = m ? this.outstanding(m) : this.opts.gate.outstanding;
 			const base = {
+				...(model
+					? {
+							model,
+							outstandingUsd,
+							costIncomplete:
+								!model.priceKnown ||
+								!!outstandingUsd ||
+								m?.history.some((h) => !h.model.priceKnown || h.outstandingUsd > 0),
+						}
+					: {}),
 				id: pm.id,
 				role: pm.role,
 				workspace: pm.workspace,
@@ -691,7 +743,7 @@ export class SwarmController implements SwarmSource {
 			...(acceptance ? { acceptance } : {}),
 			...(review ? { review } : {}),
 			posts: [...this.board.entries],
-			...(this.stall ? { stall: this.stall } : {}),
+			...(this.stall ? { stall: this.triage(this.stall) } : {}),
 			...(this.monitorCheckedAt ? { monitorCheckedAt: this.monitorCheckedAt } : {}),
 		};
 	}
@@ -870,6 +922,9 @@ export class SwarmController implements SwarmSource {
 		if (this.startup || this.closing) throw new Error("Swarm already started or stopped");
 		const plan = this.plan;
 		const approved = preflight(plan);
+		if (!this.opts.gate || this.opts.policy.budgetUsd !== this.opts.gate.budget.capUsd)
+			throw new Error("Missing or stale swarm model approval");
+		this.opts.gate.claim(plan);
 		Object.defineProperty(plan, "scheduling", { value: approved.scheduling, writable: false, configurable: false });
 		if (approved.scheduling) this.dependencies = new DependencyChecks(approved.tasks!);
 		if (approved.checks?.length)
@@ -1018,6 +1073,10 @@ export class SwarmController implements SwarmSource {
 				}
 			}
 			const m: Member = {
+				route: pm.role as RouteKey,
+				history: [],
+				reason: "initial",
+				account: requests(),
 				plan: pm,
 				state: "starting",
 				activity: "starting",
@@ -1051,19 +1110,21 @@ export class SwarmController implements SwarmSource {
 			.map((x) => `@${x.m.plan.id}: ${(x.r as PromiseRejectedResult).reason?.message ?? x.r}`);
 		if (failed.length) throw new Error(`Could not start ${failed.join("; ")}`);
 		if (this.closing) throw new Error("Swarm stopped during startup");
-		this.phase = "running";
+		// Queue the full roster before testing whether any initial wake is affordable.
 		this.writeMembers();
 		for (const pm of plan.members.filter(isSpawnedRole)) {
 			if (plan.scheduling)
 				this.board.postSync("system", { kind: "brief", to: [], text: `@${pm.id} · ${pm.brief}` }, { explicit: true });
 			else this.board.postSync("coordinator", { to: [pm.id], kind: "brief", text: pm.brief });
 		}
+		this.phase = "running";
+		this.pump();
 		const trees = spawned.filter((m) => m.worktree).map((m) => m.worktree!.branch);
 		this.board.postSync(
 			"system",
 			{
 				kind: "system",
-				text: `started ${spawned.length} members on ${fullModelId(plan.model)} · ${trees.length ? `worktrees ${trees.join(", ")}` : this.noGit ? `no git repo: members work in their own subfolders of ${join(this.runDir, "folders")}` : "shared checkout"}`,
+				text: `started ${spawned.length} members on ${this.rosterModels()} · ${trees.length ? `worktrees ${trees.join(", ")}` : this.noGit ? `no git repo: members work in their own subfolders of ${join(this.runDir, "folders")}` : "shared checkout"}`,
 			},
 			plan.scheduling ? { explicit: true } : undefined,
 		);
@@ -1122,6 +1183,8 @@ export class SwarmController implements SwarmSource {
 	private async spawnChild(m: Member, socket: string): Promise<void> {
 		if (this.closing || m.stopping) throw new Error("Member start superseded");
 		const plan = this.plan;
+		const binding = this.opts.gate.binding(m.route);
+		const guard = `swarm-${randomBytes(16).toString("hex")}`;
 		const pi = typeof this.opts.pi === "function" ? this.opts.pi(m.plan) : this.opts.pi;
 		const args = [
 			...pi.args,
@@ -1134,9 +1197,9 @@ export class SwarmController implements SwarmSource {
 			"-e",
 			this.opts.memberExtension,
 			"--provider",
-			plan.model.provider,
+			binding.view.provider,
 			"--model",
-			fullModelId(plan.model),
+			fullModelId(binding.view),
 			"--session-dir",
 			m.sessionDir,
 			"--append-system-prompt",
@@ -1157,7 +1220,7 @@ export class SwarmController implements SwarmSource {
 					: []),
 		];
 		const gen = m.generation;
-		m.capability = plan.checks?.length || this.tasks ? randomBytes(32).toString("hex") : undefined;
+		m.capability = randomBytes(32).toString("hex");
 		const scratch = join(this.runDir, "scratch", m.plan.id);
 		mkdirSync(scratch, { recursive: true });
 		const child = new RpcChild({
@@ -1175,6 +1238,8 @@ export class SwarmController implements SwarmSource {
 				PI_SWARM_PREVIEW_CLIENT: undefined,
 				PI_SWARM_KNOWLEDGE_ROLE: this.tasks ? m.plan.role : undefined,
 				PI_SWARM_CORRECTIONS: this.corrections ? "1" : undefined,
+				PI_SWARM_MODEL_GUARD: guard,
+				PI_SWARM_MODEL_FINGERPRINT: binding.fingerprint,
 				PI_SWARM_TASKS: this.tasks ? "1" : undefined,
 				PI_SWARM_FILE_ACCESS: hasFileAccess(plan) && m.plan.role === "worker" ? "1" : undefined,
 				PI_SWARM_VERIFICATION:
@@ -1232,7 +1297,13 @@ export class SwarmController implements SwarmSource {
 		child.start();
 		// A cheap command proves the child is up and its extension loaded.
 		try {
-			await child.send({ type: "get_state" });
+			const initial = (await child.state()).model;
+			if (!initial || physicalFingerprint(initial) !== physicalFingerprint(binding.physical))
+				throw new Error("Child physical model differs from approval");
+			await child.select({ provider: initial.provider, id: guard });
+			const selected = (await child.state()).model;
+			if (selected?.api !== "pi-virtual" || selected.id !== guard || selected.provider !== initial.provider)
+				throw new Error("Missing child model guard");
 			if (this.ended || m.stopping || child.exited || gen !== m.generation) throw new Error("Member start superseded");
 		} catch (err) {
 			this.revoke(m);
@@ -2056,7 +2127,8 @@ export class SwarmController implements SwarmSource {
 	}
 	private correctionLimit(issue: Issue) {
 		if (this.ending || this.timeLeftMs() === 0) return "Deadline reached";
-		if (!this.budgetAllows(1)) return "No budget for another turn";
+		const cap = this.opts.gate.budget.capUsd;
+		if (cap !== undefined && this.spent() >= cap) return "No budget for another turn";
 		const related = this.acceptance?.snapshot().rows.find((r) => r.criterion.id === issue.binding?.criterionId)
 			?.criterion.verification.checkIds;
 		const spent = this.verification!.checks.find(
@@ -2218,11 +2290,9 @@ export class SwarmController implements SwarmSource {
 		this.escalating.add(owner);
 		let confirmed = false;
 		try {
-			let outcome: EscalationResult;
+			let outcome: Escalation;
 			try {
-				outcome =
-					(await (this as SwarmController & EscalationHost).requestWorkerEscalation?.(owner, issue.id)) ??
-					"unavailable";
+				outcome = (await this.requestWorkerEscalation?.(owner, issue.id)) ?? "unavailable";
 			} catch {
 				outcome = "failed";
 			}
@@ -2691,6 +2761,35 @@ export class SwarmController implements SwarmSource {
 	private handle: BoardHandler = async (member, req, capability) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
+		if (req.op === "model_request") {
+			const a = m.account;
+			const direct = req.reason === "direct";
+			if (
+				!capability ||
+				m.capability !== capability ||
+				!m.child ||
+				m.child.exited ||
+				m.stopping ||
+				!this.live() ||
+				a.nonces.has(req.nonce) ||
+				req.fingerprint !== this.opts.gate.binding(m.route).fingerprint ||
+				!this.opts.gate.current()
+			)
+				throw new Error("Invalid swarm model request");
+			a.nonces.add(req.nonce);
+			if (!direct || m.compacting !== m.child) this.fence(m, capability)();
+			if (this.isLane(m)) this.assertBound(m);
+			this.opts.gate.reconcile(this.coordinator());
+			const key = (!direct && a.held) || this.reserve(m);
+			if (!key) return { data: { allowed: false } };
+			if (direct) a.direct = key;
+			else {
+				a.pending = key;
+				a.held = undefined;
+			}
+			a.sent.push(key);
+			return { data: { allowed: true } };
+		}
 		const preview = req.op === "check_files" && capability && capability === m.previewCapability;
 		const turn =
 			this.plan.checks?.length || this.tasks
@@ -2840,6 +2939,7 @@ export class SwarmController implements SwarmSource {
 	 * before start() if the session is already mid-turn (it is, when swarm_plan starts the swarm).
 	 */
 	setCoordinatorBusy(busy: boolean): void {
+		if (!busy) this.opts.gate.release();
 		if (this.results) {
 			// The run is over: the turn that was in flight at the end has settled (or a new one began).
 			this.coordinatorFinal ??= this.coordinator();
@@ -2870,12 +2970,18 @@ export class SwarmController implements SwarmSource {
 		if (this.coordinatorFinal) return;
 		this.coordinatorUsage = addUsage(this.coordinatorUsage, delta);
 		if (this.results) {
-			this.results.members.coordinator = { ...this.results.members.coordinator!, ...this.coordinator() };
+			this.results.members.coordinator = {
+				...this.results.members.coordinator!,
+				...this.coordinator(),
+				...this.coordinatorModels(),
+			};
+			Object.assign(this.results, this.costStatus());
 			this.results.totals = totals(
 				Object.values(this.results.members).map((u) => ({ usage: u }) as unknown as MemberView),
 			);
 			try {
 				this.board.writeJson("results.json", this.results);
+				this.writeMembers();
 			} catch (err) {
 				this.opts.onNotice?.(`Could not save swarm results: ${(err as Error).message}`);
 			}
@@ -3210,15 +3316,26 @@ export class SwarmController implements SwarmSource {
 		);
 	}
 
-	/** Stop dispatching before the cap: keep room for every turn in flight plus the next one. */
-	private budgetAllows(turns = this.activeTurns() + 1): boolean {
-		const cap = this.opts.policy.budgetUsd;
-		if (!cap) return true;
-		const p = this.plan.model.price;
-		const reserve = Math.max(this.maxTurnCost, (20_000 * p.input + 2_000 * p.output) / 1e6);
-		return this.spent() + reserve * turns < cap;
+	private reserve(m: Member) {
+		const key = `${this.runId}:${m.plan.id}:${m.generation}:${++m.account.sequence}`;
+		return this.opts.gate.budget.reserve(key, this.opts.gate.binding(m.route).view) ? key : undefined;
 	}
-
+	private release(m: Member) {
+		if (m.account.held) this.opts.gate.budget.cancelUnsent(m.account.held);
+		m.account.held = undefined;
+	}
+	private affordable(id: MemberId) {
+		const m = this.members.get(id);
+		if (m?.compacting) return false;
+		if (m?.account.held) return true;
+		const route = id === "coordinator" ? "coordinator" : m?.route;
+		return !!route && this.opts.gate.budget.canReserve(this.opts.gate.binding(route).view);
+	}
+	private canContinue() {
+		this.opts.gate.reconcile(this.coordinator());
+		const pending = this.queue.length ? this.queue : ["coordinator", ...this.members.keys()];
+		return pending.some((id) => this.affordable(id));
+	}
 	/**
 	 * Why no member can take another turn, or undefined while one can: none is mid-turn, and the
 	 * budget has no room for even one more turn, or (with `gone`) no worker or verifier is running.
@@ -3226,8 +3343,8 @@ export class SwarmController implements SwarmSource {
 	private cannotGoOn(gone = true): string | undefined {
 		if (this.ended || this.phase === "planned") return undefined;
 		const ms = [...this.members.values()];
-		if (ms.some((m) => m.turnActive)) return undefined;
-		if (!this.budgetAllows(1)) {
+		if (ms.some((m) => m.turnActive || m.compacting || m.changing)) return undefined;
+		if (!this.canContinue()) {
 			const cap = this.opts.policy.budgetUsd ?? 0;
 			return `the budget is spent ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}), so no member can be woken`;
 		}
@@ -3330,7 +3447,7 @@ export class SwarmController implements SwarmSource {
 				? `the members' folders are copied into swarm-output/${this.runId}/`
 				: `the team branch \`${this.branch}\`${head ? ` (at ${head.slice(0, 7)})` : ""} and the members' branches are kept`;
 			const next = [
-				...(cap && !this.budgetAllows(1) ? ["raise budgetUsd in .pi/swarm.json and start a new run"] : []),
+				...(cap && !this.canContinue() ? ["raise budgetUsd in .pi/swarm.json and start a new run"] : []),
 				missing.length || this.verification
 					? "check the work yourself (run its tests and the program) before you merge it"
 					: "merge it: nothing was missing for a finish",
@@ -3412,10 +3529,15 @@ export class SwarmController implements SwarmSource {
 
 	private admit(): void {
 		while (this.queue.length && this.activeTurns() < this.opts.policy.maxActiveTurns) {
-			if (!this.budgetAllows()) {
-				if (!this.budgetAllows(1) && this.corrections)
+			this.pruneScheduled();
+			if (!this.queue.length) return;
+			this.opts.gate.reconcile(this.coordinator());
+			const affordable = this.queue.filter((id) => this.affordable(id));
+			if (!affordable.length) {
+				if (this.queue.some((id) => this.members.get(id)?.compacting)) return;
+				if (this.corrections && !this.opts.gate.budget.outstanding)
 					for (const i of this.corrections.issues) {
-						if (this.pendingRepairs.has(i.id))
+						if (i.owner && this.queue.includes(i.owner) && this.pendingRepairs.has(i.id))
 							try {
 								this.guidance(i, "Budget spent");
 							} catch (err) {
@@ -3436,21 +3558,19 @@ export class SwarmController implements SwarmSource {
 				this.endIfBudgetHeld();
 				return;
 			}
-			this.pruneScheduled();
-			if (!this.queue.length) return;
-			const id = this.chooseScheduledWake(this.queue);
-			const index = this.queue.indexOf(id);
-			this.queue.splice(index, 1);
+			const id = this.chooseScheduledWake(affordable);
+			const index = affordable.indexOf(id);
+			this.queue.splice(this.queue.indexOf(id), 1);
 			this.bypasses.delete(id);
 			this.scheduleOnly.delete(id);
 			const admitted = () => {
 				if (!this.dependencies) return;
-				for (const skipped of this.queue.slice(0, index))
+				for (const skipped of affordable.slice(0, index))
 					this.bypasses.set(skipped, (this.bypasses.get(skipped) ?? 0) + 1);
 			};
 			if (id === "coordinator") {
 				this.coordinatorQueued = false;
-				if (!this.board.unreadFor("coordinator").length) continue;
+				if (!this.board.unreadFor("coordinator").length || !this.opts.gate.hold()) continue;
 				// Reserve the slot now; the session reports the turn's end with setCoordinatorBusy(false).
 				admitted();
 				this.coordinatorBusy = true;
@@ -3462,6 +3582,8 @@ export class SwarmController implements SwarmSource {
 			m.queued = false;
 			if (!m.child || m.child.exited || m.stopping) continue;
 			if (this.isLane(m) && !this.review?.assigned(id)) continue;
+			m.account.held ??= this.reserve(m);
+			if (!m.account.held) continue;
 			admitted();
 			void this.startTurn(m);
 		}
@@ -3728,6 +3850,7 @@ export class SwarmController implements SwarmSource {
 					const unread = this.board.unreadFor(m.plan.id);
 					if (unread.length) this.board.markRead(m.plan.id, unread.at(-1)!);
 					m.wakes--;
+					this.release(m);
 					m.turnActive = false;
 					m.state = "waiting";
 					m.activity = "parked · obsolete correction";
@@ -3741,9 +3864,13 @@ export class SwarmController implements SwarmSource {
 				.filter(Boolean)
 				.join("\n\n");
 			const r = await m.child!.prompt(prompt, false);
-			if (current() && r.disposition === "handled") m.turnActive = false;
+			if (current() && r.disposition === "handled") {
+				this.release(m);
+				m.turnActive = false;
+			}
 		} catch (err) {
 			if (!current()) return;
+			this.release(m);
 			m.turnActive = false;
 			m.state = "waiting";
 			m.activity = `wake failed: ${(err as Error).message}`;
@@ -3759,6 +3886,45 @@ export class SwarmController implements SwarmSource {
 		this.emit();
 	}
 
+	/** A final RPC can recover a missed reply. Never drop its reserve if the process is gone. */
+	private async stopSession(m: Member) {
+		const child = m.child;
+		if (!child || child.exited) return;
+		if (m.account.pending || m.account.direct) await this.sessionStats(m, true).catch(() => {});
+		await child.stop(3000);
+	}
+
+	private async sessionStats(m: Member, final = false) {
+		const child = m.child!;
+		const a = m.account;
+		const seq = a.sequence;
+		const stats = await (final ? bounded(child.stats(), 1000) : child.stats());
+		if (m.account !== a || m.child !== child || seq !== a.sequence) return;
+		const cumulative = addUsage(m.baseUsage, { ...stats.tokens, costUsd: stats.cost });
+		const delta = addUsage(cumulative, m.usage, -1);
+		if (delta.costUsd < -1e-10) return;
+		if (delta.input > 0 || delta.output > 0 || delta.costUsd > 1e-10 || delta.cacheWrite > 0 || delta.cacheRead > 0) {
+			const key = a.direct ?? a.pending;
+			const budget = this.opts.gate.budget;
+			if (key) {
+				budget.settle(key, delta);
+				if (a.direct) a.direct = undefined;
+				else a.pending = undefined;
+			} else budget.charge(this.opts.gate.binding(m.route).view, delta);
+			m.usage = cumulative;
+		}
+		m.contextTokens = stats.contextUsage?.tokens ?? m.contextTokens;
+	}
+	private reply(m: Member, kind: "direct" | "pending", usage?: PiUsage) {
+		const a = m.account;
+		const key = a[kind];
+		if (!key || !usage) return;
+		const delta = fromPiUsage(usage);
+		if (!(delta.costUsd || delta.input || delta.output || delta.cacheRead || delta.cacheWrite)) return;
+		this.opts.gate.budget.settle(key, delta);
+		m.usage = addUsage(m.usage, delta);
+		a[kind] = undefined;
+	}
 	private onEvent(m: Member, e: RpcEvent): void {
 		this.opts.onMemberEvent?.(m.plan.id, e);
 		switch (e.type) {
@@ -3784,8 +3950,9 @@ export class SwarmController implements SwarmSource {
 				break;
 			case "message_end": {
 				const msg = e.message as
-					| { role?: string; content?: unknown; stopReason?: string; errorMessage?: string }
+					| { role?: string; usage?: PiUsage; content?: unknown; stopReason?: string; errorMessage?: string }
 					| undefined;
+				if (msg?.role === "assistant") this.reply(m, "pending", msg.usage);
 				if (msg?.role === "assistant" && msg.stopReason === "error") {
 					m.lastError = msg.errorMessage ?? "model error";
 				}
@@ -3799,6 +3966,9 @@ export class SwarmController implements SwarmSource {
 				}
 				break;
 			}
+			case "compaction_end":
+				this.reply(m, "direct", (e.result as { usage?: PiUsage } | undefined)?.usage);
+				break;
 			case "agent_settled":
 				void this.onSettled(m, Boolean(e.aborted));
 				break;
@@ -3810,6 +3980,7 @@ export class SwarmController implements SwarmSource {
 		const generation = m.generation;
 		const turn = m.turns;
 		const stale = () => m.generation !== generation || m.turns !== turn || m.child?.exited || m.stopping;
+		this.release(m);
 		m.admitted = undefined;
 		if (m.plan.role === "verifier" && this.verification?.busy) {
 			this.verification.cancel("verifier settled");
@@ -3823,12 +3994,7 @@ export class SwarmController implements SwarmSource {
 		if (aborted && !m.stopping) m.activity = "aborted";
 		else if (!m.activity.startsWith("parked")) m.activity = "parked";
 		try {
-			const s = await m.child!.stats();
-			if (stale()) return;
-			const before = m.usage.costUsd;
-			m.usage = addUsage(m.baseUsage, { ...s.tokens, costUsd: s.cost });
-			this.maxTurnCost = Math.max(this.maxTurnCost, m.usage.costUsd - before);
-			m.contextTokens = s.contextUsage?.tokens ?? m.contextTokens;
+			await this.sessionStats(m);
 		} catch {
 			// The child may be exiting; keep the last numbers.
 		}
@@ -3996,17 +4162,30 @@ export class SwarmController implements SwarmSource {
 	async compact(id: MemberId): Promise<string> {
 		const m = this.members.get(id);
 		if (!m?.child) return `@${id} has no session`;
+		if (m.compacting || m.changing || m.stopping || !this.live()) return "Session unavailable";
 		this.cancelMember(m, "compaction");
 		const child = m.child;
 		if (m.turnActive) await bounded(child.abort(), 1000).catch(() => {});
-		if (child !== m.child || !this.live()) return "Member replaced or swarm stopped";
-		await child.compact();
+		if (child !== m.child || m.stopping || !this.live()) return "Member replaced or swarm stopped";
+		m.compacting = child;
+		try {
+			await child.compact();
+			if (child !== m.child || m.stopping || !this.live()) return "Member replaced or swarm stopped";
+			await this.sessionStats(m).catch(() => {});
+		} finally {
+			if (m.compacting === child) {
+				m.compacting = undefined;
+				this.pump();
+				this.endIfBudgetHeld();
+			}
+		}
 		this.clearStall();
 		this.emit();
 		return `Compacted @${id}'s context`;
 	}
 
 	private cancelMember(m: Member, reason: string) {
+		this.release(m);
 		m.admitted = undefined;
 		m.preparing?.cancel(reason);
 		m.reading?.scope.cancel(reason);
@@ -4021,6 +4200,7 @@ export class SwarmController implements SwarmSource {
 		m.stopping = true;
 		m.capability = undefined;
 		m.previewCapability = undefined;
+		m.compacting = undefined;
 		m.queued = false;
 		this.queue = this.queue.filter((q) => q !== m.plan.id);
 		this.scheduleOnly.delete(m.plan.id);
@@ -4028,6 +4208,73 @@ export class SwarmController implements SwarmSource {
 		this.briefed.delete(m.plan.id);
 	}
 
+	private eligible(m: Member | undefined): m is Member {
+		if (
+			m?.plan.role !== "worker" ||
+			!this.live() ||
+			!this.opts.gate.current() ||
+			!this.plan.models?.workerEscalation ||
+			m.route === "workerEscalation" ||
+			m.changing ||
+			m.compacting ||
+			m.queued ||
+			m.turnActive ||
+			m.stopping ||
+			m.state !== "waiting" ||
+			!m.child ||
+			m.child.exited
+		)
+			return false;
+		return this.opts.gate.binding(m.route).fingerprint !== this.opts.gate.binding("workerEscalation").fingerprint;
+	}
+	private triage(stall: StallReport): StallReport {
+		if (!this.eligible(this.members.get(stall.member))) return stall;
+		const target = this.opts.gate.binding("workerEscalation").view;
+		return {
+			...stall,
+			actions: [
+				...stall.actions,
+				{
+					key: "e",
+					label: "Escalate worker",
+					description: `Fresh session on ${target.provider}/${fullModelId(target)} for this run`,
+				},
+			],
+		};
+	}
+	requestWorkerEscalation(id: MemberId, issueId: string): Promise<Escalation> {
+		if (!this.live()) return Promise.resolve("unavailable");
+		const prior = this.escalations.get(issueId);
+		if (prior) return prior.id === id ? prior.result : Promise.resolve("unavailable");
+		const result = this.escalate(id);
+		this.escalations.set(issueId, { id, result });
+		return result;
+	}
+	private async escalate(id: string): Promise<Escalation> {
+		const m = this.members.get(id);
+		if (!this.eligible(m)) return "unavailable";
+		const gate = this.opts.gate;
+		gate.reconcile(this.coordinator());
+		const key = `${this.runId}:${id}:${m.generation + 1}:1`;
+		if (!gate.budget.reserve(key, gate.binding("workerEscalation").view)) return "budget";
+		m.escalating = true;
+		try {
+			await this.changeMember(id, (member) => this.freshSession(member, key));
+			if (m.account.sent.includes(key) || m.account.held === key) return "escalated";
+			return "failed";
+		} catch {
+			this.revoke(m);
+			m.state = "stopped";
+			m.activity = "escalation failed";
+			this.notice(`Could not start the approved escalation for @${id}. Worker stopped.`);
+			this.opts.onNotice?.(m.activity);
+			return "failed";
+		} finally {
+			if (m.account.held !== key && !m.account.sent.includes(key)) gate.budget.cancelUnsent(key);
+			m.escalating = false;
+			this.emit();
+		}
+	}
 	private async changeMember(id: string, action: (m: Member) => Promise<string>): Promise<string> {
 		const m = this.members.get(id);
 		if (!m) return `@${id} is not a member`;
@@ -4050,33 +4297,48 @@ export class SwarmController implements SwarmSource {
 
 	/** Abort and replace a member with a fresh session from its brief and the board. Worktree kept. */
 	async replace(id: MemberId): Promise<string> {
-		return this.changeMember(id, async (m) => {
-			await m.child?.stop(3000);
-			await Promise.all([m.reading?.scope.finished, m.preparing?.finished]);
-			if (m.plan.role === "verifier") await Promise.all([this.verification?.pending, this.lane?.pending]);
-			if (!this.live()) return "Swarm is ending";
-			m.baseUsage = m.usage;
-			m.generation++;
-			m.stopping = false;
-			m.queued = false;
-			m.turnActive = false;
-			m.failedCalls = [];
-			m.sessionDir = join(this.runDir, "sessions", `${id}-${m.generation}`);
-			m.state = "starting";
-			await this.spawnChild(m, this.server.path);
-			if (!this.live()) {
-				await m.child?.stop(2000);
-				return "Swarm is ending";
-			}
-			if (this.review && m.plan.role === "reviewer") this.review.unavailable = undefined;
-			this.review?.replace(id, m.generation);
-			this.board.cursors.set(id, 0);
-			this.clearStall();
-			this.notice(`replaced @${id} with a fresh session`);
-			this.reconcileSchedule();
-			this.wake(id);
-			return `Replaced @${id}; it will re-read its brief and the board`;
-		});
+		if (this.members.get(id)?.escalating) return "Worker escalation already in progress";
+		return this.changeMember(id, (m) => this.freshSession(m));
+	}
+	private async freshSession(m: Member, escalation?: string) {
+		const id = m.plan.id;
+		await this.stopSession(m);
+		await Promise.all([m.reading?.scope.finished, m.preparing?.finished]);
+		if (m.plan.role === "verifier") await Promise.all([this.verification?.pending, this.lane?.pending]);
+		if (!this.live()) return "Swarm is ending";
+		m.history.push(this.generation(m));
+		m.baseUsage = m.usage;
+		m.generation++;
+		m.account = requests();
+		m.reason = escalation ? "escalation" : "replacement";
+		if (escalation) {
+			m.route = "workerEscalation";
+			m.account.held = escalation;
+			m.account.sequence = 1;
+		}
+		m.contextTokens = 0;
+		m.recent = [];
+
+		m.stopping = false;
+		m.queued = false;
+		m.turnActive = false;
+		m.failedCalls = [];
+		m.sessionDir = join(this.runDir, "sessions", `${id}-${m.generation}`);
+		m.state = "starting";
+		await this.spawnChild(m, this.server.path);
+		if (!this.live() || !this.opts.gate.current() || m.child?.exited) {
+			this.revoke(m);
+			await m.child?.stop(2000);
+			return "Swarm is ending";
+		}
+		if (this.review && m.plan.role === "reviewer") this.review.unavailable = undefined;
+		this.review?.replace(id, m.generation);
+		this.board.cursors.set(id, 0);
+		this.clearStall();
+		this.notice(`replaced @${id} with a fresh session on ${fullModelId(this.opts.gate.binding(m.route).view)}`);
+		this.reconcileSchedule();
+		this.wake(id);
+		return `Replaced @${id}; it will re-read its brief and the board`;
 	}
 
 	recent(id: MemberId): string[] {
@@ -4088,7 +4350,7 @@ export class SwarmController implements SwarmSource {
 		return this.changeMember(id, async (m) => {
 			if (!m.child) return `@${id} is not running`;
 			if (m.turnActive) await bounded(m.child.abort(), 1000).catch(() => {});
-			await m.child.stop(3000);
+			await this.stopSession(m);
 			m.state = "stopped";
 			m.activity = "stopped by you";
 			if (!this.live()) return "Swarm is ending";
@@ -4382,7 +4644,7 @@ export class SwarmController implements SwarmSource {
 		await Promise.allSettled(
 			ms.map(async (m) => (m.turnActive && m.child ? bounded(m.child.abort(), 1000) : undefined)),
 		);
-		await Promise.allSettled(ms.map((m) => m.child?.stop(3000)));
+		await Promise.allSettled(ms.map((m) => this.stopSession(m)));
 		await this.verification?.pending;
 		await this.nominating?.scope.finished;
 		await Promise.all(ms.flatMap((m) => [m.preparing?.finished, m.reading?.scope.finished]));
@@ -4481,7 +4743,7 @@ export class SwarmController implements SwarmSource {
 		const trail = out
 			? `${out.copied.length} files collected in ${out.dir}${out.skipped.length ? `; kept the existing ${out.skipped.join(", ")} (not overwritten)` : ""}${out.error ? `; collecting failed: ${out.error}` : ""}`
 			: `worktrees removed ${cleaned.removed.length}${cleaned.kept.length ? `, kept ${cleaned.kept.map((k) => `${k.worktree.member} (${k.reason})`).join(", ")}` : ""}`;
-		const line = `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · ${trail}`;
+		const line = `${outcome === "done" ? "done" : "stopped"} · ${this.costStatus().costIncomplete ? "cost incomplete" : `$${this.spent().toFixed(3)}`} · ${trail}`;
 		if (this.finalFacts) {
 			if (moved) this.notice(moved);
 			const review = this.finalFacts.review;
@@ -4522,10 +4784,63 @@ export class SwarmController implements SwarmSource {
 		return `⚠ Your checkout at ${c.root} changed during the run: ${c.changes.join("; ")}. Check it with git status before you merge (${back} returns HEAD to where it was).`;
 	}
 
+	private rosterModels() {
+		const models = Object.entries(this.plan.models ?? {}).filter(([role]) => role !== "workerEscalation");
+		return new Set(models.map(([, r]) => JSON.stringify([r.provider, fullModelId(r)]))).size <= 1
+			? fullModelId(this.plan.model)
+			: models.map(([role, r]) => `${role} ${r.provider}/${fullModelId(r)}`).join(", ");
+	}
+	private outstanding(m: Member) {
+		return m.account.sent.reduce((total, key) => total + this.opts.gate.budget.estimate(key), 0);
+	}
+	private generation(m: Member): ModelGeneration {
+		return {
+			generation: m.generation,
+			reason: m.reason,
+			model: this.opts.gate.binding(m.route).view,
+			attempts: m.account.sent.length,
+			usage: addUsage(m.usage, m.baseUsage, -1),
+			outstandingUsd: this.outstanding(m),
+		};
+	}
+	private memberModels(m: Member) {
+		const current = this.generation(m);
+		return { model: current.model, generations: [...m.history, current] };
+	}
+	private coordinatorModels() {
+		const gate = this.opts.gate;
+		const model = gate.binding("coordinator").view;
+		const initial: ModelGeneration = {
+			generation: 1,
+			reason: "initial",
+			model,
+			attempts: gate.attempts,
+			usage: this.coordinator(),
+			outstandingUsd: gate.outstanding,
+		};
+		return { model, generations: [initial] };
+	}
+	private costStatus() {
+		const gate = this.opts.gate;
+		const outstandingUsd =
+			gate.outstanding +
+			[...this.members.values()].reduce(
+				(sum, m) => sum + this.outstanding(m) + m.history.reduce((n, h) => n + h.outstandingUsd, 0),
+				0,
+			);
+		return {
+			outstandingUsd,
+			costIncomplete:
+				gate.budget.incomplete ||
+				outstandingUsd > 0 ||
+				Object.entries(this.plan.models ?? {}).some(([role, r]) => role !== "workerEscalation" && !r.priceKnown),
+		};
+	}
 	private writeMembers(): void {
-		this.board.writeJson(
-			"members.json",
-			[...this.members.values()].map((m) => ({
+		this.board.writeJson("members.json", [
+			{ id: "coordinator", role: "coordinator", usage: this.coordinator(), ...this.coordinatorModels() },
+			...[...this.members.values()].map((m) => ({
+				...this.memberModels(m),
 				id: m.plan.id,
 				role: m.plan.role,
 				state: m.state,
@@ -4537,7 +4852,7 @@ export class SwarmController implements SwarmSource {
 				turns: m.turns,
 				toolErrors: m.toolErrors,
 			})),
-		);
+		]);
 	}
 
 	private writeResults(
@@ -4550,6 +4865,7 @@ export class SwarmController implements SwarmSource {
 		const members: RunResults["members"] = {};
 		for (const m of this.members.values()) {
 			members[m.plan.id] = {
+				...this.memberModels(m),
 				...m.usage,
 				wakes: m.wakes,
 				turns: m.turns,
@@ -4560,6 +4876,7 @@ export class SwarmController implements SwarmSource {
 		}
 		const silent = [...this.members.values()].filter((m) => m.posts === 0).map((m) => m.plan.id);
 		members.coordinator = {
+			...this.coordinatorModels(),
 			...this.coordinator(),
 			wakes: 0,
 			turns: 0,
@@ -4568,6 +4885,7 @@ export class SwarmController implements SwarmSource {
 			reads: 0,
 		};
 		const results: RunResults = {
+			...this.costStatus(),
 			...this.finalFacts,
 			...(this.knowledge?.sequence
 				? {

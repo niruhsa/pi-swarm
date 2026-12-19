@@ -295,7 +295,10 @@ export class BoardView {
 			const post = m.lastPost !== undefined ? `#${m.lastPost}` : "–";
 			const activity =
 				m.role === "coordinator" ? `this session · ${m.activity.replace(/^this session · /, "")}` : m.activity;
-			const now = m.flagged ? t.fg("error", activity) : t.fg("muted", activity);
+			const now = t.fg(
+				m.flagged ? "error" : "muted",
+				m.model ? `${m.model.provider}/${fullModelId(m.model)} · ${activity}` : activity,
+			);
 			let line: string;
 			if (narrow) {
 				line = ` ${cursor} ${dot(t, m.state, m.flagged)} ${name}${stateText(t, m.state, 9, m.flagged)}${ctx}  ${cell(read, 5)}${now}`;
@@ -304,7 +307,10 @@ export class BoardView {
 					m.role === "monitor"
 						? t.fg("dim", cell("0 model calls", 14))
 						: cell(`↑${tokens(promptTokens(m.usage))} ↓${tokens(m.usage.output)}`, 14);
-				const cost = m.role === "monitor" ? t.fg("dim", lpad("–", 8)) : lpad(usd(m.usage.costUsd), 8);
+				const cost =
+					m.role === "monitor"
+						? t.fg("dim", lpad("–", 8))
+						: lpad(m.costIncomplete ? "unknown" : usd(m.usage.costUsd), 8);
 				line = ` ${cursor} ${dot(t, m.state, m.flagged)} ${name}${stateText(t, m.state, 10, m.flagged)}${tok}${cost}  ${ctx}  ${cell(read, 6)}${cell(post, 6)}${now}`;
 			}
 			out.push(clip(line, W));
