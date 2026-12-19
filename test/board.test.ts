@@ -131,6 +131,30 @@ describe("board socket", () => {
 		try {
 			for (const req of [
 				{ op: "oops" },
+				{ op: "read_review_candidate", candidateId: "C-1", assignmentId: "L-1", nonce: "a".repeat(32), page: -1 },
+				...[
+					{ actor: "inspect" },
+					{ generation: 2 },
+					{ candidateId: "C-0" },
+					{ assignmentId: "L-0" },
+					{ verdict: "pass" },
+					{ findings: Array(33).fill({}) },
+					{ rechecks: [{ findingId: "F-1", disposition: "closed" }] },
+					{ note: "x".repeat(1001) },
+					...[{ line: 0 }, { severity: "fatal" }, { findingId: "F-1" }, { taskId: "T-01" }, { scenario: " " }].map(
+						(f) => ({
+							findings: [{ severity: "blocking", reasoning: "logic", scenario: "empty input", path: "app", ...f }],
+						}),
+					),
+				].map((extra) => ({
+					op: "submit_review",
+					candidateId: "C-1",
+					assignmentId: "L-1",
+					verdict: "approved",
+					findings: [],
+					rechecks: [],
+					...extra,
+				})),
 				{ op: "list_acceptance", member: "v" },
 				...[
 					{ kind: "waive" },

@@ -1610,6 +1610,112 @@ describe("SwarmController with real Pi children", () => {
 			expect(readFileSync(join(cwd, "seed"), "utf8")).toBe("base");
 		}, 60000);
 
+		const issue = {
+			severity: "blocking",
+			path: "probe.cjs",
+			line: 1,
+			reasoning: "drops empty input @verifier",
+			scenario: "empty input returns no row",
+			criterionId: "AC-1",
+		};
+		const reviewIds = (wake: string) => ({
+			candidateId: /candidateId=(C-\d+)/.exec(wake)?.[1],
+			assignmentId: /assignmentId=(L-\d+)/.exec(wake)?.[1],
+		});
+		const verifyCandidate: Script = (r) => {
+			if (!r.step) return { tool: "read_board" };
+			if (r.member === "verifier") {
+				if (r.step === 1) return runCheck;
+				if (r.step === 2)
+					return {
+						tool: "report_acceptance",
+						args: {
+							...verified(r.lastUser.includes("C-2") ? "E-2" : "E-1").args,
+							revision: /revision.token=(\d+:[a-f0-9]+)/.exec(r.lastUser)?.[1],
+						},
+					};
+			}
+			return { tool: "swarm_wait" };
+		};
+		it.each(["git", "folder", "ambiguous"])(
+			"locks discussion until the diff, routes one blocker and rechecks on new %s delivery",
+			async (mode) => {
+				const folder = mode !== "git";
+				const cwd = folder ? mkdtempSync(join(tmpdir(), "review-folders-")) : repo();
+				const p = reviewed(folder);
+				if (mode === "ambiguous") p.members.push({ ...p.members[1]!, id: "second" });
+				const c = controller(cwd, {}, [], undefined, undefined, { plan: p });
+				const land = (bytes: string) => {
+					if (!folder) return landFile(cwd, c.branch, "probe.cjs", bytes);
+					for (const worker of p.members.filter((m) => m.role === "worker"))
+						writeFileSync(join(c.runDir, "folders", worker.id, "probe.cjs"), bytes);
+				};
+				const requests: Parameters<Script>[0][] = [];
+				hook = (r) => {
+					if (r.member !== "inspect") return verifyCandidate(r);
+					requests.push(r);
+					const ids = reviewIds(r.lastUser);
+					if (!r.step) return { tool: "read_board" };
+					if (r.step === 1) return { tool: "read_review_candidate", args: ids };
+					if (r.step === 2) return { tool: "read_board" };
+					const fix = ids.candidateId === "C-2";
+					if (r.step <= 4)
+						return {
+							tool: "submit_review",
+							args: {
+								...ids,
+								verdict: fix ? "approved" : "changes_requested",
+								findings: fix ? [{ ...issue, severity: "suggestion" }] : [issue],
+								rechecks: fix
+									? [
+											{
+												findingId: "F-1",
+												path: "probe.cjs",
+												line: 1,
+												disposition: "resolved",
+												rationale: "empty now handled",
+											},
+										]
+									: [],
+							},
+						};
+					return { tool: "swarm_wait" };
+				};
+				await c.start();
+				await until(() => parked(c, "worker-1"));
+				land("console.log(5)");
+				c.board.postSync("worker-1", { text: "@inspect rationale-marker" });
+				expect(await c.deliver("inspect")).toContain("deferred");
+				c.board.postSync("inspect", { kind: "result", text: "approved" });
+				await c.reviewCandidate();
+				await until(() => requests.length >= 6 && parked(c, "inspect") && parked(c, "verifier"));
+				const tools = requests[0]!.tools.map((t) => t.name);
+				expect(tools.sort()).toEqual([
+					"post_message",
+					"read_board",
+					"read_review_candidate",
+					"submit_review",
+					"swarm_wait",
+				]);
+				expect(JSON.stringify(requests[1]?.messages)).toContain("diff page 0");
+				expect(JSON.stringify(requests[2]?.messages)).not.toContain("rationale-marker");
+				expect(JSON.stringify(requests[2]?.messages.at(-1))).toMatch(/returns five.*console.log/);
+				expect(JSON.stringify(requests[3]?.messages.at(-1))).toContain("rationale-marker");
+				expect(JSON.stringify(requests[5]?.messages.at(-1))).toMatch(/duplicate.*true/);
+				const blockers = c.board.entries.filter((e) => e.from === "system" && e.text.includes("F-1 open"));
+				expect(blockers).toHaveLength(1);
+				expect(blockers[0]?.to).toEqual([mode === "folder" ? "worker-1" : "coordinator"]);
+				expect(c.snapshot().acceptance?.counts.verified).toBe(1);
+				land("console.log(5) // fixed");
+				await c.reviewCandidate();
+				await until(() => requests.length >= 12 && parked(c, "inspect") && parked(c, "verifier"));
+				expect(JSON.stringify(requests[8]?.messages.at(-1))).toContain("F-1");
+				expect(c.board.entries.filter((e) => e.text.includes("independent review: approved"))).toHaveLength(1);
+				expect(c.snapshot().acceptance?.rows[0]?.assessment).toMatchObject({ candidateId: "C-2", attemptIds: ["E-2"] });
+			},
+			60000,
+		);
+
 		async function checked(
 			kind: "git" | "folder" | "unborn" = "git",
 			code = "console.log('ok')",

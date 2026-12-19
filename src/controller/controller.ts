@@ -61,7 +61,7 @@ import {
 } from "./git.ts";
 import { JudgmentLane } from "./judgment.ts";
 import { checkMonitor, DEFAULT_RULES, type MonitorRules } from "./monitor.ts";
-import { type Assignment, Review } from "./review.ts";
+import { type Assignment, Review, type ReviewTasks } from "./review.ts";
 import { RpcChild, type RpcEvent } from "./rpc.ts";
 import { Verification } from "./verification.ts";
 
@@ -103,6 +103,7 @@ export interface ControllerOptions {
 	onCoordinatorMention?: (entries: BoardEntry[], opts: { triggerTurn: boolean }) => void;
 	/** Committed requirement changes only. Downstream consumers can extend the single targeted notice. */
 	onScopeChange?: (change: ScopeChange) => readonly MemberId[];
+	reviewTasks?: ReviewTasks;
 	/** A new stall alert was posted. */
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
@@ -131,6 +132,7 @@ interface Member {
 	admitted?: number;
 	bound?: Assignment;
 	preparing?: Scope;
+	reading?: { scope: Scope; nonce: string };
 	changing?: Promise<string>;
 	queued: boolean;
 	turnActive: boolean;
@@ -1247,11 +1249,77 @@ export class SwarmController implements SwarmSource {
 		return boardWarning ?? warning ?? event.text;
 	}
 
+	private async reviewOperation(
+		m: Member,
+		req: Extract<Operation, { op: "read_review_candidate" | "cancel_review_read" | "submit_review" }>,
+		guard: () => void,
+	): Promise<BoardReply> {
+		const review = this.review;
+		if (!review || !this.provider || m.plan.role !== "reviewer" || !m.bound) throw new Error("Assigned reviewer only");
+		const a = m.bound;
+		if (req.op === "cancel_review_read") {
+			const cancelled = m.reading?.nonce === req.nonce;
+			if (cancelled) m.reading!.scope.cancel("Review read aborted");
+			return { data: { cancelled } };
+		}
+		if (m.reading) throw new Error("Another review operation is in progress");
+		if (req.candidateId !== a.candidateId || req.assignmentId !== a.assignmentId)
+			throw new Error("Wrong candidate or assignment");
+		const scope = new Scope(10000, guard);
+		m.reading = { scope, nonce: req.op === "read_review_candidate" ? req.nonce : "" };
+		try {
+			if (req.op === "read_review_candidate") {
+				const data = await review.read(a, req, this.plan.goal, this.provider, scope);
+				guard();
+				return { data };
+			}
+			await this.provider.ready(scope, this.assertBound(m).revision);
+			scope.check();
+			const { report, changed, duplicate } = review.submit(a, req, this.opts.reviewTasks);
+			if (duplicate) return { data: { report, duplicate } };
+			const warnings: string[] = [];
+			// A committed decision cannot be undone by a projection or board failure.
+			for (const finding of changed) {
+				let projection: string | undefined;
+				if (finding.taskId)
+					try {
+						projection = this.opts.reviewTasks?.committed(structuredClone(finding));
+					} catch {
+						warnings.push(`Task projection failed for ${finding.findingId}`);
+					}
+				if (finding.status !== "open" && !projection) continue;
+				const last = finding.rechecks.at(-1);
+				const loc = last ?? finding;
+				const where = loc.path ? `${loc.path}${loc.line ? `:${loc.line}` : ""}` : loc.location;
+				const detail = last?.rationale ?? finding.reasoning;
+				const warning = this.notice(
+					`${a.candidateId} ${finding.findingId} ${finding.status} ${where} · ${detail.slice(0, 500)} · case: ${finding.scenario.slice(0, 500)}. ${projection ?? ""} ${finding.status === "open" ? "Fix or delegate, mention the finding ID and case in the handoff. Only reviewer recheck can resolve it." : ""}`,
+					finding.status === "open" ? [finding.route!] : [],
+				);
+				if (warning) warnings.push(`${finding.findingId}: ${warning}`);
+			}
+			const warning = this.notice(
+				`${a.candidateId} independent review: ${report.verdict}${report.note ? ` · ${report.note}` : ""}`,
+				["coordinator"],
+			);
+			if (warning) warnings.push(warning);
+			review.notificationFailures.push(...warnings);
+			this.emit();
+			return { data: { report, duplicate, warnings } };
+		} finally {
+			if (scope.unsafe) this.provider.unsafe = true;
+			scope.close();
+			if (m.reading?.scope === scope) m.reading = undefined;
+		}
+	}
+
 	private async operation(m: Member, req: Operation, guard: () => void): Promise<BoardReply> {
 		guard();
 		const v = this.verification;
 		const binding = m.bound ? { candidateId: m.bound.candidateId, assignmentId: m.bound.assignmentId } : {};
 		const actor = { actor: m.plan.id, generation: m.generation, ...binding };
+		if (req.op === "read_review_candidate" || req.op === "submit_review" || req.op === "cancel_review_read")
+			return this.reviewOperation(m, req, guard);
 		if (m.plan.role === "reviewer") throw new Error("Reviewer cannot operate verifier or acceptance tools");
 		if (req.op === "list_acceptance") {
 			const acceptance = await this.listAcceptance();
@@ -1386,8 +1454,17 @@ export class SwarmController implements SwarmSource {
 			return note ? { entry, note } : { entry };
 		}
 		if (m.plan.role === "reviewer") {
-			if (req.op === "park") return { parked: true, unread: [] };
-			throw new Error("Open read_review_candidate diff page 0 before reading discussion");
+			if (!this.review?.discussion) {
+				if (req.op === "park") return { parked: true, unread: [] };
+				throw new Error("Open read_review_candidate diff page 0 before reading discussion");
+			}
+			await this.provider!.ready(undefined, this.assertBound(m).revision).finally(() => this.reconcileReview());
+			guard!();
+			if (req.op === "read") {
+				m.reads++;
+				return { page: this.board.readSync(req.since ?? this.board.cursors.get(member) ?? 0, member, req.limit) };
+			}
+			if (this.review.terminal) return { parked: true, unread: [] };
 		}
 		if (req.op === "read") {
 			m.reads++;
@@ -1641,7 +1718,12 @@ export class SwarmController implements SwarmSource {
 		)
 			return;
 		// A run ending because it cannot go on: its explanation names members, but wakes no one.
-		if (this.stuckEnd || (this.isLane(m) && !this.review?.assigned(id))) return;
+		if (
+			this.stuckEnd ||
+			(this.isLane(m) && !this.review?.assigned(id)) ||
+			(m.plan.role === "reviewer" && this.review?.terminal)
+		)
+			return;
 		if (m.turnActive || m.queued) return;
 		m.queued = true;
 		this.queue.push(id);
@@ -2211,7 +2293,9 @@ export class SwarmController implements SwarmSource {
 					lastProgressAt: m.lastProgressAt,
 					failedCalls: m.failedCalls,
 					unread:
-						this.isLane(m) && (!this.review?.assigned(m.plan.id) || m.plan.role === "reviewer")
+						this.isLane(m) &&
+						(!this.review?.assigned(m.plan.id) ||
+							(m.plan.role === "reviewer" && (!this.review?.discussion || this.review.terminal)))
 							? []
 							: this.board.unreadFor(m.plan.id),
 				})),
@@ -2283,7 +2367,10 @@ export class SwarmController implements SwarmSource {
 	async deliver(id: MemberId): Promise<string> {
 		const m = this.members.get(id);
 		if (!m?.child) return `@${id} has no session`;
-		if (this.isLane(m) && (!this.review?.assigned(id) || m.plan.role === "reviewer"))
+		if (
+			this.isLane(m) &&
+			(!this.review?.assigned(id) || (m.plan.role === "reviewer" && (!this.review?.discussion || this.review.terminal)))
+		)
 			return "Discussion deferred until candidate access";
 		const unread = this.board.unreadFor(id);
 		if (!unread.length) return `@${id} has nothing unread`;
@@ -2291,11 +2378,19 @@ export class SwarmController implements SwarmSource {
 			this.wake(id);
 			return `Woke @${id} for #${unread.join(", #")}`;
 		}
+		const guard = this.isLane(m) ? this.fence(m, m.capability) : undefined;
+		if (guard) {
+			await this.provider!.ready(undefined, this.assertBound(m).revision).finally(() => this.reconcileReview());
+			guard();
+			this.assertBound(m);
+		}
 		const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 		await m.child.send({
 			type: "steer",
 			message: `New board posts for you:\n\n${entries.map(formatEntry).join("\n\n")}`,
 		});
+		guard?.();
+		if (guard) this.assertBound(m);
 		this.board.markRead(id, unread.at(-1)!);
 		this.clearStall();
 		this.emit();
@@ -2327,6 +2422,7 @@ export class SwarmController implements SwarmSource {
 	private cancelMember(m: Member, reason: string) {
 		m.admitted = undefined;
 		m.preparing?.cancel(reason);
+		m.reading?.scope.cancel(reason);
 		if (m.plan.role === "verifier") {
 			this.verification?.cancel(reason);
 			this.lane?.cancel(reason);
@@ -2359,6 +2455,7 @@ export class SwarmController implements SwarmSource {
 	async replace(id: MemberId): Promise<string> {
 		return this.changeMember(id, async (m) => {
 			await m.child?.stop(3000);
+			await Promise.all([m.reading?.scope.finished, m.preparing?.finished]);
 			if (m.plan.role === "verifier") await Promise.all([this.verification?.pending, this.lane?.pending]);
 			if (!this.live()) return "Swarm is ending";
 			m.baseUsage = m.usage;
@@ -2660,6 +2757,7 @@ export class SwarmController implements SwarmSource {
 		await Promise.allSettled(ms.map((m) => m.child?.stop(3000)));
 		await this.verification?.pending;
 		await this.nominating?.scope.finished;
+		await Promise.all(ms.flatMap((m) => [m.preparing?.finished, m.reading?.scope.finished]));
 		await this.lane?.close();
 		this.accepted ??= await atStop;
 		for (const m of ms) {

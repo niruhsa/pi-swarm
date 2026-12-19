@@ -25,7 +25,59 @@ export const reportFields = {
 };
 export const reportSchema = Type.Object(reportFields, strict);
 export type AcceptanceReport = Type.Static<typeof reportSchema>;
+const reviewIds = {
+	candidateId: Type.String({ pattern: "^C-[1-9][0-9]{0,9}$" }),
+	assignmentId: Type.String({ pattern: "^L-[1-9][0-9]{0,9}$" }),
+};
+const reviewText = Type.String({ minLength: 1, maxLength: 1000, pattern: "\\S" });
+const reviewPath = Type.Optional(Type.String({ minLength: 1, maxLength: 1024 }));
+const side = Type.Optional(Type.Union([Type.Literal("base"), Type.Literal("current")]));
+const line = Type.Optional(Type.Integer({ minimum: 1, maximum: 100000000 }));
+const location = { path: reviewPath, side, line, endLine: line, location: Type.Optional(reviewText) };
+export const candidateSchema = Type.Object(
+	{ ...reviewIds, path: reviewPath, side, page: Type.Optional(Type.Integer({ minimum: 0, maximum: 4095 })) },
+	strict,
+);
+export type CandidateRead = Type.Static<typeof candidateSchema>;
+export const reviewSchema = Type.Object(
+	{
+		...reviewIds,
+		verdict: Type.Union([Type.Literal("approved"), Type.Literal("changes_requested"), Type.Literal("incomplete")]),
+		note: Type.Optional(reviewText),
+		findings: Type.Array(
+			Type.Object(
+				{
+					...location,
+					severity: Type.Union([Type.Literal("blocking"), Type.Literal("suggestion")]),
+					reasoning: reviewText,
+					scenario: reviewText,
+					criterionId: Type.Optional(reportFields.criterionId),
+					taskId: Type.Optional(Type.String({ pattern: "^T-[1-9][0-9]{0,11}$" })),
+				},
+				strict,
+			),
+			{ maxItems: 32 },
+		),
+		rechecks: Type.Array(
+			Type.Object(
+				{
+					...location,
+					findingId: Type.String({ pattern: "^F-[1-9][0-9]{0,9}$" }),
+					disposition: Type.Union([Type.Literal("resolved"), Type.Literal("still_open")]),
+					rationale: reviewText,
+				},
+				strict,
+			),
+			{ maxItems: 64 },
+		),
+	},
+	strict,
+);
+export type ReviewSubmission = Type.Static<typeof reviewSchema>;
 const Operation = Type.Union([
+	Type.Object({ op: Type.Literal("read_review_candidate"), ...candidateSchema.properties, nonce }, strict),
+	Type.Object({ op: Type.Literal("cancel_review_read"), nonce }, strict),
+	Type.Object({ op: Type.Literal("submit_review"), ...reviewSchema.properties }, strict),
 	Type.Object({ op: Type.Literal("list_acceptance") }, strict),
 	Type.Object({ op: Type.Literal("report_acceptance"), ...reportFields }, strict),
 	Type.Object(

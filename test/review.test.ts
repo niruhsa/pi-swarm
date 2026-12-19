@@ -25,6 +25,95 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === "win32")("review candidate", () => {
+	it("gates approval on diff pages per generation, validates locations and keeps stable IDs through rechecks", async () => {
+		const { dir, w, scope, provider } = setup();
+		const review = new Review("r", "v", dir);
+		const capture = () =>
+			review.capture(
+				provider,
+				scope,
+				1,
+				[],
+				() => 1,
+				() => {
+					review.invalidate("changed");
+				},
+			);
+		writeFileSync(join(w, "app"), "1".repeat(9000));
+		await capture();
+		const a = review.current!.reviewer;
+		const approve = { ...a, verdict: "approved" as const, findings: [], rechecks: [] };
+		const read = (page: number, path?: string) => review.read(a, { ...a, page, path }, "goal", provider, scope);
+		await expect(read(1)).rejects.toThrow(/first/);
+		await expect(read(0, "app")).rejects.toThrow(/first/);
+		expect(review.discussion).toBe(false);
+		expect(await read(0)).toMatchObject({ goal: "goal", pages: 2, nextPage: 1 });
+		await read(0);
+		await read(1, "app");
+		expect(() => review.submit(a, approve)).toThrow(/complete diff/);
+		await read(1);
+		expect(() => review.submit(review.current!.verifier, approve)).toThrow(/reviewer/);
+		expect(() => review.submit(a, { ...approve, candidateId: "C-2" })).toThrow(/candidate/);
+		expect(() => review.submit(a, { ...approve, verdict: "incomplete" })).toThrow(/reason/);
+		const incomplete = { ...approve, verdict: "incomplete" as const, note: "need context" };
+		expect(review.submit(a, incomplete).report.verdict).toBe("incomplete");
+		expect(review.submit(a, incomplete).duplicate).toBe(true);
+		review.replace("r", 2);
+		expect(review.discussion).toBe(false);
+		expect(() => review.submit(a, approve)).toThrow(/assignment/);
+		const b = review.current!.reviewer;
+		expect(() => review.submit(b, { ...approve, ...b })).toThrow(/complete diff/);
+		await review.read(b, b, "goal", provider, scope);
+		await review.read(b, { ...b, page: 1 }, "goal", provider, scope);
+		const defect = {
+			severity: "blocking" as const,
+			path: "app",
+			line: 1,
+			reasoning: "bad parse",
+			scenario: "empty input",
+		};
+		const request = { ...approve, ...b, verdict: "changes_requested" as const, findings: [defect] };
+		for (const bad of [
+			{ path: "../app" },
+			{ path: "unknown" },
+			{ endLine: 1, line: 2 },
+			{ criterionId: "AC-3" },
+			{ taskId: "T-1" },
+			{ side: "base" as const },
+			{ scenario: "\n" },
+		])
+			expect(() => review.submit(b, { ...request, findings: [{ ...defect, ...bad }] })).toThrow();
+		expect(() => review.submit(b, { ...request, verdict: "approved" })).toThrow(/blockers/);
+		expect(review.submit(b, request).changed).toMatchObject([{ findingId: "F-1", route: "w", status: "open" }]);
+		expect(review.submit(b, request).duplicate).toBe(true);
+		expect(() => review.submit(b, { ...approve, ...b })).toThrow(/final/);
+		writeFileSync(join(w, "app"), "fixed");
+		await capture();
+		const c = review.current!.reviewer;
+		expect(await review.read(c, c, "goal", provider, scope)).toMatchObject({ openBlockers: [{ findingId: "F-1" }] });
+		const resolved = {
+			findingId: "F-1",
+			path: "app",
+			line: 1,
+			disposition: "resolved" as const,
+			rationale: "handles empty input",
+		};
+		for (const rechecks of [
+			[],
+			[resolved, resolved],
+			[{ ...resolved, findingId: "F-2" }],
+			[{ ...resolved, disposition: "still_open" as const }],
+		])
+			expect(() => review.submit(c, { ...approve, ...c, rechecks })).toThrow();
+		const suggestion = { ...defect, severity: "suggestion" as const };
+		const done = review.submit(c, { ...approve, ...c, findings: [suggestion], rechecks: [resolved] });
+		expect(done.changed).toMatchObject([
+			{ findingId: "F-1", status: "resolved" },
+			{ findingId: "F-2", status: "suggestion" },
+		]);
+		expect(review.open).toHaveLength(0);
+		expect(review.report?.verdict).toBe("approved");
+	});
 	it("reads explicit Git objects, includes modes, binary summaries and deletions, never checkout bytes or external diff", async () => {
 		const { dir, w, scope } = setup();
 		const git = (...args: string[]) => execFileSync("git", args, { cwd: w, encoding: "utf8" }).trim();
