@@ -838,6 +838,22 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 								),
 								dependsOn: Type.Optional(Type.Array(Type.String({ maxLength: 14 }), { maxItems: 32 })),
 								files: Type.Optional(Type.Array(Type.String({ maxLength: 256 }), { maxItems: 32 })),
+								fileAccess: Type.Optional(
+									Type.Array(
+										Type.Object(
+											{
+												path: Type.String({ minLength: 1, maxLength: 256 }),
+												mode: Type.Union([
+													Type.Literal("exclusive"),
+													Type.Literal("shared"),
+													Type.Literal("read-only"),
+												]),
+											},
+											{ additionalProperties: false },
+										),
+										{ minItems: 1, maxItems: 32 },
+									),
+								),
 								criteria: Type.Optional(Type.Array(Type.String({ maxLength: 15 }), { maxItems: 32 })),
 							},
 							{ additionalProperties: false },

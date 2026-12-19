@@ -75,6 +75,21 @@ export function taskLines(plan: SwarmPlan, width: number): string[] {
 			`${t.id} · ${t.owner ? `@${t.owner}` : "unassigned"} · ${t.description}`,
 			...(t.dependsOn?.length ? [`Depends on: ${t.dependsOn.join(", ")}`] : []),
 			...(t.files?.length ? [`Files: ${literal(t.files)}`] : []),
+			...(t.fileAccess ?? []).flatMap(({ path, mode }) => {
+				const overlap =
+					mode !== "read-only" &&
+					plan.tasks!.some(
+						(other) =>
+							other !== t &&
+							other.fileAccess?.some(
+								(a) => a.path === path && a.mode !== "read-only" && (mode === "exclusive" || a.mode === "exclusive"),
+							),
+					);
+				return [
+					`Advisory ${literal(mode)} ${literal(path)}`,
+					...(overlap ? ["Possible overlap with another task"] : []),
+				];
+			}),
 			...(t.criteria?.length ? [`Criteria: ${t.criteria.join(", ")}`] : []),
 		]),
 	].flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width)));

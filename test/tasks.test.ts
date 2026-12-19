@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { type TaskFacts, TaskRegistry } from "../src/controller/tasks.ts";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
-import { buildPlan, type PlanInput, preflight, savedPlanInput } from "../src/plan.ts";
+import { buildPlan, hasFileAccess, type PlanInput, preflight, savedPlanInput } from "../src/plan.ts";
 import type { TaskOperation, TaskState } from "../src/task-tools.ts";
 import type { TaskDefinition } from "../src/types.ts";
+
+import { taskLines } from "../src/ui/plan.ts";
 
 const task = { id: "T-1", description: "Build parser" };
 const dependent = { id: "T-10", description: "Check parser", owner: "qa", dependsOn: ["T-1"] };
@@ -37,6 +39,35 @@ function registry() {
 }
 
 describe("approved task definitions", () => {
+	it("round-trips only approved file access", () => {
+		const entry = { path: "./src\\p.ts", mode: "exclusive" } as const;
+		const t = { ...task, files: ["label"], fileAccess: [entry] };
+		const approved = plan([t]);
+		expect(hasFileAccess(plan([{ ...task, files: ["label"] }]))).toBe(false);
+		expect(hasFileAccess(approved)).toBe(true);
+		expect(approved.tasks![0]!.fileAccess).toEqual([{ path: "src/p.ts", mode: "exclusive" }]);
+		expect(taskLines(approved, 32).join("")).toContain("exclusive");
+		expect(Object.isFrozen(approved.tasks![0]!.fileAccess)).toBe(true);
+		expect(Object.isFrozen(approved.tasks![0]!.fileAccess![0])).toBe(true);
+		expect(
+			buildPlan(
+				savedPlanInput({ ...input, tasks: [{ ...t, access: [{ ...entry, rank: 1 }], holdings: [entry] }] }),
+				fixturePlan().model,
+			),
+		).toEqual(approved);
+		for (const fileAccess of [
+			[],
+			null,
+			[null],
+			[{ ...entry, rank: 1 }],
+			[{ ...entry, mode: "write" }],
+			[entry, { path: "src/p.ts", mode: "shared" }],
+			Array.from({ length: 33 }, (_, i) => ({ ...entry, path: String(i) })),
+			...["../x", "/x", "x\n", "x".repeat(257)].map((path) => [{ ...entry, path }]),
+		])
+			expect(() => plan([{ ...task, fileAccess } as TaskDefinition])).toThrow();
+	});
+
 	it("validates canonical roster, bounded labels, linked criteria and the whole DAG", () => {
 		for (const rows of [
 			null,

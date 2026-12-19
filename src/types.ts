@@ -184,12 +184,14 @@ export interface AcceptanceCriterion {
 	readonly verification: { readonly procedure: string; readonly checkIds: readonly string[] };
 }
 
+export type FileAccess = Readonly<{ path: string; mode: "exclusive" | "shared" | "read-only" }>;
 export interface TaskDefinition {
 	readonly id: string;
 	readonly description: string;
 	readonly owner?: MemberId;
 	readonly dependsOn?: readonly string[];
 	readonly files?: readonly string[];
+	readonly fileAccess?: readonly FileAccess[];
 	readonly criteria?: readonly string[];
 }
 
