@@ -1,0 +1,21 @@
+{
+	"version": 1,
+	"provider": "bench",
+	"id": "replace-with-physical-id",
+	"revision": "replace-with-immutable-revision",
+	"build": "replace-with-serving-build",
+	"origin": "https://replace.invalid",
+	"context": 65536,
+	"output": 8192,
+	"temperature": 0,
+	"thinking": "off",
+	"seedSupported": true,
+	"cache": "disabled",
+	"prices": {
+		"version": "replace-with-date",
+		"input": 1,
+		"output": 3,
+		"cacheRead": 1,
+		"cacheWrite": 1
+	}
+}

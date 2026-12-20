@@ -1,0 +1,66 @@
+{
+	"version": 1,
+	"id": "interval-tests",
+	"category": "test generation",
+	"goal": "Add only boundary.test.mjs for contains(lo,hi,x), which includes both endpoints. Use the specified declarative test format for mutation scoring.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own boundary.test.mjs. Implement the required behavior."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own boundary.test.mjs. Implement the required behavior.",
+			"files": ["boundary.test.mjs"],
+			"criteria": ["AC-1", "AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "Import test from node:test, assert from node:assert/strict, then {contains} from ./interval.mjs. Write exactly two test calls named lower and upper in order.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "Use test('lower',()=>{assert.equal(contains(1,4,1),true)}) form with one integer-literal example per endpoint, non-singleton bounds, boolean expected. No other statements, comments, skips or helpers. Detect either endpoint made exclusive.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["interval.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {}
+}

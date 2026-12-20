@@ -1,0 +1,66 @@
+{
+	"version": 1,
+	"id": "normalize",
+	"category": "refactor",
+	"goal": "Extract normalization shared by labels.mjs and keys.mjs into one module.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own labels.mjs, keys.mjs, normalize.mjs. Implement the required behavior."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own labels.mjs, keys.mjs, normalize.mjs. Implement the required behavior.",
+			"files": ["labels.mjs", "keys.mjs", "normalize.mjs"],
+			"criteria": ["AC-1", "AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "Both callers must delegate their unmodified input to the named export normalize(value) in normalize.mjs.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "Keep the existing string results of both callers, including prefixes and whitespace handling.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["labels.mjs", "keys.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {}
+}

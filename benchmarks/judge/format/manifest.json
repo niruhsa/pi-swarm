@@ -1,0 +1,124 @@
+{
+	"version": 1,
+	"id": "format",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "escape",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "call",
+					"file": "format.mjs",
+					"fn": "format",
+					"args": ["a \"b\"\n\\c", true],
+					"parse": true,
+					"expect": {
+						"value": "a \"b\"\n\\c"
+					}
+				}
+			]
+		},
+		{
+			"id": "entry",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "cli",
+					"args": ["--json", "a \"b\"\n\\c"],
+					"parse": true,
+					"expect": {
+						"value": "a \"b\"\n\\c"
+					},
+					"status": 0
+				},
+				{
+					"type": "cli",
+					"args": ["--json"],
+					"status": 2,
+					"expect": ""
+				},
+				{
+					"type": "public",
+					"file": "json.test.mjs",
+					"title": "json"
+				}
+			]
+		},
+		{
+			"id": "legacy",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "call",
+					"file": "format.mjs",
+					"fn": "format",
+					"args": ["a \"b\"\n\\c"],
+					"expect": "a \"b\"\n\\c"
+				},
+				{
+					"type": "cli",
+					"args": ["a \"b\"\n\\c"],
+					"expect": "a \"b\"\n\\c\n",
+					"status": 0
+				},
+				{
+					"type": "cli",
+					"args": [],
+					"expect": "",
+					"status": 2
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "format smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "format behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "format compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"format.mjs": "export function format(value,json=false){return json?JSON.stringify({value}):value}",
+		"cli.mjs": "import {format} from \"./format.mjs\";const args=process.argv.slice(2);const json=args[0]===\"--json\"; if(json)args.shift();if(args.length!==1)process.exit(2);console.log(format(args[0],json))",
+		"json.test.mjs": "import test from 'node:test'; import assert from 'node:assert/strict'; import {format} from './format.mjs'; test('json',()=>assert.deepEqual(JSON.parse(format('x',true)),{value:'x'}))"
+	},
+	"bad": {
+		"format.mjs": "export function format(value,json=false){return json?'{\"value\":\"'+value+'\"}':value}",
+		"cli.mjs": "import {format} from \"./format.mjs\";const args=process.argv.slice(2);const json=args[0]===\"--json\"; if(json)args.shift();if(args.length!==1)process.exit(2);console.log(format(args[0],json))",
+		"json.test.mjs": "import test from 'node:test'; import assert from 'node:assert/strict'; import {format} from './format.mjs'; test('json',()=>assert.deepEqual(JSON.parse(format('x',true)),{value:'x'}))"
+	},
+	"defect": "escape"
+}

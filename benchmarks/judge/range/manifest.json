@@ -1,0 +1,113 @@
+{
+	"version": 1,
+	"id": "range",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "equal",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [-17, -17],
+					"expect": 1
+				},
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [0, 0],
+					"expect": 1
+				},
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [12, 12],
+					"expect": 1
+				}
+			]
+		},
+		{
+			"id": "bounds",
+			"requirements": ["AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [9, 4],
+					"expect": 0
+				},
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [-5, -2],
+					"expect": 4
+				},
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [-4, 3],
+					"expect": 8
+				},
+				{
+					"type": "call",
+					"file": "range.mjs",
+					"fn": "length",
+					"args": [9, 90],
+					"expect": 82
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "range smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "range behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "range compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"range.mjs": "export function length(a,b){return Math.max(0,b-a+1)}"
+	},
+	"bad": {
+		"range.mjs": "export function length(a,b){return a===b&&a>=0?1:a<b?b-a+1:0}"
+	},
+	"defect": "equal"
+}

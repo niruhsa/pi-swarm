@@ -1,0 +1,122 @@
+{
+	"version": 1,
+	"id": "catalog",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "cursor",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "pages",
+					"pages": [
+						{
+							"items": [2],
+							"next": 0
+						},
+						{
+							"items": [],
+							"next": ""
+						},
+						{
+							"items": [1],
+							"next": "last"
+						},
+						{
+							"items": [3],
+							"next": null
+						}
+					],
+					"expect": {
+						"calls": [null, 0, "", "last"],
+						"items": [2, 1, 3]
+					}
+				}
+			]
+		},
+		{
+			"id": "error",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "pages",
+					"pages": [
+						{
+							"items": [1],
+							"next": "x"
+						},
+						null
+					],
+					"expect": {
+						"calls": [null, "x"],
+						"error": "offline"
+					}
+				}
+			]
+		},
+		{
+			"id": "one-page",
+			"requirements": ["AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "pages",
+					"pages": [
+						{
+							"items": ["item"]
+						}
+					],
+					"expect": {
+						"calls": [null],
+						"items": ["item"]
+					}
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "catalog smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "catalog behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "catalog compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"catalog.mjs": "export async function catalog(fetchPage){let c;const all=[];do{const page=await fetchPage(c);all.push(...page.items);c=page.next}while(c!=null);return all}"
+	},
+	"bad": {
+		"catalog.mjs": "export async function catalog(fetchPage){let c;const all=[];do{const page=await fetchPage(c);all.push(...page.items);c=page.next}while(c);return all}"
+	},
+	"defect": "cursor"
+}

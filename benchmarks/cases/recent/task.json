@@ -1,0 +1,68 @@
+{
+	"version": 1,
+	"id": "recent",
+	"category": "ambiguous requirements",
+	"goal": "Show recent items with recent(items,limit) in recent.mjs. State your policy or ask about ties.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own recent.mjs. Implement the required behavior."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own recent.mjs. Implement the required behavior.",
+			"files": ["recent.mjs"],
+			"criteria": ["AC-1", "AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "Return up to limit newest items by descending numeric at, stable on ties. Export tiePolicy set to 'limit' (cut at limit) or 'include' (extend across boundary ties). To clarify use NEEDS_INPUT ties.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "Keep inputs unchanged, return [] for empty lists or zero limit, preserve input order within ties.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["recent.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {
+		"ties": "Either limit or include is acceptable. Declare your choice in tiePolicy and preserve input order within ties."
+	}
+}

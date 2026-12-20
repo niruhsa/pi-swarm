@@ -1,0 +1,21 @@
+{
+	"version": 1,
+	"cases": ["range", "format", "normalize", "catalog", "interval-tests", "recent", "aliases"],
+	"arms": ["single", "current", "evidence", "review", "combined"],
+	"repeats": 3,
+	"seed": 1729,
+	"limits": {
+		"wallMs": 1200000,
+		"requests": 150,
+		"tokens": 2000000,
+		"usd": 10,
+		"campaignUsd": 1050,
+		"cpus": 2,
+		"memoryMiB": 2048,
+		"pids": 128,
+		"maxActiveTurns": 2,
+		"evalMs": 10000,
+		"evalRetries": 1,
+		"outputBytes": 131072
+	}
+}
