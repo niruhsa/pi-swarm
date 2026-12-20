@@ -11,13 +11,15 @@ import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } 
 import { Type } from "typebox";
 import type { AcceptanceSnapshot, Amendment } from "./controller/acceptance.ts";
 import { type Completion, completionText } from "./controller/completion.ts";
-import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
+import { type ControllerOptions, type RunResults, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
 import { coordinatorCorrections, registerCorrectionTools } from "./correction-tools.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { parseBash } from "./guard.ts";
 import { knowledgeGuide, knowledgeTools, registerKnowledgeTools } from "./knowledge-tools.ts";
 import { formatEntry, formatPage, knowledgeRefresh, postedText } from "./member.ts";
+import { chooseAdvice, memoryContext } from "./memory/context.ts";
+import { MemoryReview } from "./memory/review.ts";
 import { ModelGate } from "./model-gate.ts";
 import {
 	buildPlan,
@@ -72,6 +74,7 @@ export const SUBCOMMANDS: readonly { name: string; description: string }[] = [
 	{ name: "board", description: "Open the swarm board (alt+s)" },
 	{ name: "status", description: "Show members, tokens and cost" },
 	{ name: "criteria", description: "Inspect or amend approved acceptance criteria" },
+	{ name: "memory", description: "Review project memory or recover a run with memory review <run-id>" },
 	{ name: "triage", description: "Open stall triage (alt+t)" },
 	{ name: "stop", description: "Stop the swarm, or one member: /swarm stop @worker-1" },
 	{ name: "plan", description: "Start a saved plan for approval: /swarm plan <file.json>" },
@@ -112,6 +115,7 @@ export const checkoutWarning = (r: Ended): string =>
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
+	readonly results?: Readonly<RunResults>;
 	correction?: SwarmController["correction"];
 	task?: SwarmController["task"];
 	knowledgeTool?: SwarmController["knowledgeTool"];
@@ -311,6 +315,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let policy: SwarmPolicy = { ...DEFAULT_POLICY };
 		const fixture = new FixtureSource();
 		let live: LiveSwarm | undefined;
+		let detach: (() => void) | undefined;
 		let approvalEpoch = 0;
 		let gate: ModelGate | undefined;
 		let restoring: Promise<void> | undefined;
@@ -318,6 +323,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const cleanup = async (owner = gate) => {
 			if (restoring) return restoring;
 			if (!owner || owner !== gate) return;
+			advice.clear();
 			planning = undefined;
 			disarm();
 			restoring = owner.dispose();
@@ -333,6 +339,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		pi.on("cache_warming_decision", () => (gate ? { action: "stop" } : undefined));
 		pi.on("model_select", async (event, ctx) => {
 			if (!gate || gate.selection(event.model, ctx)) return;
+			advice.clear();
+			memory.cancel();
 			approvalEpoch++;
 			gate.invalidate();
 			disarm();
@@ -397,6 +405,22 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			const p = live?.snapshot().phase;
 			return p === "running" || p === "stalled" ? live : undefined;
 		};
+
+		const memory = new MemoryReview(() => !coordinatorActive);
+		const advice = memoryContext(pi, () => {
+			const run = running();
+			const snap = run?.snapshot();
+			const priority = snap
+				? [
+						snap.plan.goal,
+						...snap.posts
+							.filter((p) => p.from === "user" || (p.from === "coordinator" && p.kind === "message"))
+							.map((p) => p.text),
+						run?.coordinatorKnowledge?.(),
+					].join("\n")
+				: (planning?.goal ?? "");
+			return { owner: gate, target: run ?? (planning?.called ? undefined : planning), priority };
+		});
 
 		const knowledge = knowledgeRefresh(
 			pi,
@@ -537,6 +561,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		pi.on("session_start", (_event, ctx) => {
+			memory.reset();
+			advice.clear();
 			uiCtx = ctx;
 			disarm();
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
@@ -544,6 +570,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		pi.on("session_shutdown", async (_event, ctx) => {
 			knowledge.clear();
 			approvalEpoch++;
+			memory.reset();
+			advice.clear();
+			detach?.();
+			detach = undefined;
 			restoreQueue(ctx);
 			trayTui = undefined;
 			uiCtx = undefined;
@@ -553,6 +583,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
 		pi.on("agent_start", (_event, _ctx) => {
+			memory.cancel();
 			coordinatorActive = true;
 			turnEnd = undefined;
 			repliesSinceTurnEnd = 0;
@@ -614,8 +645,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!running()) usageTarget = undefined;
 			// The user's queued input that pi-swarm's abort took back: it starts the next turn.
 			if (requeue) {
-				if (gate !== requeue.owner || requeue.epoch !== approvalEpoch || !gate.current(ctx) || ctx.signal?.aborted)
-					return restoreQueue(ctx);
+				if (gate !== requeue.owner || requeue.epoch !== approvalEpoch || !gate.current(ctx) || ctx.signal?.aborted) {
+					restoreQueue(ctx);
+					return memory.notify(ctx ?? uiCtx);
+				}
 				const t = requeue.text;
 				requeue = undefined;
 				(ctx as ExtensionContext | undefined)?.ui?.notify(
@@ -624,6 +657,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				);
 				pi.sendUserMessage(t);
 			}
+			memory.notify(ctx ?? uiCtx);
 		});
 
 		// 7a: plan card, drawn as a tool-style box. Collapses to one line once started.
@@ -836,7 +870,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
-		const startLive = async (plan: SwarmPlan, cardId: string, ctx: ExtensionContext): Promise<string> => {
+		const startLive = async (
+			plan: SwarmPlan,
+			cardId: string,
+			ctx: ExtensionContext,
+			savedAdvice?: Awaited<ReturnType<typeof chooseAdvice>>,
+		): Promise<string> => {
 			approvalEpoch++;
 			plan = preflight(plan);
 			const owner = gate!;
@@ -855,18 +894,59 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				coordinatorUsage: () => owner.usage(),
 			});
 			fixture.clear();
+			detach?.();
+			memory.reset();
 			live = swarm;
-			swarm.subscribe(refresh);
+			const session = ctx.sessionManager.getSessionId();
+			const cwd = ctx.cwd,
+				runId = swarm.runId;
+			let armed = false,
+				handled = false;
+			const observe = () => {
+				if (live !== swarm || (gate && gate !== owner)) return;
+				try {
+					const snapshot = swarm.snapshot();
+					if (snapshot?.phase === "done" || snapshot?.phase === "stopped") {
+						if (!armed) return;
+						if (gate === owner && !handled) advice.clear();
+						const results = swarm.results;
+						if (!handled && results?.runId === runId && results.outcome === snapshot.phase) {
+							handled = true;
+							memory.observe(ctx, session, cwd, runId, { plan: snapshot.plan, posts: snapshot.posts, results });
+						}
+					}
+					refresh();
+				} catch {
+					// A failed UI refresh or memory projection cannot interrupt shutdown.
+				}
+			};
+			detach = swarm.subscribe(observe);
 			// Reserve the coordinator's slot before members start, and charge the planning turn so far.
 			usageTarget = swarm;
 			swarm.setCoordinatorBusy(coordinatorActive);
 			swarm.recordCoordinatorUsage(turnUsage);
-			await swarm.start();
-			if (!owner.current() || gate !== owner) {
-				await swarm.stop();
-				throw new Error("Swarm selection changed");
+			try {
+				await swarm.start();
+				if (
+					!owner.current() ||
+					gate !== owner ||
+					live !== swarm ||
+					ctx.sessionManager.getSessionId() !== session ||
+					ctx.cwd !== cwd
+				) {
+					await swarm.stop();
+					throw new Error("Swarm selection changed");
+				}
+			} catch (error) {
+				detach?.();
+				advice.clear();
+				throw error;
 			}
+			if (planning) advice.transfer(planning, swarm);
+			else advice.bind(swarm, savedAdvice);
 			planning = undefined;
+			armed = true;
+			observe();
 			startedCards.add(cardId);
 			if (plan.corrections && running() && !registeredCorrections) {
 				registerCorrectionTools(pi, "coordinator", async (req) => {
@@ -1152,6 +1232,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					epoch !== approvalEpoch ||
 					!owner.current(ctx)
 				) {
+					advice.clear();
 					return {
 						content: text("The user cancelled the swarm plan. Ask what to change."),
 						details: shown && { ...shown, outcome: "cancelled" },
@@ -1494,6 +1575,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("A swarm is running; stop it before loading a demo scene.", "warning");
 				return;
 			}
+			detach?.();
+			advice.clear();
+			memory.cancel();
 			live = undefined;
 			if (scene === "plan") return runFixturePlan(ctx);
 			const snap = fixture.setScene(scene);
@@ -1555,6 +1639,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!ctx.hasUI) return;
 			if (restoring) await restoring;
 			if (gate) return;
+			memory.cancel();
 			policy = loadPolicy(ctx.cwd, (m) => ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 			const epoch = ++approvalEpoch;
 			try {
@@ -1571,8 +1656,12 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					ctx.signal?.aborted
 				)
 					return cleanup(owner);
+				const current = () => gate === owner && approvalEpoch === epoch && owner.current() && !ctx.signal?.aborted;
+				const selected = await chooseAdvice(ctx, goal, owner, current, advice.signal);
+				if (!current()) return cleanup(owner);
 				pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
 				planning = { goal, called: false, nudged: false };
+				advice.bind(planning, selected);
 				pi.sendUserMessage(
 					planningPrompt(goal, { git, maxActiveTurns: policy.maxActiveTurns, budgetUsd: policy.budgetUsd }),
 				);
@@ -1598,8 +1687,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			if (!ctx.hasUI) return;
 			if (restoring) await restoring;
 			if (gate) return;
+			memory.cancel();
 			policy = loadPolicy(ctx.cwd, (m) => ctx.ui.notify(`swarm policy: ${m}`, "warning"));
 			const epoch = ++approvalEpoch;
+			let selected: Awaited<ReturnType<typeof chooseAdvice>>;
 			let approved: Awaited<ReturnType<typeof confirmPlan>>;
 			try {
 				const input = savedPlanInput(JSON.parse(readFileSync(resolve(ctx.cwd, file), "utf8")));
@@ -1623,6 +1714,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					ctx.signal?.aborted
 				)
 					return cleanup(owner);
+				const current = () => gate === owner && approvalEpoch === epoch && owner.current() && !ctx.signal?.aborted;
+				selected = await chooseAdvice(ctx, approved.plan.goal, owner, current, advice.signal);
+				if (!current()) return cleanup(owner);
 				sendCard(approved.plan, approved.cardId);
 			} catch (err) {
 				await cleanup();
@@ -1631,7 +1725,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}
 			if (!approved || epoch !== approvalEpoch) return;
 			try {
-				const started = await startLive(approved.plan, approved.cardId, ctx);
+				const started = await startLive(approved.plan, approved.cardId, ctx, selected);
 				if (!ctx.signal?.aborted && gate?.current() && running()) pi.sendUserMessage(started);
 			} catch (err) {
 				live = undefined;
@@ -1644,7 +1738,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 
 		pi.registerCommand("swarm", {
 			description:
-				"Plan and start a swarm: /swarm <goal> · board · status · criteria · triage · stop [@member] · demo <scene>",
+				"Plan and start a swarm: /swarm <goal> · board · status · criteria · memory [review <run-id>] · triage · stop [@member] · demo <scene>",
 			getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 				const [sub, rest] = prefix.split(/\s+/, 2);
 				if (sub === "demo" && rest !== undefined) {
@@ -1668,7 +1762,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					case "":
 						if (active()) return showStatus(ctx);
 						ctx.ui.notify(
-							"Usage: /swarm <goal> · board · status · criteria · triage · stop [@member] · demo <scene>",
+							"Usage: /swarm <goal> · board · status · criteria · memory [review <run-id>] · triage · stop [@member] · demo <scene>",
 							"info",
 						);
 						return;
@@ -1676,6 +1770,19 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 						return openBoard(ctx);
 					case "status":
 						return showStatus(ctx);
+					case "memory":
+						if (restoring) await restoring;
+						return memory.manage(
+							ctx,
+							rest,
+							() =>
+								!coordinatorActive &&
+								!planning &&
+								!gate &&
+								!restoring &&
+								!running() &&
+								live?.snapshot()?.phase !== "planned",
+						);
 					case "criteria": {
 						const swarm = running();
 						if (!ctx.hasUI || !swarm?.snapshot().acceptance)
