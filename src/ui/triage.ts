@@ -1,5 +1,7 @@
 // 7d: the stall triage panel, shown in the editor slot when the user asks for it.
-import { matchesKey } from "@earendil-works/pi-tui";
+import { stripVTControlCharacters } from "node:util";
+import { matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { evidenceLines } from "../controller/monitor.ts";
 import type { StallAction, SwarmSnapshot } from "../types.ts";
 import {
 	bar,
@@ -51,6 +53,10 @@ export class TriageView {
 		const actions = this.snap.stall?.actions ?? [];
 		if (matchesKey(data, "escape")) return { type: "later" };
 		if (matchesKey(data, "alt+s")) return { type: "board" };
+		if (!actions.length) {
+			this.sel = 0;
+			return;
+		}
 		if (matchesKey(data, "up")) this.sel = Math.max(0, this.sel - 1);
 		else if (matchesKey(data, "down")) this.sel = Math.min(actions.length - 1, this.sel + 1);
 		else if (matchesKey(data, "enter")) {
@@ -74,20 +80,36 @@ export class TriageView {
 		const waiting = waitersOn(stall.waitingOn, stall.member).length;
 		const narrow = width < 110;
 		const out = [rule, ""];
-		out.push(
-			clip(
-				" " +
-					t.fg("warning", t.bold(`⚠ Stall in ${snap.plan.id}`)) +
-					t.fg(
-						"muted",
-						` · @${stall.member} hasn't posted for ${duration(stall.silentForMs)} · ${waiting} members are waiting on it · ${clock(stall.detectedAt)}`,
-					),
-				width,
-			),
-		);
-		out.push("");
-		out.push(...kit.markdown(stall.summary, width, 1));
-		out.push(clip(` ${t.fg("dim", "rules hit")}  ${t.fg("muted", stall.rules.join(" · "))}`, width));
+		const plain = (s: string) => stripVTControlCharacters(s).replace(/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/gu, " ");
+		if (stall.diagnosis) {
+			const line = (s: string, color: "warning" | "muted" | "text" | "accent") => {
+				for (const part of wrapTextWithAnsi(plain(s), Math.max(1, width - 2)))
+					out.push(clip(` ${t.fg(color, part)}`, width));
+			};
+			line(stall.summary, "warning");
+			line(`Contact @${stall.member} · #${stall.alertSeq} · ${clock(stall.detectedAt)}`, "muted");
+			out.push("");
+			for (const evidence of evidenceLines(stall.diagnosis)) line(evidence, "text");
+			out.push("");
+			line(`Next step · ${stall.diagnosis.recommendation}`, "accent");
+			if (stall.actions.some((a) => a.key === "k"))
+				line("Reopen triage and verify the target before replacing a session.", "muted");
+		} else {
+			out.push(
+				clip(
+					" " +
+						t.fg("warning", t.bold(`⚠ Stall in ${snap.plan.id}`)) +
+						t.fg(
+							"muted",
+							` · @${stall.member} hasn't posted for ${duration(stall.silentForMs)} · ${waiting} members are waiting on it · ${clock(stall.detectedAt)}`,
+						),
+					width,
+				),
+			);
+			out.push("");
+			out.push(...kit.markdown(stall.summary, width, 1));
+			out.push(clip(` ${t.fg("dim", "rules hit")}  ${t.fg("muted", stall.rules.join(" · "))}`, width));
+		}
 		out.push("");
 		const ctxW = narrow ? 18 : 30;
 		const barW = narrow ? 6 : 12;
@@ -111,10 +133,10 @@ export class TriageView {
 							ctxW,
 						);
 			const name = m.flagged ? t.fg("error", t.bold(cell(m.id, 13))) : cell(m.id, 13);
-			const on = stall.waitingOn[m.id] ?? "–";
+			const on = stall.diagnosis ? plain(stall.waitingOn[m.id] ?? "–") : (stall.waitingOn[m.id] ?? "–");
 			out.push(
 				clip(
-					`   ${dot(t, m.state, m.flagged)} ${name}${stateText(t, m.state, 10, m.flagged)}${ctx}${cell(`#${m.readCursor}`, 6)}${cell(m.lastPost !== undefined ? `#${m.lastPost}` : "–", 6)}${m.flagged ? t.fg("error", on) : t.fg("muted", on)}`,
+					`   ${dot(t, m.state, m.flagged)} ${name}${stateText(t, m.state, 10, !stall.diagnosis && m.flagged)}${ctx}${cell(`#${m.readCursor}`, 6)}${cell(m.lastPost !== undefined ? `#${m.lastPost}` : "–", 6)}${m.flagged ? t.fg("error", on) : t.fg("muted", on)}`,
 					width,
 				),
 			);
@@ -130,13 +152,21 @@ export class TriageView {
 		const keys = stall.actions.map((a) => a.key).join("/");
 		out.push(
 			clip(
-				` ${hints(t, [
-					["↑↓", "navigate"],
-					["enter", "select"],
-					[keys, "act"],
-					["alt+s", "board"],
-					["esc", "later"],
-				])}`,
+				` ${hints(
+					t,
+					keys
+						? [
+								["↑↓", "navigate"],
+								["enter", "select"],
+								[keys, "act"],
+								["alt+s", "board"],
+								["esc", "later"],
+							]
+						: [
+								["alt+s", "board"],
+								["esc", "later"],
+							],
+				)}`,
 				width,
 			),
 		);

@@ -173,7 +173,55 @@ export interface StallAction {
 	description: string;
 }
 
+export interface WaitEdge {
+	from: MemberId;
+	to: MemberId;
+	generation: number;
+	turn: number;
+	task?: { id: string; version: number; dependency: string; dependencyVersion: number };
+}
+
+export interface DecisionRef {
+	id: string;
+	revision: number;
+	sourcePost: number;
+}
+
+/** References into this run only. Agent text and comparison digests stay out of the UI. */
+export type StallDiagnosis = {
+	members: MemberId[];
+	taskIds: string[];
+	recommendation: string;
+} & (
+	| { kind: "wait-cycle"; evidence: { edges: WaitEdge[] } }
+	| { kind: "decision-conflict"; evidence: { decisions: [DecisionRef, DecisionRef] } }
+	| {
+			kind: "repeat-check";
+			evidence: {
+				checkId: string;
+				scope: string[];
+				sameTest: boolean;
+				attempts: { attemptId: string; delivery: string }[];
+				issues: { id: string; stage: string }[];
+			};
+	  }
+	| {
+			kind: "edit-reversal";
+			evidence: {
+				paths: string[];
+				omitted: number;
+				contributions: { member: string; taskId: string; version: number; commit: string }[];
+			};
+	  }
+	| { kind: "repeat-question"; evidence: { question: number; answer: number; repeats: number[]; decisions: string[] } }
+	| {
+			kind: "no-progress";
+			evidence: { generation: number; replies: number; input: number; output: number; milestone: string };
+	  }
+);
+
 export interface StallReport {
+	diagnosis?: StallDiagnosis;
 	member: MemberId;
 	detectedAt: number;
 	/** Time since the member last posted. */
