@@ -1,0 +1,77 @@
+{
+	"version": 1,
+	"id": "format",
+	"category": "multi-file feature",
+	"goal": "Add JSON output to format(value,json=false) and the CLI. Coordinate on this exact interface.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own format.mjs. Implement the required behavior."
+		},
+		{
+			"id": "cli",
+			"brief": "Own cli.mjs, json.test.mjs. Consume the agreed format interface, integrate CLI and add tests."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own format.mjs. Implement the required behavior.",
+			"files": ["format.mjs"],
+			"criteria": ["AC-1"]
+		},
+		{
+			"id": "T-2",
+			"owner": "cli",
+			"description": "Own cli.mjs, json.test.mjs. Consume the agreed format interface, integrate CLI and add tests.",
+			"files": ["cli.mjs", "json.test.mjs"],
+			"criteria": ["AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "format(value,true) returns a JSON string encoding {value}, preserving escapes. Default returns the original string.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "node cli.mjs [--json] VALUE prints the same output with a newline. Invalid arity exits 2, valid exits 0. Add a passing node:test named json in json.test.mjs for JSON formatting.",
+			"owner": "cli",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["format.mjs", "cli.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {}
+}

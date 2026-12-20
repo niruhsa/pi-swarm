@@ -1,0 +1,66 @@
+{
+	"version": 1,
+	"id": "range",
+	"category": "bug fix",
+	"goal": "Fix inclusive integer range length in range.mjs.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own range.mjs. Implement the required behavior."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own range.mjs. Implement the required behavior.",
+			"files": ["range.mjs"],
+			"criteria": ["AC-1", "AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "Equal endpoints give 1, including negative endpoints.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "Reversed bounds give 0. Preserve the inclusive length for increasing integers.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["range.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {}
+}

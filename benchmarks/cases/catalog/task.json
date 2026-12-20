@@ -1,0 +1,66 @@
+{
+	"version": 1,
+	"id": "catalog",
+	"category": "API integration",
+	"goal": "Implement async catalog(fetchPage) in catalog.mjs over the supplied function interface.",
+	"workers": [
+		{
+			"id": "impl",
+			"brief": "Own catalog.mjs. Implement the required behavior."
+		}
+	],
+	"tasks": [
+		{
+			"id": "T-1",
+			"owner": "impl",
+			"description": "Own catalog.mjs. Implement the required behavior.",
+			"files": ["catalog.mjs"],
+			"criteria": ["AC-1", "AC-2"]
+		}
+	],
+	"criteria": [
+		{
+			"id": "AC-1",
+			"expected": "Start with undefined cursor. Append items from each {items,next} page in order and pass next through unchanged, including 0 and empty strings.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run behavior.test.mjs and inspect the implementation against AC-1.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "behavior"]
+		},
+		{
+			"id": "AC-2",
+			"expected": "Stop at null or undefined next without extra requests. Propagate transport errors and retain single-page behavior.",
+			"owner": "impl",
+			"mandatory": true,
+			"procedure": "Run compat.test.mjs and inspect the implementation against AC-2.",
+			"baseline": ["smoke"],
+			"evidence": ["smoke", "compat"]
+		}
+	],
+	"checks": [
+		{
+			"id": "smoke",
+			"argv": ["node", "--test", "--test-reporter=tap", "smoke.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "behavior",
+			"argv": ["node", "--test", "--test-reporter=tap", "behavior.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		},
+		{
+			"id": "compat",
+			"argv": ["node", "--test", "--test-reporter=tap", "compat.test.mjs"],
+			"result": "node-test-tap",
+			"cwd": ".",
+			"timeoutMs": 10000
+		}
+	],
+	"files": ["catalog.mjs", "smoke.test.mjs", "behavior.test.mjs", "compat.test.mjs"],
+	"clarifications": {}
+}

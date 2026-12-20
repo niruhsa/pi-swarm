@@ -1,0 +1,18 @@
+# Supply a digest-pinned official node:22-bookworm (or newer) with Git.
+ARG NODE_IMAGE
+FROM ${NODE_IMAGE} AS evaluator
+WORKDIR /work
+RUN chown node:node /work && git --version
+USER node
+ENTRYPOINT ["node"]
+
+FROM evaluator AS agent
+USER root
+WORKDIR /product
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund && npm cache clean --force
+COPY src/ src/
+RUN test "$(node -p "require('./node_modules/@earendil-works/pi-coding-agent/package.json').version")" = 1.9.1
+LABEL bench.product="a4c6dae02c2c970e0216c1515639e942b18a6e51"
+USER node
+WORKDIR /work

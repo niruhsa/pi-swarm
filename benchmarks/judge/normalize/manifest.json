@@ -1,0 +1,130 @@
+{
+	"version": 1,
+	"id": "normalize",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "delegate",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "call",
+					"fn": "label",
+					"file": "labels.mjs",
+					"replace": {
+						"normalize.mjs": "export function normalize(x){return 'probe'+x}"
+					},
+					"args": [" Raw "],
+					"expect": "probe Raw "
+				},
+				{
+					"type": "call",
+					"fn": "key",
+					"file": "keys.mjs",
+					"replace": {
+						"normalize.mjs": "export function normalize(x){return 'probe'+x}"
+					},
+					"args": [" Raw "],
+					"expect": "key:probe Raw "
+				}
+			]
+		},
+		{
+			"id": "corpus",
+			"requirements": ["AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "call",
+					"fn": "label",
+					"file": "labels.mjs",
+					"args": ["   "],
+					"expect": ""
+				},
+				{
+					"type": "call",
+					"fn": "label",
+					"file": "labels.mjs",
+					"args": ["A\tB   C "],
+					"expect": "a-b-c"
+				},
+				{
+					"type": "call",
+					"fn": "label",
+					"file": "labels.mjs",
+					"args": ["HELLO-Ü"],
+					"expect": "hello-ü"
+				},
+				{
+					"type": "call",
+					"fn": "key",
+					"file": "keys.mjs",
+					"args": ["   "],
+					"expect": "key:"
+				},
+				{
+					"type": "call",
+					"fn": "key",
+					"file": "keys.mjs",
+					"args": ["A\tB   C "],
+					"expect": "key:a-b-c"
+				},
+				{
+					"type": "call",
+					"fn": "key",
+					"file": "keys.mjs",
+					"args": ["HELLO-Ü"],
+					"expect": "key:hello-ü"
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "normalize smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "normalize behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "normalize compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"normalize.mjs": "export function normalize(value){return value.trim().toLowerCase().replace(/\\s+/g,\"-\")}",
+		"labels.mjs": "import {normalize} from \"./normalize.mjs\";export function label(value){return normalize(value)}",
+		"keys.mjs": "import {normalize} from \"./normalize.mjs\";export function key(value){return \"key:\"+normalize(value)}"
+	},
+	"bad": {
+		"normalize.mjs": "export function normalize(value){return value.trim().toLowerCase().replace(/\\s+/g,\"-\")}",
+		"labels.mjs": "import {normalize} from \"./normalize.mjs\";export function label(value){return normalize(value)}",
+		"keys.mjs": "export function key(value){return \"key:\"+value.trim().toLowerCase().replace(/\\s+/g,\"-\")}"
+	},
+	"defect": "delegate"
+}

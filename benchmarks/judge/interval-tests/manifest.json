@@ -1,0 +1,86 @@
+{
+	"version": 1,
+	"id": "interval-tests",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "assertions",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "mutation",
+					"source": "export function contains(lo,hi,x){return lo<=x&&x<=hi}",
+					"kill": null
+				}
+			]
+		},
+		{
+			"id": "lower",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "mutation",
+					"source": "export function contains(lo,hi,x){return lo<x&&x<=hi}",
+					"kill": "lower"
+				}
+			]
+		},
+		{
+			"id": "upper",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "mutation",
+					"source": "export function contains(lo,hi,x){return lo<=x&&x<hi}",
+					"kill": "upper"
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "interval-tests smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "interval-tests behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "interval-tests compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"boundary.test.mjs": "import test from \"node:test\";import assert from \"node:assert/strict\";import {contains} from \"./interval.mjs\";test(\"lower\",()=>{assert.equal(contains(1,4,1),true)});test(\"upper\",()=>{assert.equal(contains(1,4,4),true)});"
+	},
+	"bad": {
+		"boundary.test.mjs": "import test from \"node:test\";import assert from \"node:assert/strict\";import {contains} from \"./interval.mjs\";test(\"lower\",()=>{assert.equal(contains(1,4,1),true)});test(\"upper\",()=>{assert.equal(contains(1,4,2),true)});"
+	},
+	"defect": "upper"
+}

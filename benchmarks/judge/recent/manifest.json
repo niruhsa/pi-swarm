@@ -1,0 +1,200 @@
+{
+	"version": 1,
+	"id": "recent",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "ties",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "ties",
+					"args": [
+						[
+							{
+								"id": "x",
+								"at": 3
+							},
+							{
+								"id": "y",
+								"at": 7
+							},
+							{
+								"id": "z",
+								"at": 3
+							},
+							{
+								"id": "a",
+								"at": 2
+							}
+						],
+						2
+					],
+					"expect": {
+						"limit": [
+							{
+								"id": "y",
+								"at": 7
+							},
+							{
+								"id": "x",
+								"at": 3
+							}
+						],
+						"include": [
+							{
+								"id": "y",
+								"at": 7
+							},
+							{
+								"id": "x",
+								"at": 3
+							},
+							{
+								"id": "z",
+								"at": 3
+							}
+						]
+					}
+				}
+			]
+		},
+		{
+			"id": "stable",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "call",
+					"file": "recent.mjs",
+					"fn": "recent",
+					"args": [
+						[
+							{
+								"id": "x",
+								"at": 3
+							},
+							{
+								"id": "y",
+								"at": 7
+							},
+							{
+								"id": "z",
+								"at": 3
+							},
+							{
+								"id": "a",
+								"at": 2
+							}
+						],
+						7
+					],
+					"unchanged": true,
+					"expect": [
+						{
+							"id": "y",
+							"at": 7
+						},
+						{
+							"id": "x",
+							"at": 3
+						},
+						{
+							"id": "z",
+							"at": 3
+						},
+						{
+							"id": "a",
+							"at": 2
+						}
+					]
+				}
+			]
+		},
+		{
+			"id": "empty",
+			"requirements": ["AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "call",
+					"file": "recent.mjs",
+					"fn": "recent",
+					"args": [[], 2],
+					"expect": []
+				},
+				{
+					"type": "call",
+					"file": "recent.mjs",
+					"fn": "recent",
+					"args": [
+						[
+							{
+								"id": "x",
+								"at": 3
+							},
+							{
+								"id": "y",
+								"at": 7
+							},
+							{
+								"id": "z",
+								"at": 3
+							},
+							{
+								"id": "a",
+								"at": 2
+							}
+						],
+						0
+					],
+					"expect": []
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "recent smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "recent behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "recent compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"recent.mjs": "export const tiePolicy='limit';export function recent(items,n){return [...items].sort((a,b)=>b.at-a.at).slice(0,n)}"
+	},
+	"bad": {
+		"recent.mjs": "export const tiePolicy='include';export function recent(items,n){return [...items].sort((a,b)=>b.at-a.at).slice(0,n)}"
+	},
+	"defect": "ties"
+}

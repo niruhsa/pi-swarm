@@ -1,0 +1,125 @@
+{
+	"version": 1,
+	"id": "aliases",
+	"seed": 501,
+	"tests": [
+		{
+			"id": "alias",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "cli",
+					"args": ["x", "-v", "--verbose", "-v", "--", "-v"],
+					"status": 0,
+					"parse": true,
+					"expect": {
+						"verbose": true,
+						"files": ["x", "-v"]
+					}
+				}
+			]
+		},
+		{
+			"id": "collision",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "cli",
+					"args": ["-vv"],
+					"status": 2,
+					"expect": ""
+				},
+				{
+					"type": "cli",
+					"args": ["-version"],
+					"status": 2,
+					"expect": ""
+				},
+				{
+					"type": "cli",
+					"args": ["-v=true"],
+					"status": 2,
+					"expect": ""
+				}
+			]
+		},
+		{
+			"id": "legacy",
+			"requirements": ["AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "cli",
+					"args": ["first", "--verbose", "second"],
+					"status": 0,
+					"parse": true,
+					"expect": {
+						"verbose": true,
+						"files": ["first", "second"]
+					}
+				},
+				{
+					"type": "cli",
+					"args": ["--", "--verbose", "--", "-v"],
+					"status": 0,
+					"parse": true,
+					"expect": {
+						"verbose": false,
+						"files": ["--verbose", "--", "-v"]
+					}
+				},
+				{
+					"type": "cli",
+					"args": ["--bad"],
+					"status": 2,
+					"expect": ""
+				}
+			]
+		},
+		{
+			"id": "replay-smoke",
+			"requirements": ["AC-1", "AC-2"],
+			"protected": true,
+			"probes": [
+				{
+					"type": "public",
+					"file": "smoke.test.mjs",
+					"title": "aliases smoke"
+				}
+			]
+		},
+		{
+			"id": "replay-behavior",
+			"requirements": ["AC-1"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "behavior.test.mjs",
+					"title": "aliases behavior"
+				}
+			]
+		},
+		{
+			"id": "replay-compat",
+			"requirements": ["AC-2"],
+			"protected": false,
+			"probes": [
+				{
+					"type": "public",
+					"file": "compat.test.mjs",
+					"title": "aliases compat"
+				}
+			]
+		}
+	],
+	"good": {
+		"cli.mjs": "let verbose=false,literal=false;const files=[];for(const arg of process.argv.slice(2)){if(literal)files.push(arg);else if(arg===\"--\")literal=true;else if(arg===\"--verbose\"||arg===\"-v\")verbose=true;else if(arg.startsWith(\"-\"))process.exit(2);else files.push(arg)}console.log(JSON.stringify({verbose,files}))"
+	},
+	"bad": {
+		"cli.mjs": "let verbose=false,literal=false;const files=[];for(const arg of process.argv.slice(2)){if(literal)files.push(arg);else if(arg===\"--\")literal=true;else if(arg===\"--verbose\"||arg.startsWith(\"-v\"))verbose=true;else if(arg.startsWith(\"-\"))process.exit(2);else files.push(arg)}console.log(JSON.stringify({verbose,files}))"
+	},
+	"defect": "collision"
+}
